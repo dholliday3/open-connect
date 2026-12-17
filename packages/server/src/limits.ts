@@ -9,11 +9,17 @@ export const FLOW_TOKEN_CHARS = Buffer.alloc(32).toString("base64url").length;
 export const PRINCIPAL_ID_MAX = 255;
 /** RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets. */
 export const RETURN_TO_MAX = 8000;
-/** GitHub's installation token endpoint: "You can list up to 500 repositories." */
+/** GitHub's REST docs for creating an installation access token: "Up to 500 repositories can be listed in this manner." */
 export const GITHUB_REPOSITORIES_MAX = 500;
-/** GitHub caps a repository name at 100 characters. */
+/**
+ * GitHub documents no maximum repository name length; 100 is the limit GitHub enforces in practice, as
+ * recorded by the community-maintained github.com/dead-claudia/github-limits. Not from GitHub's own docs.
+ */
 export const GITHUB_REPOSITORY_NAME_MAX = 100;
-/** Node's http.maxHeaderSize default, 16 KiB: a credential reaches its provider in a request header. */
+/**
+ * Node's http.maxHeaderSize default, 16 KiB: the most Node accepts in received headers. A credential goes out
+ * to a provider in a header, so this is Node's limit rather than the provider's; it serves as a generous cap.
+ */
 export const CREDENTIAL_VALUE_MAX = 16 * 1024;
 
 const longest = (names: string[]): string => names.reduce((a, b) => (b.length > a.length ? b : a), "");
@@ -36,8 +42,8 @@ export function jsonBodyLimit(
     for (const scope of tool.scopes ?? []) scopes.add(scope);
   const largest = {
     connection: longest(connections),
-    // A `"` or `\` doubles in JSON, the most an ASCII character grows.
-    principal: { type: "agent", id: '"'.repeat(PRINCIPAL_ID_MAX) },
+    // An ASCII control character becomes a six-byte \u escape in JSON, the most an ASCII character grows.
+    principal: { type: "agent", id: "\u0001".repeat(PRINCIPAL_ID_MAX) },
     tool: longest(Object.keys(config.tools ?? {})),
     repositories: Array.from({ length: GITHUB_REPOSITORIES_MAX }, () =>
       "x".repeat(GITHUB_REPOSITORY_NAME_MAX),

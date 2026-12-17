@@ -5,7 +5,7 @@ The open-connect engine as a standalone service: the same token checks, refresh 
 ## Run it
 
 1. **A config file.** Start from [`open-connect.example.json`](open-connect.example.json): connections, tools, grants, groups, the origins a connect link may return to, and the callers. `{ "$env": "NAME" }` reads a value from the environment, so the file holds no secrets. A JS or TS module whose default export is the config works too, and can give `groups` as a function.
-2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers`, with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }`; it must be at least as long as one `new-token` makes (46 characters). Two flags per caller, both off by default:
+2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers` (only use a hash that `new-token` printed: the service can't check the length of a token from its hash), with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }`; it must be at least as long as one `new-token` makes (46 characters). Two flags per caller, both off by default:
    - `"refusalLinks": true` puts a connect link in this caller's `not_connected`, `reconsent_required` and `missing_scope` refusals, and audits each one. Leave it off if refusals can reach a model or a shared channel; mint links for the signed-in person with `connectUrl()` instead.
    - `"manageShared": true` lets this caller make links for, and revoke, the shared app credential (`app:app`). Give it only to an admin backend.
 3. **The environment:**
@@ -49,7 +49,7 @@ The image runs as the `node` user, has a health check on `/healthz`, and its ent
 ### As one binary, with Bun
 
 ```sh
-pnpm --filter @open-connect/server build:binary   # needs Bun; writes packages/server/bin/open-connect-server
+pnpm build && pnpm --filter @open-connect/server build:binary   # needs Bun; writes packages/server/bin/open-connect-server
 OPEN_CONNECT_CONFIG=./open-connect.json packages/server/bin/open-connect-server
 ```
 

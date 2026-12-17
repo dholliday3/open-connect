@@ -94,7 +94,11 @@ export function createClient(options: ClientOptions) {
     if (signal?.aborted) {
       const reason = signal.reason as { name?: unknown } | undefined;
       return reason?.name === "TimeoutError"
-        ? unavailable(`The open-connect service at ${origin} didn't answer within ${timeoutMs} ms.`)
+        ? unavailable(
+            timeoutMs !== undefined
+              ? `The open-connect service at ${origin} didn't answer within ${timeoutMs} ms.`
+              : `The open-connect service at ${origin} didn't answer in time.`,
+          )
         : unavailable("The call to the open-connect service was cancelled.");
     }
     return unavailable(fallback);

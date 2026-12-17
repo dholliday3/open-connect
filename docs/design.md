@@ -273,7 +273,7 @@ The same engine, behind HTTP with its own Postgres. `packages/server` serves it 
 
 **Service tokens.**
 - Every `/v1` request sends `Authorization: Bearer <token>`. Each caller in the config has one token and a list of connections it may use.
-- The config holds the token's sha256 (`tokenSha256`), or the token itself read from the environment. Only hashes stay in memory, and a lookup compares against every caller in constant time.
+- The config holds the token's sha256 (`tokenSha256`), or the token itself read from the environment. A plain token must be at least as long as `new-token` makes; a hash can't be checked for that, so hashes should come from `new-token`. Only hashes stay in memory, and a lookup compares against every caller in constant time.
 - A missing or unknown token gets `401 { error: "unauthenticated" }`.
 - A request for a connection outside the caller's list gets `403` refusal `not_granted`, and is audited with the caller (actions `token`, `connect_url`, `list_connections`, `revoke`). Lists leave out what the caller can't reach.
 - Every token request is audited with the caller's name in the `caller` column, through `token({ caller })`. Connect links and revokes are audited with the caller too.

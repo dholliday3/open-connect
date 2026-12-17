@@ -108,6 +108,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Bun binary
         run: |
+          pnpm -s build
           pnpm --filter @open-connect/server build:binary
           OPEN_CONNECT_CONFIG=packages/server/open-connect.example.json OPEN_CONNECT_KEY="$(openssl rand -base64 32)" \
             OPEN_CONNECT_SCHEMA=oc_bun PUBLIC_URL=http://localhost:3001 PORT=3001 \
