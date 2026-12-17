@@ -74,7 +74,7 @@ const ROLE_SQL = `CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_
 
 /**
  * Every grant in the schema to a role other than the owner: on the schema itself, and on its
- * tables and sequences. PUBLIC shows as grantee 0.
+ * tables, columns and sequences. PUBLIC shows as grantee 0.
  */
 async function foreignGrants(client: PoolClient, schemaName: string) {
   const { rows } = await client.query<{
@@ -89,7 +89,13 @@ async function foreignGrants(client: PoolClient, schemaName: string) {
      SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END,
             quote_ident(n.nspname) || '.' || quote_ident(c.relname), ${ROLE_SQL}
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
-      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') AND a.grantee <> c.relowner`,
+      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') AND a.grantee <> c.relowner
+     UNION
+     -- Column grants: REVOKE ALL on the table also revokes them.
+     SELECT 'TABLE', quote_ident(n.nspname) || '.' || quote_ident(c.relname), ${ROLE_SQL}
+       FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace,
+            aclexplode(t.attacl) a
+      WHERE n.nspname = $1 AND t.attnum > 0 AND a.grantee <> c.relowner`,
     [schemaName],
   );
   return rows;
@@ -105,10 +111,19 @@ async function closeSchema(client: PoolClient, schemaName: string, schema: strin
   const { rows: owners } = await client.query<{ foreign: string | null }>(
     `SELECT string_agg(DISTINCT pg_get_userbyid(owner), ', ') AS foreign FROM (
        SELECT nspowner AS owner FROM pg_namespace WHERE nspname = $1
-       UNION ALL
-       SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+       UNION ALL SELECT relowner FROM pg_class WHERE relnamespace = to_regnamespace($2)
+       UNION ALL SELECT proowner FROM pg_proc WHERE pronamespace = to_regnamespace($2)
+       UNION ALL SELECT typowner FROM pg_type WHERE typnamespace = to_regnamespace($2)
+       UNION ALL SELECT oprowner FROM pg_operator WHERE oprnamespace = to_regnamespace($2)
+       UNION ALL SELECT collowner FROM pg_collation WHERE collnamespace = to_regnamespace($2)
+       UNION ALL SELECT conowner FROM pg_conversion WHERE connamespace = to_regnamespace($2)
+       UNION ALL SELECT opcowner FROM pg_opclass WHERE opcnamespace = to_regnamespace($2)
+       UNION ALL SELECT opfowner FROM pg_opfamily WHERE opfnamespace = to_regnamespace($2)
+       UNION ALL SELECT stxowner FROM pg_statistic_ext WHERE stxnamespace = to_regnamespace($2)
+       UNION ALL SELECT cfgowner FROM pg_ts_config WHERE cfgnamespace = to_regnamespace($2)
+       UNION ALL SELECT dictowner FROM pg_ts_dict WHERE dictnamespace = to_regnamespace($2)
      ) o WHERE owner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)`,
-    [schemaName],
+    [schemaName, schema],
   );
   if (owners[0]?.foreign) {
     throw new OpenConnectError(
@@ -150,9 +165,11 @@ export async function migrate(pool: Pool, options: { schema?: string } = {}): Pr
         `CREATE TABLE IF NOT EXISTS ${schema}.schema_migrations (version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`,
       );
       const done = new Set(
-        (await client.query<{ version: number }>(`SELECT version FROM ${schema}.schema_migrations`)).rows.map(
-          (row) => row.version,
-        ),
+        (
+          await client.query<{ version: string }>(
+            `SELECT version::text AS version FROM ${schema}.schema_migrations`,
+          )
+        ).rows.map((row) => Number(row.version)),
       );
       for (const migration of MIGRATIONS) {
         if (done.has(migration.version)) continue;
@@ -162,16 +179,18 @@ export async function migrate(pool: Pool, options: { schema?: string } = {}): Pr
             migration.version,
             migration.name,
           ]);
+          // Close it before COMMIT, so default privileges never open a new table even for a moment.
+          await closeSchema(client, schemaName, schema);
         });
         applied.push(migration.version);
       }
       await inTransaction(client, () => closeSchema(client, schemaName, schema));
     } finally {
       try {
-        const result = await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS ok", [
+        const result = await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))::text AS ok", [
           MIGRATION_LOCK,
         ]);
-        unlocked = result.rows[0]?.ok === true;
+        unlocked = result.rows[0]?.ok === "true";
       } catch {
         // Keep the migration's own error; the client is destroyed below, which drops the lock.
       }

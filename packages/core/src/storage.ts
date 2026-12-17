@@ -69,8 +69,9 @@ export interface Storage {
   listCredentials(filter: { principal?: Principal; connection?: string }): Promise<CredentialRow[]>;
   /**
    * Runs fn while holding a lock on (connection, principal), across processes where the storage
-   * allows. fn may lock a different credential. Locking the same one again inside fn would wait
-   * forever, so it throws a config_error instead.
+   * allows. Locks don't nest: two callers taking two locks in opposite orders would wait on each
+   * other forever, so a lock taken while this call chain holds one throws a config_error. Work
+   * started inside fn and not awaited counts as inside it until fn settles.
    */
   withCredentialLock<T>(connection: string, principal: Principal, fn: () => Promise<T>): Promise<T>;
   saveFlow(row: FlowRow): Promise<void>;
@@ -83,13 +84,19 @@ export interface Storage {
   getRegistration(connection: string, issuer: string): Promise<RegistrationRow | null>;
   saveRegistration(row: RegistrationRow): Promise<void>;
   listRegistrations(): Promise<RegistrationRow[]>;
+  /**
+   * Replaces a registration's secret only if it is still `from` (same ciphertext and key id), in
+   * one atomic step. Returns whether it did. Key rotation uses it so a registration saved meanwhile
+   * is never overwritten.
+   */
+  swapRegistrationSecret(connection: string, issuer: string, from: Sealed, to: Sealed): Promise<boolean>;
 }
 
-/** The error for locking a credential inside its own lock. Exported for storage adapters. */
+/** The error for taking a credential lock inside another. Exported for storage adapters. */
 export function nestedLockError(): OpenConnectError {
   return new OpenConnectError(
     "config_error",
-    "withCredentialLock was called for a credential whose lock this call already holds.",
+    "withCredentialLock was called while this call already holds a credential lock. Locks don't nest.",
   );
 }
 
@@ -104,8 +111,8 @@ export function memoryStorage(): Storage {
   const audit: AuditEvent[] = [];
   const registrations = new Map<string, RegistrationRow>();
   const locks = new Map<string, Promise<unknown>>();
-  // The credentials locked by the current async call chain, to catch a nested lock on one of them.
-  const held = new AsyncLocalStorage<Set<string>>();
+  // Set while the current async call chain holds a lock, to refuse a nested one.
+  const held = new AsyncLocalStorage<{ active: boolean }>();
   const key = (connection: string, principal: Principal) => `${connection}\u0000${principalKey(principal)}`;
 
   return {
@@ -127,8 +134,15 @@ export function memoryStorage(): Storage {
     },
     async withCredentialLock(connection, principal, fn) {
       const id = key(connection, principal);
-      if (held.getStore()?.has(id)) throw nestedLockError();
-      const inner = () => held.run(new Set([...(held.getStore() ?? []), id]), fn);
+      if (held.getStore()?.active) throw nestedLockError();
+      const inner = async () => {
+        const holder = { active: true };
+        try {
+          return await held.run(holder, fn);
+        } finally {
+          holder.active = false;
+        }
+      };
       const previous = locks.get(id) ?? Promise.resolve();
       const run = previous.then(inner, inner);
       const settled = run.then(
@@ -172,6 +186,14 @@ export function memoryStorage(): Storage {
     },
     async listRegistrations() {
       return [...registrations.values()].map(clone);
+    },
+    async swapRegistrationSecret(connection, issuer, from, to) {
+      const row = registrations.get(`${connection}\u0000${issuer}`);
+      if (!row?.secret || row.secret.ciphertext !== from.ciphertext || row.secret.keyId !== from.keyId) {
+        return false;
+      }
+      row.secret = { ...to };
+      return true;
     },
   };
 }

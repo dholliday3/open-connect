@@ -98,15 +98,7 @@ function toRegistration(r: RegistrationRecord): RegistrationRow {
 /** The client that holds a credential lock, while the locked work runs. */
 interface Holder {
   client: PoolClient;
-  key: string;
   active: boolean;
-  /** The lock this one was taken inside, if any. */
-  parent: Holder | undefined;
-}
-
-function holds(holder: Holder | undefined, key: string): boolean {
-  for (let h = holder; h; h = h.parent) if (h.active && h.key === key) return true;
-  return false;
 }
 
 /** Runs fn after every earlier fn for the same key has settled. */
@@ -224,8 +216,9 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
 
     async withCredentialLock(connection, principal, fn) {
       const key = lockKey(`credential\u0000${connection}\u0000${principalKey(principal)}`);
-      const parent = locked.getStore();
-      if (holds(parent, key)) throw nestedLockError();
+      // Locks don't nest (see Storage.withCredentialLock): a nested lock waits on a second session
+      // that Postgres can't see is part of a cycle, and may wait forever for a pool connection.
+      if (locked.getStore()?.active) throw nestedLockError();
       return queue(key, async () => {
         const client = await pool.connect();
         // Destroy the client, never return it to the pool, unless the unlock is confirmed: a pooled
@@ -235,14 +228,14 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           // A session lock, not a transaction: the provider call inside fn can take a while, and an
           // open transaction would hold back vacuum. If this process dies, Postgres drops the lock.
           await client.query("SELECT pg_advisory_lock($1::bigint)", [key]);
-          const holder: Holder = { client, key, active: true, parent };
+          const holder: Holder = { client, active: true };
           try {
             return await locked.run(holder, fn);
           } finally {
             holder.active = false;
             try {
-              const result = await client.query("SELECT pg_advisory_unlock($1::bigint) AS ok", [key]);
-              unlocked = result.rows[0]?.ok === true;
+              const result = await client.query("SELECT pg_advisory_unlock($1::bigint)::text AS ok", [key]);
+              unlocked = result.rows[0]?.ok === "true";
             } catch {
               unlocked = false;
             }
@@ -382,6 +375,15 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         `SELECT ${REGISTRATION_COLUMNS} FROM ${schema}.client_registrations ORDER BY connection, issuer`,
       );
       return rows.map(toRegistration);
+    },
+
+    async swapRegistrationSecret(connection, issuer, from, to) {
+      const rows = await query(
+        `UPDATE ${schema}.client_registrations SET ciphertext = $5, key_id = $6
+         WHERE connection = $1 AND issuer = $2 AND ciphertext = $3 AND key_id = $4 RETURNING issuer`,
+        [connection, issuer, from.ciphertext, from.keyId, to.ciphertext, to.keyId],
+      );
+      return rows.length > 0;
     },
   };
 }

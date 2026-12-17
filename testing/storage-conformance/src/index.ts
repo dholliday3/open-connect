@@ -192,6 +192,26 @@ export function storageConformance(
       expect((await s.listRegistrations()).map((r) => r.clientId).sort()).toEqual(["c2", "c3"]);
     });
 
+    it("swaps a registration's secret only while it still holds the expected one", async () => {
+      const first = { ciphertext: "v1.first", keyId: "k1" };
+      await s.saveRegistration({
+        connection: "mcp",
+        issuer: "https://a",
+        clientId: "c1",
+        secret: first,
+        createdAt: T,
+      });
+      const next = { ciphertext: "v1.next", keyId: "k2" };
+      expect(await s.swapRegistrationSecret("mcp", "https://a", first, next)).toBe(true);
+      expect((await s.getRegistration("mcp", "https://a"))!.secret).toEqual(next);
+      // A second swap from the old secret finds it gone and changes nothing.
+      expect(
+        await s.swapRegistrationSecret("mcp", "https://a", first, { ciphertext: "v1.x", keyId: "k3" }),
+      ).toBe(false);
+      expect((await s.getRegistration("mcp", "https://a"))!.secret).toEqual(next);
+      expect(await s.swapRegistrationSecret("mcp", "https://none", first, next)).toBe(false);
+    });
+
     it("runs locked work for one credential one at a time, and releases on error", async () => {
       const order: string[] = [];
       const work = (label: string) => async () => {
@@ -239,16 +259,15 @@ export function storageConformance(
       expect(scopes).toEqual(["read"]);
     });
 
-    it("lets locked work lock a different credential, and refuses to re-lock its own", async () => {
-      const nested = await s.withCredentialLock("linear", alice, () =>
-        s.withCredentialLock("linear", bob, async () => "inner"),
-      );
-      expect(nested).toBe("inner");
-      const again = await s
-        .withCredentialLock("linear", alice, () => s.withCredentialLock("linear", alice, async () => "never"))
-        .catch((e: unknown) => e);
-      expect(again).toMatchObject({ name: "OpenConnectError", code: "config_error" });
-      // The lock was released after the refusal.
+    it("refuses a lock taken inside another, and releases the outer one", async () => {
+      for (const principal of [alice, bob]) {
+        const nested = await s
+          .withCredentialLock("linear", alice, () =>
+            s.withCredentialLock("linear", principal, async () => "never"),
+          )
+          .catch((e: unknown) => e);
+        expect(nested).toMatchObject({ name: "OpenConnectError", code: "config_error" });
+      }
       expect(await s.withCredentialLock("linear", alice, async () => "after")).toBe("after");
     });
   });

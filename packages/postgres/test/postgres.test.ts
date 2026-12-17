@@ -201,6 +201,15 @@ describe.skipIf(!url)("postgres", () => {
       await expect(reader.query(`SELECT * FROM "${schema}".credentials`)).resolves.toBeDefined();
       expect(await migrate(pool(2), { schema })).toEqual([]);
       await expectClosed(reader, schema);
+      // Column grants alone, which a table-level check doesn't see.
+      await admin.query(`GRANT SELECT (ciphertext), UPDATE (key_id) ON "${schema}".credentials TO ${role}`);
+      expect(await migrate(pool(2), { schema })).toEqual([]);
+      const columns = await admin.query<{ ok: boolean }>(
+        `SELECT has_column_privilege($1, '"${schema}".credentials', 'ciphertext', 'SELECT')
+             OR has_column_privilege($1, '"${schema}".credentials', 'key_id', 'UPDATE') AS ok`,
+        [role],
+      );
+      expect(columns.rows[0]!.ok).toBe(false);
     });
   });
 
@@ -214,6 +223,15 @@ describe.skipIf(!url)("postgres", () => {
         message: expect.stringContaining(role),
       });
       await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+
+      // A function another role owns inside an otherwise fine schema.
+      const other = `oc_test_${randomBytes(6).toString("hex")}`;
+      schemas.push(other);
+      await admin.query(`CREATE SCHEMA "${other}"`);
+      await admin.query(`CREATE FUNCTION "${other}".f() RETURNS int LANGUAGE sql AS 'SELECT 1'`);
+      await admin.query(`ALTER FUNCTION "${other}".f() OWNER TO ${role}`);
+      await expect(migrate(pool(2), { schema: other })).rejects.toMatchObject({ code: "config_error" });
+      await admin.query(`DROP SCHEMA "${other}" CASCADE`);
     });
   });
 
@@ -311,10 +329,21 @@ describe.skipIf(!url)("postgres", () => {
     };
     await storage.saveCredential(row);
     const types = pg.types;
-    const saved = [1184, 3802, 1009, 20].map((oid) => [oid, types.getTypeParser(oid)] as const);
+    // timestamptz, jsonb, text[], int8, int4 and bool.
+    const saved = [1184, 3802, 1009, 20, 23, 16].map((oid) => [oid, types.getTypeParser(oid)] as const);
     for (const [oid] of saved) types.setTypeParser(oid, () => "overridden");
     try {
+      expect(await migrate(pool(2), { schema })).toEqual([]);
       expect(await storage.getCredential("linear", alice)).toEqual(row);
+      // Five locks in a row reuse one connection: a misread unlock would close each one.
+      const p = pool(1);
+      let connects = 0;
+      p.on("connect", () => {
+        connects += 1;
+      });
+      const locking = postgresStorage(p, { schema });
+      for (let i = 0; i < 5; i++) await locking.withCredentialLock("linear", alice, async () => undefined);
+      expect(connects).toBe(1);
       await storage.appendAudit({ at: row.createdAt, action: "token", decision: "allowed" });
       expect((await storage.listAudit())[0]!.at).toBe(row.createdAt);
     } finally {

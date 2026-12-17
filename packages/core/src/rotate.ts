@@ -51,21 +51,13 @@ export async function rotateKeys(options: {
   for (const listed of await storage.listRegistrations()) {
     if (!listed.secret || listed.secret.keyId === keyring.currentId) continue;
     try {
-      // Registrations have no lock. Re-read just before writing and skip a row that changed, so a
-      // registration saved meanwhile isn't overwritten with the old one.
+      // Registrations have no lock. The swap only happens if the row still holds the secret that
+      // was listed, so a registration saved meanwhile is never overwritten.
       const aad = registrationAad(listed.connection, listed.issuer);
       const resealed = keyring.seal(keyring.open(listed.secret, aad), aad);
-      const row = await storage.getRegistration(listed.connection, listed.issuer);
-      if (
-        !row?.secret ||
-        row.clientId !== listed.clientId ||
-        row.secret.ciphertext !== listed.secret.ciphertext ||
-        row.secret.keyId !== listed.secret.keyId
-      ) {
-        continue;
+      if (await storage.swapRegistrationSecret(listed.connection, listed.issuer, listed.secret, resealed)) {
+        result.registrations += 1;
       }
-      await storage.saveRegistration({ ...row, secret: resealed });
-      result.registrations += 1;
     } catch {
       result.failed += 1;
     }

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@open-connect/core";
+import { type EncryptionKeys, FLOW_TTL_MS, OpenConnectError, rotateKeys } from "@open-connect/core";
 import pg from "pg";
 import { migrate } from "./migrations.js";
 import { DEFAULT_SCHEMA } from "./schema.js";
@@ -92,7 +92,7 @@ export async function main(argv: string[]): Promise<number> {
         return 1;
       }
       process.stdout.write(
-        "No rows use an old key. Drop old keys once 10 minutes have passed since the switch, so connects already in progress can finish.\n",
+        `No rows use an old key. Drop old keys once ${FLOW_TTL_MS / 60_000} minutes have passed since the switch, so connects already in progress can finish.\n`,
       );
     }
     return 0;

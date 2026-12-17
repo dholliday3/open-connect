@@ -111,8 +111,8 @@ describe("rotateKeys", () => {
     const fresh = new Keyring({ current: "k2", keys: { k2 } }).seal("second", registrationAad("mcp", issuer));
     const storage: Storage = {
       ...inner,
-      async getRegistration(connection, iss) {
-        // The registration is replaced between the listing and the re-read.
+      async swapRegistrationSecret(connection, iss, from, to) {
+        // The registration is replaced between the listing and the swap.
         await inner.saveRegistration({
           connection: "mcp",
           issuer,
@@ -120,7 +120,7 @@ describe("rotateKeys", () => {
           secret: fresh,
           createdAt: 1,
         });
-        return inner.getRegistration(connection, iss);
+        return inner.swapRegistrationSecret(connection, iss, from, to);
       },
     };
     const result = await rotateKeys({ storage, encryptionKeys: both });
