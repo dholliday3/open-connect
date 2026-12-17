@@ -1,3 +1,5 @@
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
 import {
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
@@ -14,7 +16,7 @@ import type {
 import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import type { AuthMode, ResolvedProvider } from "./catalog.js";
 import { type Keyring, registrationAad } from "./crypto.js";
-import { OpenConnectError, Refusal } from "./errors.js";
+import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { Storage } from "./storage.js";
 import type { ConnectionDefinition } from "./types.js";
@@ -48,9 +50,33 @@ export interface McpServer {
   metadata: AuthorizationServerMetadata;
   /** The scopes the protected-resource metadata lists, asked for when no tool names any. */
   scopesSupported?: string[];
+  /** The server sends `iss` on its authorization responses (RFC 9207). */
+  issParameter: boolean;
 }
 
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+// Loopback: RFC 1122 §3.2.1.3 (127/8) and RFC 4291 §2.5.3 (::1).
+const LOOPBACK = new BlockList();
+LOOPBACK.addSubnet("127.0.0.0", 8, "ipv4");
+LOOPBACK.addAddress("::1", "ipv6");
+// Hosts never called outside dev mode: loopback, unspecified (RFC 1122, RFC 4291 §2.5.2), private (RFC 1918,
+// RFC 4193 fc00::/7), link-local (RFC 3927 169.254/16, RFC 4291 fe80::/10) and CGNAT (RFC 6598 100.64/10).
+// IPv4 rules also match IPv4-mapped IPv6 addresses.
+const INTERNAL = new BlockList();
+for (const [net, bits] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+] as const)
+  INTERNAL.addSubnet(net, bits, "ipv4");
+INTERNAL.addAddress("::", "ipv6");
+INTERNAL.addAddress("::1", "ipv6");
+INTERNAL.addSubnet("fc00::", 7, "ipv6");
+INTERNAL.addSubnet("fe80::", 10, "ipv6");
+
 const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /**
@@ -87,13 +113,67 @@ function sameUrl(a: string, b: string): boolean {
   }
 }
 
-function secure(url: string): boolean {
+/** Whether an MCP credential was made for the server URL the connection names now. */
+export function mcpServerMatches(binding: McpBinding, provider: ResolvedProvider): boolean {
+  return sameUrl(binding.serverUrl, mcpServerUrl(provider));
+}
+
+function hostOf(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+function inList(list: BlockList, host: string): boolean {
+  const version = isIP(host);
+  return version !== 0 && list.check(host, version === 4 ? "ipv4" : "ipv6");
+}
+
+function localName(host: string): boolean {
+  return host === "localhost" || host.endsWith(".localhost");
+}
+
+/** Dev mode: the configured MCP server is on loopback, so its authorization server may be local too. */
+function devMode(serverUrl: string): boolean {
   try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || (parsed.protocol === "http:" && LOOPBACK.has(parsed.hostname));
+    const host = hostOf(new URL(serverUrl));
+    return localName(host) || inList(LOOPBACK, host);
   } catch {
     return false;
   }
+}
+
+/** Why open-connect won't use this URL, or undefined when it may. */
+function unsafeUrl(url: string, dev: boolean): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "isn't a valid URL";
+  }
+  const host = hostOf(parsed);
+  const internal = localName(host) || inList(INTERNAL, host);
+  if (dev)
+    return parsed.protocol === "https:" || (parsed.protocol === "http:" && internal)
+      ? undefined
+      : "isn't https";
+  if (parsed.protocol !== "https:") return "isn't https";
+  if (internal) return "is a loopback, private or link-local address";
+  return undefined;
+}
+
+/** Outside dev mode, a host must resolve only to public addresses. Doesn't stop DNS rebinding between this lookup and the connect. */
+async function unsafeAddress(url: string): Promise<string | undefined> {
+  const host = hostOf(new URL(url));
+  if (isIP(host)) return undefined;
+  let addresses: { address: string }[];
+  try {
+    addresses = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    return "didn't resolve";
+  }
+  if (addresses.length === 0) return "didn't resolve";
+  return addresses.some(({ address }) => inList(INTERNAL, address))
+    ? "resolves to a loopback, private or link-local address"
+    : undefined;
 }
 
 /** Discovery, registration and the token calls for MCP connections, through the MCP SDK's client auth. */
@@ -106,17 +186,30 @@ export function createMcp(deps: {
 }) {
   const { keyring, storage, callbackUrl } = deps;
 
-  /** Runs SDK calls with the provider timeout; a failure keeps only the HTTP status and the OAuth error code. */
-  async function call<T>(fn: (fetchFn: typeof fetch) => Promise<T>): Promise<T> {
+  /**
+   * Runs SDK calls with the provider timeout, checking every URL the SDK fetches (redirects included)
+   * against the host rules. A failure keeps only the HTTP status and the OAuth error code.
+   */
+  async function call<T>(provider: ResolvedProvider, fn: (fetchFn: typeof fetch) => Promise<T>): Promise<T> {
+    const dev = devMode(mcpServerUrl(provider));
     let status = 0;
-    const fetchFn: typeof fetch = async (url, init) => {
-      const response = await deps.fetch(url, { ...init, signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const why = unsafeUrl(url, dev) ?? (dev ? undefined : await unsafeAddress(url));
+      if (why) {
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} sent open-connect to an address it won't call: one that ${why}.`,
+        );
+      }
+      const response = await deps.fetch(input, { ...init, signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
       status = response.status;
       return response;
     };
     try {
       return await fn(fetchFn);
     } catch (error) {
+      if (isRefusal(error)) throw error;
       const code = (error as { errorCode?: unknown } | null)?.errorCode;
       throw new ProviderCallError(
         status,
@@ -126,6 +219,7 @@ export function createMcp(deps: {
   }
 
   function refuse(provider: ResolvedProvider, what: string, cause?: unknown): Refusal {
+    if (isRefusal(cause)) return cause;
     const status = cause instanceof ProviderCallError ? cause : undefined;
     return new Refusal("provider_error", `${provider.display_name} ${what}`, {
       ...(status ? { providerStatus: status.status } : {}),
@@ -133,11 +227,13 @@ export function createMcp(deps: {
     });
   }
 
+  /** Refuses a URL that fails the host rules; the message names the check, never the URL. */
   function requireSecure(provider: ResolvedProvider, url: string, what: string): void {
-    if (!secure(url)) {
+    const why = unsafeUrl(url, devMode(mcpServerUrl(provider)));
+    if (why) {
       throw refuse(
         provider,
-        `gave ${what} ${url}, which isn't https. open-connect only signs in over https.`,
+        `gave ${what} that ${why}. open-connect only signs in over https, and never to an internal address.`,
       );
     }
   }
@@ -147,27 +243,26 @@ export function createMcp(deps: {
     provider: ResolvedProvider,
     issuer: string,
   ): Promise<AuthorizationServerMetadata> {
-    requireSecure(provider, issuer, "the authorization server");
+    requireSecure(provider, issuer, "an authorization server URL");
     let metadata: AuthorizationServerMetadata | undefined;
     try {
-      metadata = await call((fetchFn) => discoverAuthorizationServerMetadata(issuer, { fetchFn }));
+      metadata = await call(provider, (fetchFn) => discoverAuthorizationServerMetadata(issuer, { fetchFn }));
     } catch (error) {
-      throw refuse(
-        provider,
-        `didn't answer with authorization server metadata at ${issuer}. Try again.`,
-        error,
-      );
+      throw refuse(provider, "didn't answer with authorization server metadata. Try again.", error);
     }
     if (!metadata) {
-      throw refuse(
-        provider,
-        `publishes no authorization server metadata at ${issuer}, so open-connect can't sign in.`,
-      );
+      throw refuse(provider, "publishes no authorization server metadata, so open-connect can't sign in.");
     }
     if (!sameUrl(metadata.issuer, issuer)) {
       throw refuse(
         provider,
-        `published metadata for issuer ${metadata.issuer} at ${issuer}. They must match (RFC 8414).`,
+        "published authorization server metadata whose issuer isn't the URL it was found at. They must match (RFC 8414).",
+      );
+    }
+    if (!metadata.response_types_supported.includes("code")) {
+      throw refuse(
+        provider,
+        "doesn't list the authorization code response type, so open-connect can't sign in there.",
       );
     }
     // MCP requires PKCE with S256; a server that doesn't list it may not check the verifier at all.
@@ -177,26 +272,26 @@ export function createMcp(deps: {
         `doesn't list PKCE with S256, which MCP requires, so open-connect won't sign in there.`,
       );
     }
-    requireSecure(provider, metadata.authorization_endpoint, "the authorization endpoint");
-    requireSecure(provider, metadata.token_endpoint, "the token endpoint");
+    requireSecure(provider, metadata.authorization_endpoint, "an authorization endpoint");
+    requireSecure(provider, metadata.token_endpoint, "a token endpoint");
     if (metadata.registration_endpoint)
-      requireSecure(provider, metadata.registration_endpoint, "the registration endpoint");
+      requireSecure(provider, metadata.registration_endpoint, "a registration endpoint");
     return metadata;
   }
 
   /** Protected-resource metadata (RFC 9728) for the MCP server, then its authorization server's metadata. */
   async function discover(provider: ResolvedProvider): Promise<McpServer> {
     const serverUrl = mcpServerUrl(provider);
-    requireSecure(provider, serverUrl, "the MCP server URL");
+    requireSecure(provider, serverUrl, "an MCP server URL");
     let resource: { resource: string; authorization_servers?: string[]; scopes_supported?: string[] };
     try {
-      resource = await call((fetchFn) =>
+      resource = await call(provider, (fetchFn) =>
         discoverOAuthProtectedResourceMetadata(serverUrl, undefined, fetchFn),
       );
     } catch (error) {
       throw refuse(
         provider,
-        `didn't publish OAuth protected-resource metadata (RFC 9728) for ${serverUrl}, so open-connect can't find where to sign in. Check the MCP server URL.`,
+        "didn't publish OAuth protected-resource metadata (RFC 9728) for the MCP server URL, so open-connect can't find where to sign in. Check the MCP server URL.",
         error,
       );
     }
@@ -207,10 +302,10 @@ export function createMcp(deps: {
       // An unparsable resource is refused below.
     }
     if (!allowed) {
-      throw refuse(provider, `names the resource ${resource.resource}, which doesn't cover ${serverUrl}.`);
+      throw refuse(provider, "names a protected resource that doesn't cover the MCP server URL.");
     }
     const authorizationServer = resource.authorization_servers?.[0];
-    if (!authorizationServer) throw refuse(provider, `names no authorization server for ${serverUrl}.`);
+    if (!authorizationServer) throw refuse(provider, "names no authorization server for the MCP server URL.");
     const metadata = await serverMetadata(provider, authorizationServer);
     return {
       serverUrl,
@@ -218,6 +313,8 @@ export function createMcp(deps: {
       issuer: metadata.issuer,
       metadata,
       ...(resource.scopes_supported ? { scopesSupported: resource.scopes_supported } : {}),
+      issParameter:
+        (metadata as Record<string, unknown>).authorization_response_iss_parameter_supported === true,
     };
   }
 
@@ -257,7 +354,6 @@ export function createMcp(deps: {
     def: ConnectionDefinition,
     provider: ResolvedProvider,
     server: McpServer,
-    scope: string | undefined,
   ): Promise<McpClient> {
     if (provider.client_registration === "static") {
       throw new OpenConnectError(
@@ -271,7 +367,20 @@ export function createMcp(deps: {
     const aad = registrationAad(connection, server.issuer);
     const row = await storage.getRegistration(connection, server.issuer);
     if (row?.secret) {
-      const info = JSON.parse(keyring.open(row.secret, aad)) as OAuthClientInformationFull;
+      let info: OAuthClientInformationFull | undefined;
+      try {
+        info = JSON.parse(keyring.open(row.secret, aad)) as OAuthClientInformationFull;
+        if (typeof info?.client_id !== "string" || !Array.isArray(info.redirect_uris)) info = undefined;
+      } catch {
+        info = undefined;
+      }
+      if (!info) {
+        await storage.deleteRegistration(connection, server.issuer, row.clientId);
+        throw refuse(
+          provider,
+          "client registration stored by open-connect couldn't be read, so it was removed. Connect again to register anew.",
+        );
+      }
       if (usable(info, row.clientId)) return fromRegistration(info);
     }
     const endpoint = server.metadata.registration_endpoint;
@@ -283,7 +392,8 @@ export function createMcp(deps: {
     }
     let info: OAuthClientInformationFull;
     try {
-      info = await call((fetchFn) =>
+      // No scope: a registration limited to the first connect's scopes could block later connects that need more.
+      info = await call(provider, (fetchFn) =>
         registerClient(server.issuer, {
           metadata: server.metadata,
           clientMetadata: {
@@ -293,7 +403,6 @@ export function createMcp(deps: {
             response_types: ["code"],
             token_endpoint_auth_method: chooseAuthMethod(server.metadata),
           },
-          ...(scope ? { scope } : {}),
           fetchFn,
         }),
       );
@@ -322,20 +431,29 @@ export function createMcp(deps: {
 
   /** The authorize URL, with PKCE S256 and the resource indicator. */
   async function authorize(
+    provider: ResolvedProvider,
     server: McpServer,
     mcpClient: McpClient,
     scopes: string[],
     state: string,
   ): Promise<{ url: string; verifier: string }> {
-    const { authorizationUrl, codeVerifier } = await startAuthorization(server.issuer, {
-      metadata: server.metadata,
-      clientInformation: clientInformation(mcpClient.clientId, mcpClient.authMethod, mcpClient.clientSecret),
-      redirectUrl: callbackUrl,
-      state,
-      resource: server.resource,
-      ...(scopes.length > 0 ? { scope: scopes.join(" ") } : {}),
-    });
-    return { url: authorizationUrl.toString(), verifier: codeVerifier };
+    try {
+      const { authorizationUrl, codeVerifier } = await startAuthorization(server.issuer, {
+        metadata: server.metadata,
+        clientInformation: clientInformation(
+          mcpClient.clientId,
+          mcpClient.authMethod,
+          mcpClient.clientSecret,
+        ),
+        redirectUrl: callbackUrl,
+        state,
+        resource: server.resource,
+        ...(scopes.length > 0 ? { scope: scopes.join(" ") } : {}),
+      });
+      return { url: authorizationUrl.toString(), verifier: codeVerifier };
+    } catch {
+      throw refuse(provider, "couldn't be asked for authorization with what its metadata lists.");
+    }
   }
 
   /** Exchanges a code. Throws ProviderCallError when the server refuses. */
@@ -347,7 +465,7 @@ export function createMcp(deps: {
     verifier: string,
   ): Promise<OAuthTokens> {
     const metadata = await serverMetadata(provider, binding.issuer);
-    return call((fetchFn) =>
+    return call(provider, (fetchFn) =>
       exchangeAuthorization(binding.issuer, {
         metadata,
         clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),
@@ -368,7 +486,7 @@ export function createMcp(deps: {
     refreshToken: string,
   ): Promise<OAuthTokens> {
     const metadata = await serverMetadata(provider, binding.issuer);
-    return call((fetchFn) =>
+    return call(provider, (fetchFn) =>
       refreshAuthorization(binding.issuer, {
         metadata,
         clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),

@@ -15,7 +15,8 @@
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@nangohq/providers": "0.72.10"
+    "@nangohq/providers": "0.72.10",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@open-connect/fake-provider": "workspace:*",

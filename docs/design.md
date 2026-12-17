@@ -114,21 +114,32 @@ connections: {
 **Connect.** When the person presses Continue:
 1. **Server URL:** the catalog's `mcp_server_url`, or else `proxy.base_url` joined with `mcp_endpoint`. `overrides.mcp_server_url` replaces it.
 2. **Protected-resource metadata** (RFC 9728) for that URL. It must exist, its `resource` must cover the server URL, and it must name an authorization server.
-3. **Authorization-server metadata** (RFC 8414, or OpenID discovery). Its `issuer` must match the URL it was found at, it must list PKCE `S256`, and every endpoint must be https (plain http only on localhost).
+3. **Authorization-server metadata** (RFC 8414, or OpenID discovery). Its `issuer` must match the URL it was found at, it must list PKCE `S256` and the `code` response type, and every endpoint must pass the host rules below.
 4. **The client,** per connection and issuer:
    - a client ID metadata document, when the connection sets `clientMetadataUrl` and the server says it takes them;
    - else the stored registration, while it still names this app's callback and its secret hasn't expired;
-   - else a new dynamic registration (`client_secret_basic` when the server allows it), stored in `client_registrations` with the whole client information sealed.
+   - else a new dynamic registration (`client_secret_basic` when the server allows it), stored in `client_registrations` with the whole client information sealed. The registration asks for no `scope`, so a later connect that needs more scopes isn't refused by a client limited to the first connect's.
+   - A stored registration that can't be decrypted or read is deleted, and the connect is refused; the next try registers again.
    - A catalog entry with `client_registration: "static"` needs a client registered ahead of time; open-connect refuses it with a `config_error` for now.
 5. **Authorize** with PKCE S256 and the RFC 8707 `resource` (the metadata's `resource`, verbatim). The scopes are the enabled tools' scopes; when there are none, the ones the protected-resource metadata lists.
 
-Any failure in steps 2 to 4 is a `provider_error` refusal that says which check failed. Nothing is registered, and the connect link stays usable for a retry.
+Any failure in steps 2 to 5 is a `provider_error` refusal that names the check that failed. The message never repeats what the server sent (an issuer, a resource, an endpoint URL). Nothing is registered, and the connect link stays usable for a retry.
+
+**Host rules.** A malicious MCP server or authorization server could point open-connect's server-side calls at the app's own network. So every URL from discovery (the authorization servers, the endpoints) and every URL the SDK fetches, redirects included, is checked:
+- **Dev mode,** when the configured MCP server URL is itself loopback (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`): https anywhere, plain http only to loopback, private or link-local hosts. No DNS check.
+- **Otherwise:** https only. Refused: the names `localhost` and `*.localhost`, and IP literals that are loopback, unspecified (0.0.0.0/8, `::`), private (RFC 1918, `fc00::/7`), link-local (169.254.0.0/16, `fe80::/10`) or CGNAT (100.64.0.0/10), IPv4-mapped IPv6 included. Before each fetch the host name is looked up, and the fetch is refused if any address is in those ranges or the name doesn't resolve.
+- This refusal carries no `providerStatus`, so it reveals nothing about what answers on an internal port.
+- **Limit:** the lookup and the connect are separate, so DNS rebinding between them isn't stopped. Closing that needs the connect pinned to the checked address.
+
+**Mix-up (RFC 9207).** The state row records whether the authorization server advertises `authorization_response_iss_parameter_supported`. At the callback, a present `iss` that isn't the issuer exactly is always refused, and a missing `iss` is refused when the server advertised it. Both are a `flow_error`, and no code is exchanged.
 
 The state row also holds the issuer, the resource, the client id and its sealed secret. The callback is the same route as for OAuth2, and the code exchange sends the same `resource`.
 
 **The credential** keeps the server URL, resource, issuer, client id and client authentication method in its metadata (`metadata.mcp`). The client secret is sealed inside the credential's secret, so a refresh never depends on a registration made later.
 
-**Refresh** fetches the authorization-server metadata again from the issuer, then refreshes with the same `resource`, under the credential's lock like any refresh.
+**Config binding.** A credential is used only while its `metadata.mcp.serverUrl` matches (normalised) the MCP server URL the connection names now. When the config names another server, `token()` refuses with `reconsent_required` and doesn't refresh against the old issuer.
+
+**Refresh** fetches the authorization-server metadata again from the issuer and runs the same checks (issuer, S256, host rules), then refreshes with the same `resource`, under the credential's lock like any refresh.
 - `invalid_grant`: the credential is revoked, as for any provider.
 - `invalid_client`, at refresh or at the code exchange: the server no longer knows the client. open-connect deletes that registration, so the next connect registers again, and the person must connect again.
 

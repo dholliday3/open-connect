@@ -80,6 +80,7 @@ describe("MCP discovery refusals", () => {
     ["server metadata for another issuer", { issuer: "https://issuer.example" }, /must match/],
     ["no code_challenge_methods_supported", { codeChallengeMethods: null }, /PKCE with S256/],
     ["only plain PKCE", { codeChallengeMethods: ["plain"] }, /PKCE with S256/],
+    ["no code response type", { responseTypes: ["token"] }, /authorization code response type/],
     [
       "an authorization server on plain http",
       { authorizationServer: "http://as.example.com" },
@@ -107,7 +108,133 @@ describe("MCP discovery refusals", () => {
   });
 });
 
+describe("MCP refusal messages", () => {
+  const cases: [string, Partial<McpQuirks>][] = [
+    ["issuer", { issuer: "https://issuer.example/PLANTED-text" }],
+    ["resource", { resource: "https://elsewhere.example/PLANTED-text" }],
+    ["authorization server", { authorizationServer: "http://PLANTED-text.example" }],
+  ];
+  it.each(cases)("never repeat the server's %s", async (_name, quirks) => {
+    const server = await mcpServer(quirks);
+    const s = setup({ linear: linear(server) });
+    const refused = (await begin(s).catch((e: unknown) => e)) as Refusal;
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused.message.toLowerCase()).not.toContain("planted");
+  });
+});
+
+describe("MCP authorization responses (RFC 9207)", () => {
+  it("accepts an iss that names the issuer", async () => {
+    const server = await mcpServer({ issParameter: true });
+    const s = setup({ linear: linear(server) });
+    const { begun } = await begin(s);
+    const callback = new URL(await server.approve(begun.url));
+    expect(callback.searchParams.get("iss")).toBe(server.url);
+    await s.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    expect(server.calls.authorization_code).toBe(1);
+  });
+
+  const cases: [string, boolean, (params: URLSearchParams) => void][] = [
+    ["a missing iss when the server promises one", true, (p) => p.delete("iss")],
+    ["an iss for another issuer", true, (p) => p.set("iss", "https://attacker.example")],
+    [
+      "an iss the server never promised that doesn't match",
+      false,
+      (p) => p.set("iss", "https://attacker.example"),
+    ],
+  ];
+  it.each(cases)("refuses %s and exchanges no code", async (_name, issParameter, tamper) => {
+    const server = await mcpServer({ issParameter });
+    const s = setup({ linear: linear(server) });
+    const { begun } = await begin(s);
+    const callback = new URL(await server.approve(begun.url));
+    tamper(callback.searchParams);
+    const refused = await s.engine
+      .finishConnect(callback.searchParams, begun.browserNonce)
+      .catch((e: unknown) => e);
+    expect((refused as { code?: string }).code).toBe("flow_error");
+    expect(String((refused as Error).message)).toMatch(/didn't come from the authorization server/);
+    expect(server.calls.authorization_code).toBe(0);
+    expect(await s.storage.getCredential("linear", alice)).toBeNull();
+  });
+});
+
+describe("MCP credentials and the current config", () => {
+  it("asks for reconsent, without refreshing, when the connection now names another MCP server", async () => {
+    const one = await mcpServer();
+    const two = await mcpServer();
+    const storage = memoryStorage();
+    const keys = { current: "k1", keys: { k1: key() } };
+    const before = setup({ linear: linear(one) }, { storage, keys });
+    await connect(before, one);
+    const { expiresAt } = await before.engine.access("linear", alice);
+
+    const moved = setup({ linear: linear(two) }, { storage, keys });
+    const fresh = (await moved.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+    expect(fresh.code).toBe("reconsent_required");
+    moved.clock.now = expiresAt! + 1;
+    const expired = (await moved.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+    expect(expired.code).toBe("reconsent_required");
+    expect(one.calls.refresh_token + two.calls.refresh_token).toBe(0);
+  });
+
+  const changes: [string, (server: FakeMcpServer) => void, RegExp][] = [
+    ["its issuer", (server) => (server.quirks.issuer = "https://issuer.example"), /must match/],
+    ["PKCE S256", (server) => (server.quirks.codeChallengeMethods = ["plain"]), /PKCE with S256/],
+  ];
+  it.each(changes)("refuses to refresh when the server drops %s", async (_name, change, message) => {
+    const server = await mcpServer();
+    const s = setup({ linear: linear(server) });
+    await connect(s, server);
+    const { expiresAt } = await s.engine.access("linear", alice);
+    change(server);
+    s.clock.now = expiresAt! - 1000;
+    const refused = (await s.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(message);
+    expect(server.calls.refresh_token).toBe(0);
+  });
+});
+
 describe("MCP client registrations", () => {
+  it("never keeps the client secret in the clear in the sign-in's state row", async () => {
+    const server = await mcpServer();
+    const inner = memoryStorage();
+    const flows: unknown[] = [];
+    const storage: Storage = {
+      ...inner,
+      saveFlow: async (row) => {
+        flows.push(row);
+        return inner.saveFlow(row);
+      },
+    };
+    const s = setup({ linear: linear(server) }, { storage });
+    await begin(s);
+    const [secret] = [...server.clients.values()].map((client) => client.secret);
+    expect(secret).toBeTruthy();
+    expect(JSON.stringify(flows)).toContain("clientSecret");
+    expect(JSON.stringify(flows)).not.toContain(secret);
+  });
+
+  it("removes a stored registration it can't read, refuses, and registers anew on the next try", async () => {
+    const server = await mcpServer();
+    const storage = memoryStorage();
+    const s = setup({ linear: linear(server) }, { storage });
+    await connect(s, server);
+    const [row] = await storage.listRegistrations();
+    // Sealed under a key this engine doesn't hold.
+    const other = setup({ linear: linear(server) }, { keys: { current: "k9", keys: { k9: key() } } });
+    await storage.saveRegistration({ ...row!, secret: other.engine.keyring.seal("{}", "elsewhere") });
+    const link = await s.engine.connectUrl({ connection: "linear", principal: bob });
+    const session = new URL(link).searchParams.get("session")!;
+    const refused = (await s.engine.beginConnect(session).catch((e: unknown) => e)) as Refusal;
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused.code).toBe("provider_error");
+    expect(await storage.listRegistrations()).toEqual([]);
+    await s.engine.beginConnect(session);
+    expect(server.calls.register).toBe(2);
+  });
+
   it("never keeps the client secret in the clear, nor puts it in a refusal or a report", async () => {
     const server = await mcpServer();
     const s = setup({ linear: linear(server) });

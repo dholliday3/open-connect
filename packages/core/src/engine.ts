@@ -9,7 +9,7 @@ import {
   sha256,
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import { createMcp, MCP_MODES, type McpBinding, mcpBinding } from "./mcp.js";
+import { createMcp, MCP_MODES, type McpBinding, mcpBinding, mcpServerMatches } from "./mcp.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -393,14 +393,8 @@ export function createEngine(options: OpenConnectOptions) {
         const server = await mcp.discover(provider);
         // With no scope from the tools or the config, ask for what the server lists (MCP scope selection).
         if (scopes.length === 0 && requested === undefined) scopes = server.scopesSupported ?? [];
-        const client = await mcp.client(
-          session.connection,
-          def,
-          provider,
-          server,
-          scopes.join(" ") || undefined,
-        );
-        ({ url, verifier } = await mcp.authorize(server, client, scopes, state));
+        const client = await mcp.client(session.connection, def, provider, server);
+        ({ url, verifier } = await mcp.authorize(provider, server, client, scopes, state));
         const binding: McpBinding = {
           serverUrl: server.serverUrl,
           resource: server.resource,
@@ -410,6 +404,7 @@ export function createEngine(options: OpenConnectOptions) {
         };
         mcpData = {
           mcp: binding,
+          ...(server.issParameter ? { issRequired: true } : {}),
           ...(client.clientSecret
             ? { clientSecret: keyring.seal(client.clientSecret, `state-client\u0000${stateId}`) }
             : {}),
@@ -543,6 +538,17 @@ export function createEngine(options: OpenConnectOptions) {
         : "error"
       : undefined;
     try {
+      // RFC 9207: an `iss` that isn't the issuer we sent the person to is a mix-up; so is a missing one the server promised.
+      const flowBinding = mcpBinding(flow.data);
+      if (flowBinding) {
+        const iss = query.get("iss");
+        if (iss === null ? flow.data.issRequired === true : iss !== flowBinding.issuer) {
+          throw new OpenConnectError(
+            "flow_error",
+            "The answer to this sign-in didn't come from the authorization server it was sent to. Start the connect flow again.",
+          );
+        }
+      }
       if (denial) {
         const code = denial;
         await audit({
@@ -841,12 +847,31 @@ export function createEngine(options: OpenConnectOptions) {
     );
   }
 
+  /** An MCP credential is used only with the server URL it was made for; the config may since name another. */
+  async function checkMcpServer(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+  ): Promise<void> {
+    if (!MCP_MODES.has(provider.auth_mode)) return;
+    const binding = mcpBinding(row.metadata);
+    if (!binding || !mcpServerMatches(binding, provider)) {
+      throw await reconsentRefusal(
+        connection,
+        principal,
+        `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`,
+      );
+    }
+  }
+
   async function refresh(
     connection: string,
     principal: Principal,
     provider: ResolvedProvider,
     row: CredentialRow,
   ): Promise<CredentialRow> {
+    await checkMcpServer(connection, principal, provider, row);
     const def = definition(connection);
     const secret = openSecret(row);
     const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
@@ -999,6 +1024,7 @@ export function createEngine(options: OpenConnectOptions) {
     if (row?.status === "revoked") {
       throw await reconsentRefusal(connection, owner, `The ${provider.display_name} connection was revoked.`);
     }
+    if (row) await checkMcpServer(connection, owner, provider, row);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
     if (!row || needsRefresh(provider, row, now())) {

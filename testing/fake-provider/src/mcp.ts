@@ -23,6 +23,10 @@ export interface McpQuirks {
   rejectRefresh: boolean;
   /** Token lifetime in seconds. Default 3600. */
   expiresIn: number;
+  /** response_types_supported. Default ["code"]. */
+  responseTypes: string[];
+  /** Advertise and send `iss` on authorization responses (RFC 9207). */
+  issParameter: boolean;
 }
 
 interface Client {
@@ -66,6 +70,8 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     registration: true,
     rejectRefresh: false,
     expiresIn: 3600,
+    responseTypes: ["code"],
+    issParameter: false,
     ...quirks,
   };
   const clients = new Map<string, Client>();
@@ -203,7 +209,8 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
           authorization_endpoint: `${url}/authorize`,
           token_endpoint: `${url}/token`,
           ...(q.registration ? { registration_endpoint: `${url}/register` } : {}),
-          response_types_supported: ["code"],
+          response_types_supported: q.responseTypes,
+          ...(q.issParameter ? { authorization_response_iss_parameter_supported: true } : {}),
           grant_types_supported: ["authorization_code", "refresh_token"],
           token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
           ...(q.codeChallengeMethods ? { code_challenge_methods_supported: q.codeChallengeMethods } : {}),
@@ -242,6 +249,7 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
         const redirect = new URL(p.get("redirect_uri") ?? "");
         redirect.searchParams.set("code", code);
         if (p.get("state")) redirect.searchParams.set("state", p.get("state")!);
+        if (q.issParameter) redirect.searchParams.set("iss", q.issuer ?? url);
         response.writeHead(302, { location: redirect.toString() });
         return response.end();
       }
