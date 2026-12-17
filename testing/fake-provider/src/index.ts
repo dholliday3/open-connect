@@ -82,7 +82,14 @@ function escapeHtml(value: string): string {
 }
 
 /** Starts a local OAuth2 provider on a free port. */
-export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<FakeProvider> {
+/**
+ * Starts the fake provider on 127.0.0.1. `port` 0 (the default) picks a free one; the end-to-end
+ * run passes a fixed port so example apps in other processes can find it.
+ */
+export async function startFakeProvider(
+  quirks: Partial<Quirks> = {},
+  options: { port?: number } = {},
+): Promise<FakeProvider> {
   const q: Quirks = {
     scopeSeparator: " ",
     tokenBody: "form",
@@ -243,7 +250,7 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
       return send(response, 404, { error: "not_found" });
     })().catch(() => send(response, 500, { error: "server_error" }));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => server.listen(options.port ?? 0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${port}`;
 

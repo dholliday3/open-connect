@@ -70,6 +70,19 @@ export interface OpenConnectOptions {
   tools?: Record<string, ToolDefinition>;
   grants?: Grants;
   groups?: GroupResolver;
+  /**
+   * Tells the connect routes who is signed in, from the request (your session cookie, for example).
+   * With it, a connect link only works for the principal it was made for, the callback checks the
+   * same person finishes, and the routes that list and disconnect connections are on. The connect
+   * routes need either this or `allowBearerLinks`.
+   */
+  authenticate?: (request: Request) => Promise<Principal | null> | Principal | null;
+  /**
+   * Serve the connect routes without `authenticate`. A connect link is then a bearer link: whoever
+   * opens it within its lifetime connects their own account to the principal it names, so only
+   * send links privately (a DM, not a shared channel). Off unless you set it.
+   */
+  allowBearerLinks?: boolean;
   /** Origins a `returnTo` may point at. Defaults to the origin of `baseUrl`. */
   allowedReturnOrigins?: string[];
   /** Replaces global fetch for calls to providers. */

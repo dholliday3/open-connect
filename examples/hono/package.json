@@ -1,0 +1,20 @@
+{
+  "name": "@open-connect/example-hono",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "@open-connect/core": "workspace:*",
+    "@open-connect/postgres": "workspace:*",
+    "hono": "5.0.3",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@open-connect/fake-provider": "workspace:*",
+    "@types/pg": "8.23.1"
+  }
+}

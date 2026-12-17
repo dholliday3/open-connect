@@ -77,15 +77,16 @@ Together, the code can only do what is enabled, and only for the people the conf
 1. The app calls `connectUrl({ connection, principal, returnTo })` and sends the person to the link it returns: `GET /connect/:connection?session=…`. The route is mounted by the app, or served by the service.
    - The session is random, single-use and lives 10 minutes. It names the principal, so a link can't be edited to connect someone else's account.
    - A principal is never read from the query string.
-   - With an `authenticate` hook, the route also checks that the signed-in principal is the one the link names. Without it, the link is a bearer link: whoever opens it in time connects their account to that principal.
+   - The GET only shows a Continue button; the session is used when the person presses it (a POST), so link previews can't use it up.
+   - With an `authenticate` hook, the route also checks that the signed-in principal is the one the link names, and the callback checks it again. Without it (only with `allowBearerLinks: true`), the link is a bearer link: whoever opens it in time connects their account to that principal.
 2. open-connect works out the scopes:
    - the union of the enabled tools on that connection;
    - or the scopes the request names, if they are a subset of that union.
 3. It stores a state row (state, PKCE verifier, principal, scopes, return URL, expiry), sets a cookie that ties the state to this browser, then redirects to the provider's authorize URL built from the catalog. The catalog supplies `authorization_params`, `scope_separator`, PKCE unless `disable_pkce` is set, and any `authorization_url_replacements`.
-4. The provider redirects to `/connect/callback`. open-connect checks the state and the browser cookie, consuming the state so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
+4. The provider redirects to `/connect/callback`. open-connect checks the state, the browser cookie and, with `authenticate`, that the person signed in is the one who started, consuming the state so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
 5. It reads the token response using `token_response`, `alternate_access_token_response_path` and `token_response_metadata`. It stores the credential encrypted, along with the granted scopes the provider reported.
 6. If the provider has a post-connection hook that we implement (for example HubSpot's `portalId`), it runs and fills in the connection metadata.
-7. It redirects to `return_to`.
+7. It redirects to `return_to` with `connected=<connection>`. When the provider sends the person back with an error (they clicked Deny) or the code exchange fails, it redirects with `connect_error=<code>&connection=<connection>` instead, where the code is the provider's (`access_denied`) or open-connect's (`provider_error`). Before the state and the browser cookie check out, `return_to` can't be trusted, so a bad callback gets a page, never a redirect.
 
 ### MCP OAuth
 
@@ -164,6 +165,27 @@ connect.handler                                  // (Request) => Promise<Respons
 connect.connections.list({ principal }) / .revoke(connection, principal)
 connect.audit.list({ limit })
 ```
+
+**Connect routes.** `connect.handler` is one `(Request) => Promise<Response>`, mounted at `baseUrl`. With Hono: `app.all("/connect/*", (c) => connect.handler(c.req.raw))`. With Next.js: export it as `GET`, `POST` and `DELETE` from `app/api/connect/[...path]/route.ts`. Both are in `examples/`.
+
+| Route | What it does |
+|---|---|
+| `GET {base}/:connection?session=…` | Shows a Continue button. It doesn't touch the link |
+| `POST {base}/:connection` | Starts the connect when the person presses Continue: a page that forwards to the provider, or a form for API-key and basic-auth providers |
+| `GET {base}/callback` | Finishes an OAuth connect |
+| `POST {base}/form` | Stores what a connect form posted. A value the catalog's pattern rejects shows the form again |
+| `GET {base}/connections` | The signed-in principal's connections, every configured one with `connected` (needs `authenticate`) |
+| `DELETE {base}/connections/:connection` | Revokes and deletes the signed-in principal's credential (needs `authenticate`) |
+
+- **authenticate:** `(request) => Principal | null`, from the app's own session. With it, a link opens only for the principal it names, the callback finishes only for that same principal, and the list and disconnect routes are on. The principal always comes from it, never from the request. A refusal at either step (wrong person, signed out, wrong path) puts the link back, so the right person can still use it.
+- **allowBearerLinks:** the routes refuse to run (a `config_error` when `connect.handler` is first read) unless `authenticate` is set or `allowBearerLinks: true`. A bearer link connects whoever opens it to the principal it names, so it belongs in a private message only. Apps that never mount the routes need neither.
+- **Why a forwarding page:** Chrome and Safari apply a page's CSP `form-action` to the redirects that follow a form post, and the provider's origin can't always be listed ahead of time (MCP servers are found by discovery). So the POST answers with a page that moves on by meta refresh, which CSP doesn't govern, plus a plain link.
+- **authenticate's cookie must be SameSite=Lax (or None).** The callback is a cross-site navigation from the provider, so a Strict session cookie isn't sent and the callback refuses with a message that says so.
+- **Why Continue:** link previews (Slack, mail scanners) and frameworks that fetch a redirect target on the server send GETs. The link is used only on the POST, so those can't use it up.
+- **The browser cookie:** over https it is `__Host-oc_<hash of the state>` with `Path=/` and `Secure`, so a sibling subdomain or plain http can't plant one. Over http (local development) it is `oc_<hash of the state>` with `Path` the callback. Always `HttpOnly`, `SameSite=Lax`, and it lives as long as the state. Lax is what lets it ride the provider's top-level redirect back.
+- **Pages:** no-store, no referrer (links and callbacks carry single-use secrets), no framing, and a CSP that only lets forms post to `baseUrl`'s origin. A failure shows a message written for people; anything unexpected shows a generic page and goes to `onError`.
+- **Cross-site requests:** `DELETE` needs a CORS preflight these routes never approve. Every non-GET request that sends an `Origin` must send an allowed one, and the Continue and form POSTs also refuse `Sec-Fetch-Site: cross-site`, so another site can't start a flow in someone's browser.
+- **Names:** a connection's name is a path segment, so it must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` and can't be `callback`, `form` or `connections`. Checked at startup.
 
 A refusal is a typed error:
 - `code`: one of `not_granted`, `missing_scope`, `not_connected`, `reconsent_required`, `provider_error`, `unavailable`;
