@@ -1,10 +1,12 @@
 export type { AuthMode, ProviderOverrides, ProviderSpec, ResolvedProvider } from "./catalog.js";
 export { catalog, SUPPORTED_AUTH_MODES } from "./catalog.js";
-export { Keyring, type Sealed } from "./crypto.js";
+export { credentialAad, Keyring, registrationAad, type Sealed } from "./crypto.js";
 export type { ConnectSessionInput } from "./engine.js";
+export { FLOW_TTL_MS } from "./engine.js";
 export type { OpenConnectErrorCode, RefusalCode, RefusalDetails } from "./errors.js";
 export { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 export { type ConnectionInfo, type OpenConnect, openConnect } from "./open-connect.js";
+export { type RotateResult, rotateKeys } from "./rotate.js";
 export type {
   AuditDecision,
   AuditEvent,

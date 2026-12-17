@@ -204,11 +204,15 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 | Table | Columns |
 |---|---|
-| `connections` | id, connection name, provider, principal type, principal id, granted scopes, metadata (JSON), status, created and updated times |
-| `credentials` | connection id, kind, ciphertext, key id, expires at, refreshed at |
-| `oauth_states` | state, connection, principal, scopes, PKCE verifier, return URL, expires at |
-| `client_registrations` | MCP dynamic or CIMD client registrations per connection |
-| `audit_events` | time, principal, tool, connection, decision, refusal code, caller |
+| `credentials` | id, connection, principal type and id (unique together), provider, status, granted scopes, metadata (JSON), ciphertext, key id, expires, created, updated and refreshed times |
+| `flows` | id (a hash of the secret), kind (connect session, OAuth state or form session), connection, principal, expires at, data (JSON; the PKCE verifier inside is sealed) |
+| `client_registrations` | MCP dynamic or CIMD client registrations per connection and issuer, secret sealed |
+| `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
+| `schema_migrations` | version, name, applied at |
+
+Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
+
+**Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the tables, and the migration revokes the schema from `PUBLIC`, so no other role can read it unless someone grants it. A superuser and members of `pg_read_all_data` can still read the rows; they see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
 
 Grants and tools live in config, so they are reviewed like code.
 

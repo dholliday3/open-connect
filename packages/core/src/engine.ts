@@ -1,5 +1,13 @@
 import { type AuthMode, catalog, type FieldSchema, type ResolvedProvider } from "./catalog.js";
-import { Keyring, pkceChallenge, randomToken, type Sealed, safeEqual, sha256 } from "./crypto.js";
+import {
+  credentialAad,
+  Keyring,
+  pkceChallenge,
+  randomToken,
+  type Sealed,
+  safeEqual,
+  sha256,
+} from "./crypto.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import {
   type ClientSecrets,
@@ -125,9 +133,6 @@ export function createEngine(options: OpenConnectOptions) {
   function client(def: ConnectionDefinition): ClientSecrets {
     return { clientId: def.clientId, clientSecret: def.clientSecret };
   }
-
-  const credentialAad = (connection: string, principal: Principal) =>
-    `credential\u0000${connection}\u0000${principalKey(principal)}`;
 
   function sealSecret(connection: string, principal: Principal, secret: CredentialSecret) {
     return keyring.seal(JSON.stringify(secret), credentialAad(connection, principal));
