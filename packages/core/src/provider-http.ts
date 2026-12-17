@@ -134,7 +134,34 @@ export interface ParsedTokens {
   refreshToken?: string;
   expiresAt: number | null;
   scopes?: string[];
+  /** Catalog metadata that is safe to list. */
   metadata: Record<string, unknown>;
+  /** Catalog metadata that is itself a credential; stored only inside the sealed secret. */
+  secretMetadata: Record<string, unknown>;
+}
+
+/**
+ * token_response_metadata keys whose values work as credentials, so they are sealed with the token.
+ * Checked against every key in the pinned catalog: the rest are ids, names and API base URLs.
+ * - incoming_webhook.url: Slack says "Your webhook URL contains a secret" (docs.slack.dev/messaging/sending-messages-using-incoming-webhooks).
+ * - id_token: an OpenID Connect ID token is a signed bearer assertion of the user's identity.
+ */
+export const SECRET_METADATA: ReadonlySet<string> = new Set(["incoming_webhook.url", "id_token"]);
+
+/** Reads the catalog's token_response_metadata paths from a token response, split into listable and sealed. */
+export function readMetadata(
+  provider: ResolvedProvider,
+  body: Record<string, unknown>,
+): { metadata: Record<string, unknown>; secretMetadata: Record<string, unknown> } {
+  const metadata: Record<string, unknown> = {};
+  const secretMetadata: Record<string, unknown> = {};
+  for (const path of provider.token_response_metadata ?? []) {
+    const value = readPath(body, path);
+    if (value === undefined) continue;
+    if (SECRET_METADATA.has(path)) secretMetadata[path] = value;
+    else metadata[path] = value;
+  }
+  return { metadata, secretMetadata };
 }
 
 function asString(value: unknown): string | undefined {
@@ -175,17 +202,14 @@ export function parseTokenResponse(
   }
   const accessToken = asString(readPath(source, tokenField));
   if (!accessToken) return null;
-  const metadata: Record<string, unknown> = {};
-  for (const path of provider.token_response_metadata ?? []) {
-    const value = readPath(body, path);
-    if (value !== undefined) metadata[path] = value;
-  }
+  const { metadata, secretMetadata } = readMetadata(provider, body);
   const refreshToken = asString(readPath(source, provider.token_response?.refresh_token ?? "refresh_token"));
   const scopes = splitScopes(source.scope ?? body.scope, provider.scope_separator);
   return {
     accessToken,
     expiresAt: expiryFrom(provider, source, now),
     metadata,
+    secretMetadata,
     ...(refreshToken ? { refreshToken } : {}),
     ...(scopes ? { scopes } : {}),
   };

@@ -40,12 +40,17 @@ export interface ConnectionDefinition {
   connectionConfig?: Record<string, string>;
   /** Replacements for catalog fields, for this connection only. */
   overrides?: ProviderOverrides;
-  /** GitHub App: the numeric app id. */
+  /** GitHub App: the numeric app id, the `iss` of the app JWT. */
   appId?: string;
-  /** GitHub App: the app's private key (PEM). */
+  /** GitHub App: the app's private key (PEM). Read from config (an env var); never stored or logged. */
   privateKey?: string;
   /** Slack: the app id whose manifest `slack.syncManifest` updates. */
   slackAppId?: string;
+  /**
+   * Slack: the rest of the app manifest (`display_information.name` at least). `oauth_config.scopes`
+   * is always replaced by the enabled tools' scopes, and the connect callback is added to the redirect URLs.
+   */
+  slackManifest?: Record<string, unknown>;
   /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */
   narrowTokens?: boolean;
   /**
@@ -105,8 +110,10 @@ export interface TokenRequest {
   connection: string;
   principal: Principal;
   tool: string;
-  /** GitHub App: the repositories this token may reach. */
+  /** GitHub App: the repositories this token may reach, by name (`repo` or `owner/repo`). At most 500. */
   repositories?: string[];
+  /** GitHub App: narrow further than the tool's declared permissions. Must be within them. */
+  permissions?: Record<string, "read" | "write" | "admin">;
   /** Who asked, recorded in the audit event (for example a service token name). */
   caller?: string;
   /** Put a connect link in not_connected, reconsent_required and missing_scope refusals. Default true. */

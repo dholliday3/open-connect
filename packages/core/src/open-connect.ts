@@ -1,10 +1,12 @@
 import { createChecks } from "./checks.js";
 import { type ConnectSessionInput, createEngine } from "./engine.js";
+import { createGitHub } from "./github.js";
 import { createHandler } from "./routes.js";
+import { createSlack, isInternalConnection } from "./slack.js";
 import type { CredentialRow } from "./storage.js";
 import type { OpenConnectOptions, Principal, TokenRequest, TokenResult } from "./types.js";
 
-/** What a connection looks like to the app: never the secret. */
+/** What a connection looks like to the app: never the secret, nor metadata that is a secret (it is sealed with it). */
 export interface ConnectionInfo {
   connection: string;
   principal: Principal;
@@ -37,7 +39,8 @@ function info(row: CredentialRow): ConnectionInfo {
  */
 export function openConnect(options: OpenConnectOptions) {
   const engine = createEngine(options);
-  const checks = createChecks(engine);
+  const github = createGitHub(engine);
+  const checks = createChecks(engine, github);
   let handler: ((request: Request) => Promise<Response>) | undefined;
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
@@ -48,11 +51,17 @@ export function openConnect(options: OpenConnectOptions) {
     connectUrl: (input: ConnectSessionInput): Promise<string> => engine.connectUrl(input),
     connections: {
       async list(filter: { principal?: Principal; connection?: string } = {}): Promise<ConnectionInfo[]> {
-        return (await engine.storage.listCredentials(filter)).map(info);
+        return (await engine.storage.listCredentials(filter))
+          .filter((row) => !isInternalConnection(row.connection))
+          .map(info);
       },
       /** Revokes at the provider where it can, then deletes the stored credential. */
       revoke: (connection: string, principal: Principal) => engine.disconnect(connection, principal),
     },
+    /** Slack: the manifest built from the enabled tools, its sync, and the app configuration token. */
+    slack: createSlack(engine),
+    /** GitHub App: link an installation to a principal; token() then mints narrowed installation tokens. */
+    github: { linkInstallation: github.linkInstallation },
     audit: {
       list: (query: { limit: number }) => engine.storage.listAudit(query),
     },

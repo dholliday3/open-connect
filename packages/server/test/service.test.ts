@@ -502,9 +502,10 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       } finally {
         fake.quirks.extraTokenFields = undefined;
       }
-      // The engine stored it, so the service had it to leak.
+      // The engine seals it (M7), so even the library's own listing doesn't carry it.
       const [stored] = await service.connect.connections.list({ principal: hank });
-      expect(stored?.metadata).toEqual({ "incoming_webhook.url": WEBHOOK_SECRET });
+      expect(stored?.status).toBe("active");
+      expect(JSON.stringify(stored)).not.toContain(WEBHOOK_SECRET);
 
       const response = await fetch(`${base}/v1/connections?principal=user:hank`, {
         headers: { authorization: `Bearer ${DWIGHT_TOKEN}` },
