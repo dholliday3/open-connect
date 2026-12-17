@@ -189,3 +189,4 @@ Also:
 2. **Groups in service mode:** an identity-provider sync, or a signed claim from the caller.
 3. **Proxy mode,** where tokens never leave the service: only if a caller needs it, after M8.
 4. **Publishing:** an npm scope, and when.
+5. **Shared access config with open-memory:** both read the same `groups(principal)` resolver and grants format. Decide after open-memory's M3 whether that becomes a tiny shared package; until then, a shared fixture keeps the formats in step.
