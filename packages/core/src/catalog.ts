@@ -1,0 +1,176 @@
+import { randomBytes } from "node:crypto";
+import { getProvider, getProviders } from "@nangohq/providers";
+import { OpenConnectError } from "./errors.js";
+import { fillRecord, fillUrl, type TemplateVars, type ValueCheck } from "./template.js";
+
+export type AuthMode =
+  | "OAUTH2"
+  | "OAUTH2_CC"
+  | "API_KEY"
+  | "BASIC"
+  | "MCP_OAUTH2"
+  | "MCP_OAUTH2_GENERIC"
+  | "JWT"
+  | "TWO_STEP"
+  | "APP";
+
+export const SUPPORTED_AUTH_MODES: readonly AuthMode[] = [
+  "OAUTH2",
+  "OAUTH2_CC",
+  "API_KEY",
+  "BASIC",
+  "MCP_OAUTH2",
+  "MCP_OAUTH2_GENERIC",
+  "JWT",
+  "TWO_STEP",
+  "APP",
+];
+
+export interface FieldSchema {
+  type?: string;
+  title?: string;
+  description?: string;
+  pattern?: string;
+  optional?: boolean;
+  secret?: boolean;
+  enum?: string[];
+  example?: string;
+  default_value?: string;
+  hidden?: boolean;
+}
+
+export interface JwtTemplate {
+  signing_key: string;
+  expires_in_ms: number;
+  header: { alg: string; typ?: string; kid?: string };
+  payload: Record<string, string | string[] | undefined>;
+}
+
+/** The catalog fields open-connect reads. Field names match `@nangohq/providers`. */
+export interface ProviderSpec {
+  display_name: string;
+  auth_mode: AuthMode;
+  authorization_url?: string;
+  authorization_params?: Record<string, string>;
+  authorization_url_replacements?: Record<string, string>;
+  token_url?: string;
+  token_params?: Record<string, string>;
+  token_headers?: Record<string, string>;
+  token_request_method?: "GET";
+  refresh_url?: string;
+  refresh_params?: Record<string, string>;
+  scope_separator?: string;
+  default_scopes?: string[];
+  disable_pkce?: boolean;
+  authorization_method?: "header" | "body";
+  token_request_auth_method?: "basic" | "none" | "custom" | "private_key_jwt";
+  body_format?: "form" | "json" | "query" | "xml";
+  alternate_access_token_response_path?: string;
+  token_response_metadata?: string[];
+  token_expiration_buffer?: number;
+  expires_in_unit?: "milliseconds";
+  token_response?: {
+    token: string;
+    token_expiration?: string;
+    token_expiration_strategy?: "expireAt" | "expireIn";
+    refresh_token?: string;
+  };
+  token_expires_in_ms?: number;
+  signature?: { protocol: string };
+  token?: JwtTemplate;
+  proxy?: { base_url?: string; headers?: Record<string, string> };
+  credentials?: Record<string, FieldSchema>;
+  connection_config?: Record<string, FieldSchema>;
+  registration_url?: string;
+  client_registration?: "dynamic" | "static" | "cimd";
+  registration_params?: Record<string, string | string[]>;
+  mcp_endpoint?: string;
+  mcp_server_url?: string;
+  post_connection_script?: string;
+}
+
+export type ProviderOverrides = Partial<ProviderSpec>;
+
+export interface ResolvedProvider extends ProviderSpec {
+  name: string;
+}
+
+const URL_FIELDS = [
+  "authorization_url",
+  "token_url",
+  "refresh_url",
+  "registration_url",
+  "mcp_server_url",
+] as const;
+
+/** The pinned provider catalog, read as data. */
+export const catalog = {
+  /** Looks up a provider, resolving aliases, applying overrides and filling `${connectionConfig.*}`. */
+  get(
+    name: string,
+    options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
+  ) {
+    const all = getProviders() ?? {};
+    const found = Object.hasOwn(all, name) ? getProvider(name) : null;
+    if (!found || typeof found !== "object") {
+      throw new OpenConnectError(
+        "config_error",
+        `Unknown provider "${name}". Use a name from @nangohq/providers.`,
+      );
+    }
+    // The package caches provider objects, so work on a copy.
+    const raw = structuredClone(found) as unknown as ProviderSpec;
+    const overrides = Object.fromEntries(
+      Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
+    ) as ProviderOverrides;
+    const merged: ProviderSpec = { ...raw, ...overrides };
+    if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
+      );
+    }
+    const connectionConfig = options.connectionConfig ?? {};
+    const vars: TemplateVars = { connectionConfig };
+    const check = checkAgainstSchema(name, merged.connection_config);
+    const where = (field: string) => `Provider "${name}" field ${field}`;
+    const resolved: ResolvedProvider = { ...merged, name };
+    for (const field of URL_FIELDS) {
+      const value = merged[field];
+      if (typeof value === "string") resolved[field] = fillUrl(value, vars, where(field), check);
+    }
+    if (merged.authorization_params) {
+      // Some providers ask for a fresh nonce as `${random}`.
+      resolved.authorization_params = fillRecord(
+        merged.authorization_params,
+        { ...vars, random: randomBytes(16).toString("hex") },
+        where("authorization_params"),
+        check,
+      );
+    }
+    if (merged.proxy?.base_url) {
+      resolved.proxy = {
+        ...merged.proxy,
+        base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
+      };
+    }
+    return resolved;
+  },
+};
+
+/** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
+function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema> | undefined): ValueCheck {
+  return (path, value) => {
+    if (!path.startsWith("connectionConfig.")) return undefined;
+    const key = path.slice("connectionConfig.".length);
+    const field = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+    if (!field) return undefined;
+    if (field.enum && !field.enum.includes(value)) {
+      return `Provider "${provider}": connectionConfig.${key} must be one of ${field.enum.join(", ")}.`;
+    }
+    if (field.pattern && !new RegExp(field.pattern).test(value)) {
+      return `Provider "${provider}": connectionConfig.${key} doesn't match the pattern ${field.pattern}.`;
+    }
+    return undefined;
+  };
+}
