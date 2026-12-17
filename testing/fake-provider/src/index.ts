@@ -35,6 +35,8 @@ export interface Quirks {
   omitScope?: boolean;
   /** Wait this long before answering the token endpoint, so concurrent callers overlap. */
   tokenDelayMs?: number;
+  /** Extra top-level fields in token responses, like Slack's `incoming_webhook`. */
+  extraTokenFields?: Record<string, unknown>;
 }
 
 export const CLIENT_ID = "fake-client-id";
@@ -104,6 +106,7 @@ export async function startFakeProvider(
       token_type: "bearer",
       expires_in: q.expiresIn,
       ...(q.omitScope ? {} : { scope: scopes.join(q.scopeSeparator) }),
+      ...q.extraTokenFields,
     };
     if (withRefresh) {
       const refresh = token("rt");

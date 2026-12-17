@@ -6,6 +6,10 @@ import type { CallerConfig } from "./config.ts";
 export interface Caller {
   name: string;
   connections: ReadonlySet<string>;
+  /** Refusals from /v1/token carry a connect link (design §7). */
+  refusalLinks: boolean;
+  /** May make links for, and revoke, the shared app credential. */
+  manageShared: boolean;
 }
 
 /** The sha256 of a service token, as hex: what the config stores. */
@@ -19,6 +23,9 @@ export function newToken(): string {
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
+
+/** A plain token must be at least as long as one newToken() makes: "oc_" plus 43 base64url characters. */
+export const MIN_TOKEN_LENGTH = newToken().length;
 
 /**
  * Checks the callers at startup and returns a lookup from an Authorization header to its caller.
@@ -38,6 +45,20 @@ export function callerTable(
         `Caller "${name}" needs exactly one of "token" or "tokenSha256".`,
       );
     }
+    if (hasToken && config.token!.length < MIN_TOKEN_LENGTH) {
+      throw new OpenConnectError(
+        "config_error",
+        `Caller "${name}" has a token shorter than ${MIN_TOKEN_LENGTH} characters. Make one with \`open-connect-server new-token\`.`,
+      );
+    }
+    for (const flag of ["refusalLinks", "manageShared"] as const) {
+      if (config[flag] !== undefined && typeof config[flag] !== "boolean") {
+        throw new OpenConnectError(
+          "config_error",
+          `Caller "${name}" has a "${flag}" that isn't true or false.`,
+        );
+      }
+    }
     if (hasHash && !SHA256_HEX.test(config.tokenSha256!)) {
       throw new OpenConnectError(
         "config_error",
@@ -56,7 +77,15 @@ export function callerTable(
     if (entries.some((entry) => entry.hash.equals(hash))) {
       throw new OpenConnectError("config_error", `Caller "${name}" has the same token as another caller.`);
     }
-    entries.push({ caller: { name, connections: new Set(config.connections) }, hash });
+    entries.push({
+      caller: {
+        name,
+        connections: new Set(config.connections),
+        refusalLinks: config.refusalLinks === true,
+        manageShared: config.manageShared === true,
+      },
+      hash,
+    });
   }
 
   return (authorization) => {

@@ -18,7 +18,21 @@ export interface ClientOptions {
   token: string;
   /** Replaces global fetch. */
   fetch?: typeof fetch;
+  /**
+   * Gives up on a call after this many milliseconds, as an `unavailable` refusal. There is no
+   * default: a token() call can wait for another caller's refresh of the same credential and then
+   * for the provider, up to its own 30-second timeout, so pick a bound that fits your callers.
+   */
+  timeoutMs?: number;
 }
+
+/** Per call: an AbortSignal that cancels it, as an `unavailable` refusal. */
+export interface CallOptions {
+  signal?: AbortSignal;
+}
+
+/** A connection as the service lists it: no secret, and no provider metadata. */
+export type ServiceConnectionInfo = Omit<ConnectionInfo, "metadata">;
 
 const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
   "not_granted",
@@ -56,6 +70,10 @@ export function createClient(options: ClientOptions) {
   const base = options.url.replace(/\/+$/, "");
   const origin = new URL(base).origin;
   const fetchImpl = options.fetch ?? fetch;
+  const { timeoutMs } = options;
+  if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0)) {
+    throw new OpenConnectError("config_error", "timeoutMs must be a number of milliseconds above 0.");
+  }
 
   const unavailable = (why: string) =>
     new Refusal(
@@ -63,26 +81,54 @@ export function createClient(options: ClientOptions) {
       `${why} Try again; if it keeps failing, an operator should check the service.`,
     );
 
-  async function call(method: string, path: string, body?: unknown): Promise<unknown> {
+  function signalFor(call: CallOptions): AbortSignal | undefined {
+    const signals = [
+      ...(call.signal ? [call.signal] : []),
+      ...(timeoutMs !== undefined ? [AbortSignal.timeout(timeoutMs)] : []),
+    ];
+    return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+  }
+
+  /** Why a call that threw gave up: a timeout, the caller's cancel, or the network (a redirect included). */
+  function gaveUp(signal: AbortSignal | undefined, fallback: string): Refusal {
+    if (signal?.aborted) {
+      const reason = signal.reason as { name?: unknown } | undefined;
+      return reason?.name === "TimeoutError"
+        ? unavailable(`The open-connect service at ${origin} didn't answer within ${timeoutMs} ms.`)
+        : unavailable("The call to the open-connect service was cancelled.");
+    }
+    return unavailable(fallback);
+  }
+
+  async function call(
+    method: string,
+    path: string,
+    body: unknown,
+    callOptions: CallOptions,
+  ): Promise<unknown> {
+    const signal = signalFor(callOptions);
     let response: Response;
     try {
       response = await fetchImpl(`${base}${path}`, {
         method,
+        // The service never redirects; following one would send the service token elsewhere.
+        redirect: "error",
         headers: {
           authorization: `Bearer ${options.token}`,
           accept: "application/json",
           ...(body !== undefined ? { "content-type": "application/json" } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(signal ? { signal } : {}),
       });
     } catch {
-      throw unavailable(`Couldn't reach the open-connect service at ${origin}.`);
+      throw gaveUp(signal, `Couldn't reach the open-connect service at ${origin}.`);
     }
     let parsed: unknown;
     try {
       parsed = await response.json();
     } catch {
-      throw unavailable(`The open-connect service at ${origin} answered ${response.status} without JSON.`);
+      throw gaveUp(signal, `The open-connect service at ${origin} answered ${response.status} without JSON.`);
     }
     if (response.ok) return parsed;
     const refusal = refusalFrom(parsed);
@@ -102,13 +148,21 @@ export function createClient(options: ClientOptions) {
 
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
-    async token(request: Omit<TokenRequest, "caller">): Promise<TokenResult> {
-      const body = await call("POST", "/v1/token", {
-        connection: request.connection,
-        principal: request.principal,
-        tool: request.tool,
-        ...(request.repositories !== undefined ? { repositories: request.repositories } : {}),
-      });
+    async token(
+      request: Omit<TokenRequest, "caller" | "refusalLinks">,
+      callOptions: CallOptions = {},
+    ): Promise<TokenResult> {
+      const body = await call(
+        "POST",
+        "/v1/token",
+        {
+          connection: request.connection,
+          principal: request.principal,
+          tool: request.tool,
+          ...(request.repositories !== undefined ? { repositories: request.repositories } : {}),
+        },
+        callOptions,
+      );
       if (!isObject(body) || typeof body.token !== "string" || !isObject(body.headers)) {
         throw shapeError("a token");
       }
@@ -120,8 +174,8 @@ export function createClient(options: ClientOptions) {
     },
 
     /** The tools this principal would get a token for now, among this caller's connections. */
-    async listTools(principal: Principal): Promise<string[]> {
-      const body = await call("POST", "/v1/tools/list", { principal });
+    async listTools(principal: Principal, callOptions: CallOptions = {}): Promise<string[]> {
+      const body = await call("POST", "/v1/tools/list", { principal }, callOptions);
       if (!isObject(body) || !Array.isArray(body.tools) || !body.tools.every((t) => typeof t === "string")) {
         throw shapeError("a tool list");
       }
@@ -129,28 +183,42 @@ export function createClient(options: ClientOptions) {
     },
 
     /** A single-use link that starts connecting this principal. Send it to that person privately. */
-    async connectUrl(input: ConnectSessionInput): Promise<string> {
-      const body = await call("POST", "/v1/connect-url", input);
+    async connectUrl(input: ConnectSessionInput, callOptions: CallOptions = {}): Promise<string> {
+      const body = await call("POST", "/v1/connect-url", input, callOptions);
       if (!isObject(body) || typeof body.url !== "string") throw shapeError("a link");
       return body.url;
     },
 
     connections: {
-      async list(filter: { principal?: Principal; connection?: string } = {}): Promise<ConnectionInfo[]> {
+      async list(
+        filter: { principal?: Principal; connection?: string } = {},
+        callOptions: CallOptions = {},
+      ): Promise<ServiceConnectionInfo[]> {
         const query = new URLSearchParams();
         if (filter.principal) query.set("principal", principalKey(filter.principal));
         if (filter.connection !== undefined) query.set("connection", filter.connection);
-        const body = await call("GET", `/v1/connections${query.size ? `?${query}` : ""}`);
+        const body = await call(
+          "GET",
+          `/v1/connections${query.size ? `?${query}` : ""}`,
+          undefined,
+          callOptions,
+        );
         if (!isObject(body) || !Array.isArray(body.connections)) throw shapeError("a connection list");
-        return body.connections as ConnectionInfo[];
+        return body.connections as ServiceConnectionInfo[];
       },
       /** Revokes at the provider where it can, then deletes the stored credential. */
       async revoke(
         connection: string,
         principal: Principal,
+        callOptions: CallOptions = {},
       ): Promise<{ deleted: boolean; revokedAtProvider: boolean }> {
         const query = new URLSearchParams({ principal: principalKey(principal) });
-        const body = await call("DELETE", `/v1/connections/${encodeURIComponent(connection)}?${query}`);
+        const body = await call(
+          "DELETE",
+          `/v1/connections/${encodeURIComponent(connection)}?${query}`,
+          undefined,
+          callOptions,
+        );
         if (
           !isObject(body) ||
           typeof body.deleted !== "boolean" ||

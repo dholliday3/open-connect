@@ -49,7 +49,8 @@ const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"
 const DEAD_CLIENT_ERROR = "invalid_client";
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
-const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
+/** Auth modes whose connect flow is a form the person fills in. */
+export const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
 
 export interface ConnectSessionInput {
   connection: string;
@@ -817,8 +818,12 @@ export function createEngine(options: OpenConnectOptions) {
    * to the model and the user, and whoever opens a link for `app:app` would bind their own account
    * as everyone's credential. Admins connect the app credential with an explicit connectUrl call.
    */
-  async function refusalLink(connection: string, principal: Principal): Promise<{ connectUrl?: string }> {
-    if (principal.type === "app") return {};
+  async function refusalLink(
+    connection: string,
+    principal: Principal,
+    links: boolean,
+  ): Promise<{ connectUrl?: string }> {
+    if (!links || principal.type === "app") return {};
     return { connectUrl: await connectUrl({ connection, principal }) };
   }
 
@@ -827,11 +832,16 @@ export function createEngine(options: OpenConnectOptions) {
     return again ? "Connect it again." : "Connect it first.";
   }
 
-  async function reconsentRefusal(connection: string, principal: Principal, why: string): Promise<Refusal> {
+  async function reconsentRefusal(
+    connection: string,
+    principal: Principal,
+    why: string,
+    links: boolean,
+  ): Promise<Refusal> {
     return new Refusal(
       "reconsent_required",
       `${why} ${reconnectHint(principal, true)}`,
-      await refusalLink(connection, principal),
+      await refusalLink(connection, principal, links),
     );
   }
 
@@ -839,11 +849,12 @@ export function createEngine(options: OpenConnectOptions) {
     connection: string,
     provider: ResolvedProvider,
     principal: Principal,
+    links: boolean,
   ): Promise<Refusal> {
     return new Refusal(
       "not_connected",
       `${provider.display_name} isn't connected for this ${principal.type}. ${reconnectHint(principal, false)}`,
-      await refusalLink(connection, principal),
+      await refusalLink(connection, principal, links),
     );
   }
 
@@ -870,6 +881,7 @@ export function createEngine(options: OpenConnectOptions) {
     principal: Principal,
     provider: ResolvedProvider,
     row: CredentialRow,
+    links: boolean,
   ): Promise<CredentialRow> {
     await checkMcpServer(connection, principal, provider, row);
     const def = definition(connection);
@@ -886,6 +898,7 @@ export function createEngine(options: OpenConnectOptions) {
         connection,
         principal,
         `The ${provider.display_name} token expired and can't be refreshed.`,
+        links,
       );
     }
     const params = {
@@ -927,6 +940,7 @@ export function createEngine(options: OpenConnectOptions) {
           connection,
           principal,
           `${provider.display_name} revoked this connection.`,
+          links,
         );
       }
       await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
@@ -1013,6 +1027,7 @@ export function createEngine(options: OpenConnectOptions) {
     connection: string,
     principal: Principal,
     beforeUse?: (row: CredentialRow) => void | Promise<void>,
+    { links = true }: { links?: boolean } = {},
   ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
@@ -1020,9 +1035,14 @@ export function createEngine(options: OpenConnectOptions) {
     const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
     let row = await storage.getCredential(connection, owner);
     if (!row && provider.auth_mode !== "OAUTH2_CC")
-      throw await notConnectedRefusal(connection, provider, owner);
+      throw await notConnectedRefusal(connection, provider, owner, links);
     if (row?.status === "revoked") {
-      throw await reconsentRefusal(connection, owner, `The ${provider.display_name} connection was revoked.`);
+      throw await reconsentRefusal(
+        connection,
+        owner,
+        `The ${provider.display_name} connection was revoked.`,
+        links,
+      );
     }
     if (row) await checkMcpServer(connection, owner, provider, row);
     // The check runs before any refresh, so a refusal never spends one.
@@ -1035,12 +1055,13 @@ export function createEngine(options: OpenConnectOptions) {
             connection,
             owner,
             `The ${provider.display_name} connection was revoked.`,
+            links,
           );
         }
         if (!current) {
           // Disconnected while we waited for the lock: only client credentials can mint a new one.
           if (provider.auth_mode !== "OAUTH2_CC")
-            throw await notConnectedRefusal(connection, provider, owner);
+            throw await notConnectedRefusal(connection, provider, owner, links);
           const fresh = await clientCredentials(connection, provider, null);
           if (beforeUse) await beforeUse(fresh);
           return fresh;
@@ -1048,7 +1069,7 @@ export function createEngine(options: OpenConnectOptions) {
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
         if (beforeUse) await beforeUse(current);
         if (!needsRefresh(provider, current, now())) return current;
-        return refresh(connection, owner, provider, current);
+        return refresh(connection, owner, provider, current, links);
       });
     }
     const secret = openSecret(row);

@@ -23,6 +23,7 @@ Environment:
   PUBLIC_URL                     The origin people and providers reach the service at.
   PORT                           Default 3000.
   OPEN_CONNECT_SCHEMA            Default ${DEFAULT_SCHEMA}.
+  DATABASE_CONNECT_TIMEOUT_MS    How long to wait for a new Postgres connection. Unset: no limit (pg's own).
 `;
 
 function need(env: NodeJS.ProcessEnv, name: string, why: string): string {
@@ -65,6 +66,20 @@ export function encryptionKeys(env: NodeJS.ProcessEnv): EncryptionKeys {
     throw new OpenConnectError("config_error", 'OPEN_CONNECT_ENCRYPTION_KEYS needs "current" and "keys".');
   }
   return keys;
+}
+
+/** pg's connectionTimeoutMillis, when the operator sets one. pg's default is to wait forever. */
+function connectTimeout(env: NodeJS.ProcessEnv): { connectionTimeoutMillis?: number } {
+  const raw = env.DATABASE_CONNECT_TIMEOUT_MS;
+  if (raw === undefined || raw === "") return {};
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new OpenConnectError(
+      "config_error",
+      `DATABASE_CONNECT_TIMEOUT_MS "${raw}" isn't a whole number of milliseconds above 0.`,
+    );
+  }
+  return { connectionTimeoutMillis: value };
 }
 
 function port(env: NodeJS.ProcessEnv): number {
@@ -112,7 +127,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
     const publicUrl = need(env, "PUBLIC_URL", "the origin people and providers reach the service at");
     const keys = encryptionKeys(env);
     const listenPort = port(env);
-    const pool = new pg.Pool({ connectionString: databaseUrl(env) });
+    const pool = new pg.Pool({ connectionString: databaseUrl(env), ...connectTimeout(env) });
     try {
       const service = createService({
         ...config,
@@ -146,7 +161,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
   }
 
   const keys = command === "rotate-key" ? encryptionKeys(env) : undefined;
-  const pool = new pg.Pool({ connectionString: databaseUrl(env), max: 2 });
+  const pool = new pg.Pool({ connectionString: databaseUrl(env), max: 2, ...connectTimeout(env) });
   try {
     if (command === "migrate") {
       const applied = await migrate(pool, { schema });

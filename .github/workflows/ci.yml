@@ -82,9 +82,10 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       LINEAR_CLIENT_ID: ci
       LINEAR_CLIENT_SECRET: ci
-      DWIGHT_SERVICE_TOKEN: oc_ci_smoke
     steps:
       - uses: actions/checkout@v4
+      # A service token as long as `new-token` makes (the service refuses shorter ones).
+      - run: echo "DWIGHT_SERVICE_TOKEN=oc_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
       - name: Docker image
         run: |
           docker build -f packages/server/Dockerfile -t open-connect-server .

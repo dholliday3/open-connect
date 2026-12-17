@@ -12,7 +12,15 @@ import { CLIENT_ID, CLIENT_SECRET, type FakeProvider, startFakeProvider } from "
 import { migrate, postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createService, hashToken, type Service } from "../src/index.ts";
+import {
+  callerTable,
+  createService,
+  hashToken,
+  MIN_TOKEN_LENGTH,
+  newToken,
+  type Service,
+} from "../src/index.ts";
+import { jsonBodyLimit } from "../src/limits.ts";
 
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
 const alice: Principal = { type: "user", id: "alice" };
@@ -22,6 +30,21 @@ const dwight: Principal = { type: "agent", id: "dwight" };
 const DWIGHT_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
 const ADMIN_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
 const DB_SECRET = "postgres://admin:hunter2@db:5432/app";
+const WEBHOOK_SECRET = "https://hooks.example.com/services/T1/B1/xoxsecretwebhook";
+const SHARED: Principal = { type: "app", id: "app" };
+
+describe("service token config", () => {
+  it("refuses a plain token shorter than new-token makes, without echoing it", () => {
+    expect(MIN_TOKEN_LENGTH).toBe(newToken().length);
+    const short = () =>
+      callerTable({ ci: { token: "oc_ci_smoke", connections: ["linear"] } }, { linear: {} });
+    expect(short).toThrow(`shorter than ${MIN_TOKEN_LENGTH} characters`);
+    expect(short).not.toThrow("oc_ci_smoke");
+    expect(() =>
+      callerTable({ ci: { token: newToken(), connections: ["linear"] } }, { linear: {} }),
+    ).not.toThrow();
+  });
+});
 
 function fakeOverrides(fake: FakeProvider): ProviderOverrides {
   return {
@@ -51,6 +74,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
   const clock = { offset: 0 };
   let fake: FakeProvider;
   let service: Service;
+  let config: Parameters<typeof jsonBodyLimit>[0];
   let base: string;
   let close: () => Promise<void>;
   let client: OpenConnectClient;
@@ -72,17 +96,15 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
     base = `http://127.0.0.1:${address.port}`;
     close = () => new Promise((resolve) => server.close(() => resolve()));
 
-    service = createService({
-      storage: postgresStorage(pool, { schema }),
-      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
-      publicUrl: base,
+    config = {
       connections: {
         linear: {
           provider: "linear",
           clientId: CLIENT_ID,
           clientSecret: CLIENT_SECRET,
           scopes: ["read"],
-          overrides: fakeOverrides(fake),
+          // Like Slack: a secret the provider returns beside the token, kept as metadata.
+          overrides: { ...fakeOverrides(fake), token_response_metadata: ["incoming_webhook.url"] },
         },
         // A second connection on the same fake provider, so a token can be scoped to one of two.
         notion: {
@@ -102,6 +124,12 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         },
         "notion.search": { connection: "notion", scopes: ["read"], token: "user", capability: "notion:read" },
       },
+    };
+    service = createService({
+      ...config,
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: base,
+      storage: postgresStorage(pool, { schema }),
       grants: {
         "linear:read": ["user:alice", "user:bob", "user:erin", "user:frank", "group:support"],
         "linear:write": ["user:alice", "user:carol"],
@@ -114,7 +142,12 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       allowedReturnOrigins: ["https://app.example.com"],
       callers: {
         dwight: { token: DWIGHT_TOKEN, connections: ["linear"] },
-        admin: { tokenSha256: hashToken(ADMIN_TOKEN), connections: ["linear", "notion"] },
+        admin: {
+          tokenSha256: hashToken(ADMIN_TOKEN),
+          connections: ["linear", "notion"],
+          refusalLinks: true,
+          manageShared: true,
+        },
       },
       now: () => new Date(Date.now() + clock.offset),
       onError: (error) => errors.push(error),
@@ -160,6 +193,14 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
     expect(done.headers.get("location")).toBe(`https://app.example.com/done?connected=${connection}`);
   }
 
+  const allAudit = () => service.connect.audit.list({ limit: 1_000_000 });
+  const auditCount = async () => (await allAudit()).length;
+  /** The audit events written since the log held `count`, newest first. */
+  async function auditSince(count: number) {
+    const all = await allAudit();
+    return all.slice(0, all.length - count);
+  }
+
   const search = (principal: Principal) => ({ connection: "linear", principal, tool: "linear.search" });
 
   describe("the M2 refusal table passes through the client against the service", () => {
@@ -172,7 +213,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       expect(r.message).toContain("linear:write");
     });
 
-    it("missing_scope: names the scopes and links to reconnect through the service", async () => {
+    it("missing_scope: names the scopes; only a caller with refusalLinks gets a link to reconnect", async () => {
       const carol: Principal = { type: "user", id: "carol" };
       fake.quirks.grantOnly = ["read"];
       try {
@@ -185,17 +226,36 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       );
       expect(r.code).toBe("missing_scope");
       expect(r.missingScopes).toEqual(["write"]);
-      expect(r.connectUrl).toMatch(new RegExp(`^${base}/connect/linear\\?session=`));
+      expect(r.connectUrl).toBeUndefined();
+      const linked = await refusal(
+        admin.token({ connection: "linear", principal: carol, tool: "linear.create_issue" }),
+      );
+      expect(linked.code).toBe("missing_scope");
+      expect(linked.connectUrl).toMatch(new RegExp(`^${base}/connect/linear\\?session=`));
     });
 
-    it("not_connected: with a connect link that connects through the service", async () => {
+    it("not_connected: no link by default; a refusalLinks caller's link connects, audited with it", async () => {
       const dana: Principal = { type: "user", id: "dana" };
+      const before = await auditCount();
       const r = await refusal(
         client.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
       );
       expect(r.code).toBe("not_connected");
-      expect(r.connectUrl).toMatch(new RegExp(`^${base}/connect/linear\\?session=`));
-      const done = await openLink(r.connectUrl!);
+      expect(r.connectUrl).toBeUndefined();
+      const linked = await refusal(
+        admin.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
+      );
+      expect(linked.connectUrl).toMatch(new RegExp(`^${base}/connect/linear\\?session=`));
+      const links = (await auditSince(before)).filter((e) => e.action === "connect_url");
+      expect(links).toEqual([
+        expect.objectContaining({
+          decision: "allowed",
+          connection: "linear",
+          principal: dwight,
+          caller: "admin",
+        }),
+      ]);
+      const done = await openLink(linked.connectUrl!);
       expect(done.status).toBe(200);
       expect(await done.text()).toContain("linear is connected");
       expect((await client.token(search(dwight))).token).toBeTruthy();
@@ -210,7 +270,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       try {
         const r = await refusal(client.token(search(erin)));
         expect(r.code).toBe("reconsent_required");
-        expect(r.connectUrl).toMatch(/session=/);
+        expect(r.connectUrl).toBeUndefined();
       } finally {
         fake.quirks.rejectRefresh = false;
       }
@@ -425,6 +485,123 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
     });
   });
 
+  describe("secrets, the shared credential and request limits", () => {
+    const post = (path: string, body: BodyInit, token = DWIGHT_TOKEN, type = "application/json") =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": type, origin: base },
+        body,
+        ...(body instanceof ReadableStream ? { duplex: "half" } : {}),
+      } as RequestInit);
+
+    it("lists connections without provider metadata, which can hold a secret", async () => {
+      const hank: Principal = { type: "user", id: "hank" };
+      fake.quirks.extraTokenFields = { incoming_webhook: { url: WEBHOOK_SECRET, channel: "#general" } };
+      try {
+        await consent(hank);
+      } finally {
+        fake.quirks.extraTokenFields = undefined;
+      }
+      // The engine stored it, so the service had it to leak.
+      const [stored] = await service.connect.connections.list({ principal: hank });
+      expect(stored?.metadata).toEqual({ "incoming_webhook.url": WEBHOOK_SECRET });
+
+      const response = await fetch(`${base}/v1/connections?principal=user:hank`, {
+        headers: { authorization: `Bearer ${DWIGHT_TOKEN}` },
+      });
+      const text = await response.text();
+      expect(response.status).toBe(200);
+      expect(text).not.toContain(WEBHOOK_SECRET);
+      expect(text).not.toContain("metadata");
+      const [row] = await client.connections.list({ principal: hank });
+      expect(row).toMatchObject({ connection: "linear", principal: hank, status: "active" });
+      expect(row).not.toHaveProperty("metadata");
+    });
+
+    it("refuses a link or revoke for the shared credential without manageShared, and audits it", async () => {
+      const before = await auditCount();
+      const link = await refusal(client.connectUrl({ connection: "linear", principal: SHARED }));
+      expect(link.code).toBe("not_granted");
+      expect(link.message).toContain("manageShared");
+      expect((await refusal(client.connections.revoke("linear", SHARED))).code).toBe("not_granted");
+      expect((await auditSince(before)).map((e) => [e.action, e.decision, e.caller, e.principal])).toEqual([
+        ["revoke", "refused", "dwight", SHARED],
+        ["connect_url", "refused", "dwight", SHARED],
+      ]);
+      expect(await admin.connectUrl({ connection: "linear", principal: SHARED })).toMatch(/session=/);
+      expect(await admin.connections.revoke("linear", SHARED)).toEqual({
+        deleted: false,
+        revokedAtProvider: false,
+      });
+    });
+
+    it("checks scope before the principal: an out-of-scope revoke with no principal is 403 and audited", async () => {
+      const before = await auditCount();
+      const response = await fetch(`${base}/v1/connections/notion`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${DWIGHT_TOKEN}` },
+      });
+      expect(response.status).toBe(403);
+      expect(await auditSince(before)).toEqual([
+        expect.objectContaining({
+          action: "revoke",
+          decision: "refused",
+          connection: "notion",
+          caller: "dwight",
+        }),
+      ]);
+    });
+
+    it("answers 400 to /v1/tools/list with an invalid principal", async () => {
+      for (const principal of [undefined, { type: "robot", id: "x" }, { type: "user", id: "" }]) {
+        const response = await post("/v1/tools/list", JSON.stringify({ principal }));
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: "bad_request" });
+      }
+    });
+
+    it("answers 413 to a body over the derived limit, and accepts the largest legitimate one", async () => {
+      const limit = jsonBodyLimit(config, service.connect);
+      const largest = {
+        connection: "linear",
+        principal: { type: "user", id: '"'.repeat(255) },
+        tool: "linear.create_issue",
+        repositories: Array.from({ length: 500 }, () => "r".repeat(100)),
+      };
+      const fits = await post("/v1/token", JSON.stringify(largest));
+      expect(fits.status).toBe(403);
+      expect(await fits.json()).toMatchObject({ code: "not_granted" });
+      const link = await post(
+        "/v1/connect-url",
+        JSON.stringify({
+          connection: "linear",
+          principal: { type: "user", id: "i".repeat(255) },
+          returnTo: `https://app.example.com/${"p".repeat(8000 - "https://app.example.com/".length)}`,
+          scopes: ["read", "write"],
+        }),
+      );
+      expect(link.status).toBe(200);
+
+      const over = await post("/v1/token", JSON.stringify({ ...largest, pad: "x".repeat(limit) }));
+      expect(over.status).toBe(413);
+      expect(await over.json()).toMatchObject({ error: "payload_too_large" });
+      // Before authentication too, and with no content-length (a streamed body).
+      const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent > 4 * 1024 * 1024) return controller.close();
+          sent += chunk.length;
+          controller.enqueue(chunk);
+        },
+      });
+      const form = await post("/connect/linear", stream, "", "application/x-www-form-urlencoded");
+      expect(form.status).toBe(413);
+      const unauthenticated = await post("/v1/token", "x".repeat(limit + 1), "nope");
+      expect(unauthenticated.status).toBe(413);
+    });
+  });
+
   describe("node entry", () => {
     let child: ChildProcess | undefined;
     afterAll(() => {
@@ -511,7 +688,8 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         remote.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
       );
       expect(r.code).toBe("not_connected");
-      expect(r.connectUrl).toMatch(new RegExp(`^${publicUrl}/connect/linear\\?session=`));
+      // A caller from JSON without refusalLinks gets no bearer link in a refusal.
+      expect(r.connectUrl).toBeUndefined();
       // The groups map from JSON feeds the grant check: an agent outside the group is refused first.
       expect(
         (await refusal(remote.token({ connection: "linear", principal: alice, tool: "linear.search" }))).code,

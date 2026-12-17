@@ -1,5 +1,6 @@
 import {
   type AuditEvent,
+  type ConnectionInfo,
   type GroupResolver,
   isRefusal,
   type OpenConnect,
@@ -14,8 +15,10 @@ import {
   type TokenRequest,
 } from "@open-connect/core";
 import { type Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { type Caller, callerTable } from "./callers.ts";
 import type { ServiceConfig } from "./config.ts";
+import { formBodyLimit, jsonBodyLimit } from "./limits.ts";
 
 /** The service's options: its config file, plus what the process supplies (storage, keys, URL). */
 export interface ServiceOptions
@@ -73,6 +76,9 @@ function originOf(publicUrl: string): string {
 
 type Env = { Variables: { caller: Caller } };
 
+/** A connection as /v1/connections lists it: no secret, and no provider metadata, which can hold one. */
+export type ServiceConnectionInfo = Omit<ConnectionInfo, "metadata">;
+
 export interface Service {
   /** The whole service as a Web `Request → Response` handler. */
   fetch(request: Request): Promise<Response>;
@@ -84,28 +90,33 @@ export interface Service {
  * The open-connect service: the same engine as the library, behind HTTP (design §7). Callers
  * authenticate with a service token scoped to named connections; every token request is audited
  * with the caller's name. Connect links are bearer links: a trusted caller makes one for a
- * principal and sends it to that person privately.
+ * principal and sends it to that person privately. Refusals carry one only for callers with
+ * `refusalLinks`.
  */
 export function createService(options: ServiceOptions): Service {
   const origin = originOf(options.publicUrl);
-  const { callers, groups, publicUrl: _publicUrl, ...engineOptions } = options;
+  const { callers, groups, publicUrl: _publicUrl, onError, ...engineOptions } = options;
   const resolver = groupResolver(groups);
   const connect = openConnect({
     ...engineOptions,
     ...(resolver ? { groups: resolver } : {}),
+    ...(onError ? { onError } : {}),
     baseUrl: `${origin}/connect`,
     allowBearerLinks: true,
   });
   // Configs come from files, so check every provider now rather than on the first request.
-  for (const name of Object.keys(options.connections)) connect.engine.providerFor(name);
-  const identify = callerTable(callers, options.connections);
-  const tools = options.tools ?? {};
+  for (const name of Object.keys(engineOptions.connections)) connect.engine.providerFor(name);
+  // Only hashes of the service tokens outlive this call: nothing below refers to `options` or `callers`.
+  const identify = callerTable(callers, engineOptions.connections);
+  const jsonLimit = jsonBodyLimit(engineOptions, connect);
+  const formLimit = formBodyLimit(engineOptions, connect);
+  const tools = engineOptions.tools ?? {};
   const handler = connect.handler;
 
   function report(error: unknown): void {
     if (!(error instanceof Error)) return;
     try {
-      options.onError?.(error);
+      onError?.(error);
     } catch {
       // A failing error hook must not change the answer.
     }
@@ -178,13 +189,46 @@ export function createService(options: ServiceOptions): Service {
   const inScope = (c: Context<Env>, connection: unknown): connection is string =>
     typeof connection === "string" && c.get("caller").connections.has(connection);
 
+  /** Refuses, and audits, a link or revoke for the shared app credential by a caller without manageShared. */
+  async function sharedRefused(
+    c: Context<Env>,
+    action: string,
+    connection: string,
+    principal: Principal,
+  ): Promise<Response> {
+    const caller = c.get("caller");
+    await audit({
+      action,
+      decision: "refused",
+      code: "not_granted",
+      connection,
+      principal,
+      caller: caller.name,
+    });
+    return refuse(
+      c,
+      new Refusal(
+        "not_granted",
+        `This service token can't manage the shared ${principal.type} credential. Set manageShared on caller "${caller.name}" in the service config.`,
+      ),
+    );
+  }
+
+  const tooLarge = (c: Context) =>
+    c.json(
+      { error: "payload_too_large", message: "The request body is larger than any valid request." },
+      413,
+    );
+
   const app = new Hono<Env>();
 
   app.get("/healthz", (c) => c.json({ ok: true }));
 
   // The same connect routes as the library. The link names the principal; whoever opens it connects.
+  app.use("/connect/*", bodyLimit({ maxSize: formLimit, onError: tooLarge }));
   app.all("/connect/*", (c) => handler(c.req.raw));
 
+  app.use("/v1/*", bodyLimit({ maxSize: jsonLimit, onError: tooLarge }));
   app.use("/v1/*", async (c, next) => {
     c.header("cache-control", "no-store");
     const caller = identify(c.req.header("authorization"));
@@ -204,16 +248,27 @@ export function createService(options: ServiceOptions): Service {
     if (body instanceof Response) return body;
     if (!inScope(c, body.connection))
       return outOfScope(c, "token", body.connection, body.principal, body.tool);
+    const caller = c.get("caller");
     const request = {
       connection: body.connection,
       principal: body.principal,
       tool: body.tool,
       ...(body.repositories !== undefined ? { repositories: body.repositories } : {}),
-      caller: c.get("caller").name,
+      caller: caller.name,
+      refusalLinks: caller.refusalLinks,
     } as TokenRequest;
     try {
       return c.json(await connect.token(request));
     } catch (error) {
+      if (isRefusal(error) && error.connectUrl !== undefined) {
+        await audit({
+          action: "connect_url",
+          decision: "allowed",
+          connection: request.connection,
+          principal: request.principal,
+          caller: caller.name,
+        });
+      }
       return failed(c, error);
     }
   });
@@ -221,6 +276,9 @@ export function createService(options: ServiceOptions): Service {
   app.post("/v1/tools/list", async (c) => {
     const body = await jsonBody(c);
     if (body instanceof Response) return body;
+    if (!validPrincipal(body.principal)) {
+      return badRequest(c, "A principal needs a type (user, agent or app) and an id.");
+    }
     try {
       const names = await connect.listTools(body.principal as Principal);
       return c.json({ tools: names.filter((name) => inScope(c, tools[name]?.connection)) });
@@ -241,6 +299,9 @@ export function createService(options: ServiceOptions): Service {
       return badRequest(c, "returnTo must be a URL.");
     if (scopes !== undefined && !(Array.isArray(scopes) && scopes.every((s) => typeof s === "string"))) {
       return badRequest(c, "scopes must be a list of scope names.");
+    }
+    if (body.principal.type === "app" && !c.get("caller").manageShared) {
+      return sharedRefused(c, "connect_url", body.connection, body.principal);
     }
     try {
       const url = await connect.connectUrl({
@@ -279,7 +340,10 @@ export function createService(options: ServiceOptions): Service {
         ...(principal ? { principal } : {}),
         ...(connection !== undefined ? { connection } : {}),
       });
-      return c.json({ connections: rows.filter((row) => inScope(c, row.connection)) });
+      const connections: ServiceConnectionInfo[] = rows
+        .filter((row) => inScope(c, row.connection))
+        .map(({ metadata: _metadata, ...row }) => row);
+      return c.json({ connections });
     } catch (error) {
       return failed(c, error);
     }
@@ -288,8 +352,11 @@ export function createService(options: ServiceOptions): Service {
   app.delete("/v1/connections/:connection", async (c) => {
     const connection = c.req.param("connection");
     const principal = principalParam(c);
-    if (!principal) return badRequest(c, "Name whose connection to revoke with ?principal=user:alice.");
     if (!inScope(c, connection)) return outOfScope(c, "revoke", connection, principal);
+    if (!principal) return badRequest(c, "Name whose connection to revoke with ?principal=user:alice.");
+    if (principal.type === "app" && !c.get("caller").manageShared) {
+      return sharedRefused(c, "revoke", connection, principal);
+    }
     try {
       const result = await connect.connections.revoke(connection, principal);
       await audit({

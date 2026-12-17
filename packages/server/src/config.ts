@@ -15,8 +15,19 @@ export interface CallerConfig {
   connections: string[];
   /** The sha256 of the caller's token, as hex. Safe to commit. */
   tokenSha256?: string;
-  /** The token itself. In JSON, read it from the environment with `{ "$env": "NAME" }`. */
+  /**
+   * The token itself, at least as long as `new-token` makes. In JSON, read it from the environment
+   * with `{ "$env": "NAME" }`.
+   */
   token?: string;
+  /**
+   * Put a connect link in this caller's not_connected, reconsent_required and missing_scope
+   * refusals. Off by default: the link is a bearer link, and a refusal can reach a model or a shared
+   * channel. Each link is audited with the caller.
+   */
+  refusalLinks?: boolean;
+  /** Let this caller make connect links for, and revoke, the shared app credential (`app:app`). */
+  manageShared?: boolean;
 }
 
 /** What the service's config file holds. Secrets come from the environment through `{ "$env": "NAME" }`. */

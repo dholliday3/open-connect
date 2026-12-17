@@ -5,7 +5,9 @@ The open-connect engine as a standalone service: the same token checks, refresh 
 ## Run it
 
 1. **A config file.** Start from [`open-connect.example.json`](open-connect.example.json): connections, tools, grants, groups, the origins a connect link may return to, and the callers. `{ "$env": "NAME" }` reads a value from the environment, so the file holds no secrets. A JS or TS module whose default export is the config works too, and can give `groups` as a function.
-2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers`, with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }`.
+2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers`, with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }`; it must be at least as long as one `new-token` makes (46 characters). Two flags per caller, both off by default:
+   - `"refusalLinks": true` puts a connect link in this caller's `not_connected`, `reconsent_required` and `missing_scope` refusals, and audits each one. Leave it off if refusals can reach a model or a shared channel; mint links for the signed-in person with `connectUrl()` instead.
+   - `"manageShared": true` lets this caller make links for, and revoke, the shared app credential (`app:app`). Give it only to an admin backend.
 3. **The environment:**
 
    | Variable | |
@@ -17,6 +19,7 @@ The open-connect engine as a standalone service: the same token checks, refresh 
    | `PUBLIC_URL` | the origin people and providers reach the service at, with no path |
    | `PORT` | default 3000 |
    | `OPEN_CONNECT_SCHEMA` | default `open_connect` |
+   | `DATABASE_CONNECT_TIMEOUT_MS` | how long to wait for a new Postgres connection. Unset: pg waits forever. Set it from your network |
 
 4. **The provider's callback URL** is `${PUBLIC_URL}/connect/callback`. Register it in each OAuth app.
 
@@ -59,11 +62,16 @@ import { createClient } from "@open-connect/client";
 
 const connect = createClient({ url: "https://connect.internal.example.com", token: process.env.OPEN_CONNECT_SERVICE_TOKEN! });
 
-const { headers } = await connect.token({ connection: "linear", principal: { type: "user", id: "alice" }, tool: "linear.read" });
-// Throws a Refusal, the same class as the library's: not_connected comes with a connectUrl.
+const { headers } = await connect.token(
+  { connection: "linear", principal: { type: "user", id: "alice" }, tool: "linear.read" },
+  { signal: request.signal }, // cancel when your own request is cancelled
+);
+// Throws a Refusal, the same class as the library's. not_connected carries no link unless the caller has refusalLinks.
 ```
 
-A connect link from `connect.connectUrl(...)` or a refusal is a bearer link: whoever opens it within 10 minutes connects their account to the principal it names. Send it only to that person, in a private message.
+A connect link from `connect.connectUrl(...)` (or a refusal, with `refusalLinks`) is a bearer link: whoever opens it within 10 minutes connects their account to the principal it names. Send it only to that person, in a private message.
+
+The client never follows redirects, and a cancelled call, a timeout (`timeoutMs` in the client options, or a per-call `signal`) or a redirect is an `unavailable` refusal. There is no default timeout; see design §7.
 
 ## Commands
 
@@ -77,5 +85,5 @@ A connect link from `connect.connectUrl(...)` or a refusal is a bearer link: who
 ## What it doesn't do
 
 - **Sign-in for people.** The connect routes run without `authenticate`, so the library's `/connect/connections` routes are off; use `/v1/connections` from a backend.
-- **Rate limits or request-size limits.** Only callers with a service token reach `/v1`; put the service behind your own gateway if it faces the internet.
+- **Rate limits.** Only callers with a service token reach `/v1`; put the service behind your own gateway if it faces the internet. Request bodies are capped at the largest legitimate request, derived from the config (design §7, "Request size limits"), and a larger one gets 413.
 - **TLS.** Terminate it in front of the service; `PUBLIC_URL` should be `https://` in production, which also gives the browser cookie its `__Host-` prefix.
