@@ -10,6 +10,8 @@ import {
   type ToolDefinition,
 } from "./types.js";
 
+const TOKEN_OWNERS = new Set<unknown>(["user", "bot", "app"]);
+
 function validPrincipal(principal: Principal | undefined): principal is Principal {
   return (
     !!principal &&
@@ -19,18 +21,40 @@ function validPrincipal(principal: Principal | undefined): principal is Principa
   );
 }
 
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 /** The grant check, the scope check, token() and listTools() (design §3). */
 export function createChecks(engine: Engine) {
   const { options } = engine;
   const tools = options.tools ?? {};
   const grants = options.grants ?? {};
 
+  // Configs can come from JSON (the service), so check the shape TypeScript can't.
   for (const [name, tool] of Object.entries(tools)) {
-    if (!Object.hasOwn(options.connections, tool.connection)) {
+    if (typeof tool?.connection !== "string" || !Object.hasOwn(options.connections, tool.connection)) {
       throw new OpenConnectError(
         "config_error",
-        `Tool "${name}" uses connection "${tool.connection}", which isn't defined.`,
+        `Tool "${name}" uses connection "${String(tool?.connection)}", which isn't defined.`,
       );
+    }
+    if (!TOKEN_OWNERS.has(tool.token)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}" has token "${String(tool.token)}"; use "user", "bot" or "app".`,
+      );
+    }
+    if (typeof tool.capability !== "string" || tool.capability === "") {
+      throw new OpenConnectError("config_error", `Tool "${name}" needs a capability.`);
+    }
+    if (tool.scopes !== undefined && !isStringList(tool.scopes)) {
+      throw new OpenConnectError("config_error", `Tool "${name}" has scopes that aren't a list of strings.`);
+    }
+  }
+  for (const [capability, holders] of Object.entries(grants)) {
+    if (!isStringList(holders)) {
+      throw new OpenConnectError("config_error", `Grant "${capability}" isn't a list of strings.`);
     }
   }
 
@@ -39,11 +63,15 @@ export function createChecks(engine: Engine) {
   }
 
   async function holders(principal: Principal): Promise<Set<string>> {
-    let groups: string[];
+    let groups: unknown;
     try {
       groups = options.groups ? await options.groups(principal) : [];
-    } catch {
+    } catch (error) {
+      if (error instanceof Error) report(error);
       throw new Refusal("unavailable", "open-connect couldn't look up this principal's groups. Try again.");
+    }
+    if (!isStringList(groups)) {
+      throw new Refusal("unavailable", "The group lookup didn't return a list of group names.");
     }
     return new Set([principalKey(principal), ...groups.map((group) => `group:${group}`)]);
   }
@@ -53,8 +81,17 @@ export function createChecks(engine: Engine) {
     return allowed.some((entry) => keys.has(entry));
   }
 
+  /** Whose credential a tool uses. Anything but these three was refused at startup. */
   function owner(tool: ToolDefinition, principal: Principal): Principal {
-    return tool.token === "user" ? principal : APP_PRINCIPAL;
+    switch (tool.token) {
+      case "user":
+        return principal;
+      case "bot":
+      case "app":
+        return APP_PRINCIPAL;
+      default:
+        throw new OpenConnectError("config_error", `A tool has token "${String(tool.token)}".`);
+    }
   }
 
   function missingScopes(tool: ToolDefinition, row: CredentialRow): string[] {
@@ -68,6 +105,9 @@ export function createChecks(engine: Engine) {
         "not_granted",
         "The request has no valid principal (a type of user, agent or app, and an id).",
       );
+    }
+    if (typeof request.tool !== "string" || typeof request.connection !== "string") {
+      throw new Refusal("not_granted", "The request needs a tool and a connection, both as strings.");
     }
     const tool = toolNamed(request.tool);
     if (!tool) throw new Refusal("not_granted", `No tool named "${request.tool}" is enabled.`);
@@ -86,32 +126,62 @@ export function createChecks(engine: Engine) {
     return tool;
   }
 
+  function report(error: Error): void {
+    try {
+      options.onError?.(error);
+    } catch {
+      // A failing error hook must not change the refusal.
+    }
+  }
+
+  /** Everything token() and listTools() throw is a Refusal; other errors also go to onError. */
+  function asRefusal(error: unknown): Refusal {
+    if (error instanceof Refusal) return error;
+    if (error instanceof Error) report(error);
+    if (error instanceof OpenConnectError) {
+      return new Refusal(
+        "unavailable",
+        "open-connect couldn't use this connection's configuration or stored credential. An operator should check it.",
+      );
+    }
+    return new Refusal("unavailable", "open-connect couldn't reach its storage or the provider. Try again.");
+  }
+
   /** Returns a token for exactly this tool, or throws a Refusal. Every decision is audited. */
   async function token(request: TokenRequest): Promise<TokenResult> {
     const event = {
       action: "token",
-      connection: request.connection,
-      tool: request.tool,
-      ...(validPrincipal(request.principal) ? { principal: request.principal } : {}),
-      ...(request.caller ? { caller: request.caller } : {}),
+      connection: String(request?.connection),
+      tool: String(request?.tool),
+      ...(validPrincipal(request?.principal) ? { principal: request.principal } : {}),
+      ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };
     try {
       const tool = await grantCheck(request);
       const result = await engine.access(request.connection, owner(tool, request.principal), async (row) => {
         const missing = missingScopes(tool, row);
-        if (missing.length > 0) {
-          throw new Refusal(
-            "missing_scope",
-            `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. Connect it again to grant them.`,
-            {
-              missingScopes: missing,
-              connectUrl: await engine.connectUrl({
-                connection: request.connection,
-                principal: row.principal,
-              }),
-            },
-          );
-        }
+        if (missing.length === 0) return;
+        const shared = row.principal.type === "app";
+        throw new Refusal(
+          "missing_scope",
+          `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${
+            shared
+              ? "Ask an admin to connect the shared connection again."
+              : "Connect it again to grant them."
+          }`,
+          {
+            missingScopes: missing,
+            // No link for the shared credential: see refusalLink in engine.ts.
+            ...(shared
+              ? {}
+              : {
+                  connectUrl: await engine.connectUrl({
+                    connection: request.connection,
+                    principal: row.principal,
+                  }),
+                }),
+          },
+        );
       });
       await engine.audit({ ...event, decision: "allowed" });
       return {
@@ -120,22 +190,31 @@ export function createChecks(engine: Engine) {
         ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
       };
     } catch (error) {
-      const failure =
-        error instanceof Refusal || error instanceof OpenConnectError
-          ? error
-          : new Refusal("unavailable", "open-connect couldn't reach its storage or the provider. Try again.");
-      await engine.audit({ ...event, decision: "refused", code: failure.code }).catch(() => undefined);
-      throw failure;
+      const refusal = asRefusal(error);
+      await engine.audit({ ...event, decision: "refused", code: refusal.code }).catch(() => undefined);
+      throw refusal;
     }
   }
 
-  /** The tools this principal would get a token for now: granted, connected, with every scope. */
+  /**
+   * An expired credential with no refresh token can't produce a token. A refresh token the provider
+   * has revoked can't be seen without calling it, so such a tool stays listed until token() finds out.
+   */
+  function deadEnd(row: CredentialRow): boolean {
+    if (row.expiresAt === null || row.expiresAt > engine.now()) return false;
+    return !engine.openSecret(row).refreshToken;
+  }
+
+  /**
+   * The tools this principal would get a token for now: granted, connected, with every scope.
+   * It calls no provider, so a tool whose refresh token was revoked at the provider stays listed
+   * until token() learns that and refuses with reconsent_required.
+   */
   async function listTools(principal: Principal): Promise<string[]> {
     try {
       return await usableTools(principal);
     } catch (error) {
-      if (error instanceof Refusal || error instanceof OpenConnectError) throw error;
-      throw new Refusal("unavailable", "open-connect couldn't reach its storage. Try again.");
+      throw asRefusal(error);
     }
   }
 
@@ -148,11 +227,13 @@ export function createChecks(engine: Engine) {
       const provider = engine.providerFor(tool.connection);
       const credentialOwner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : owner(tool, principal);
       const row = await engine.storage.getCredential(tool.connection, credentialOwner);
+      // Client credentials mint a token on demand, with the consent scopes that cover every tool.
       if (provider.auth_mode === "OAUTH2_CC" && !row) {
         names.push(name);
         continue;
       }
-      if (row?.status === "active" && missingScopes(tool, row).length === 0) names.push(name);
+      if (row?.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row))
+        names.push(name);
     }
     return names;
   }

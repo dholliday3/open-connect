@@ -76,6 +76,11 @@ export interface OpenConnectOptions {
   fetch?: typeof fetch;
   /** Clock, for tests. */
   now?: () => Date;
+  /**
+   * Called with configuration and storage errors that `token()` turned into an `unavailable`
+   * refusal, so operators can see why. These errors never carry a secret.
+   */
+  onError?: (error: Error) => void;
 }
 
 export interface TokenRequest {

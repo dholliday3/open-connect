@@ -1,9 +1,15 @@
-import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  CLIENT_SECRET,
+  type FakeProvider,
+  type Quirks,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
-import { memoryStorage, type Storage } from "../src/storage.js";
-import type { OpenConnectOptions, Principal, TokenRequest } from "../src/types.js";
+import { type CredentialRow, memoryStorage, type Storage } from "../src/storage.js";
+import { APP_PRINCIPAL, type OpenConnectOptions, type Principal, type TokenRequest } from "../src/types.js";
 import { alice, bob, fakeOverrides, key } from "./helpers.js";
 
 const dwight: Principal = { type: "agent", id: "dwight" };
@@ -19,12 +25,13 @@ interface Setup {
   storage: Storage;
   clock: { now: number };
   /** Connects a principal through the fake provider's consent screen. */
-  consent(principal: Principal): Promise<void>;
+  consent(principal: Principal, scopes?: string[]): Promise<void>;
 }
 
 async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOptions> = {}): Promise<Setup> {
   fake = await startFakeProvider(quirks);
   const provider = fake;
+  const { connections, tools, grants, ...rest } = extra;
   const storage = extra.storage ?? memoryStorage();
   const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
   const connect = openConnect({
@@ -39,6 +46,7 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
         scopes: ["read"],
         overrides: fakeOverrides(provider),
       },
+      ...connections,
     },
     tools: {
       "linear.search": { connection: "linear", scopes: ["read"], token: "user", capability: "linear:read" },
@@ -48,18 +56,27 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
         token: "user",
         capability: "linear:write",
       },
+      ...tools,
     },
-    grants: { "linear:read": ["user:alice", "user:bob", "group:support"], "linear:write": ["user:alice"] },
+    grants: {
+      "linear:read": ["user:alice", "user:bob", "group:support"],
+      "linear:write": ["user:alice"],
+      ...grants,
+    },
     groups: (principal) => (principal.id === "dwight" ? ["support"] : []),
     now: () => new Date(clock.now),
-    ...extra,
+    ...rest,
   });
   return {
     connect,
     storage,
     clock,
-    async consent(principal) {
-      const link = await connect.connectUrl({ connection: "linear", principal });
+    async consent(principal, scopes) {
+      const link = await connect.connectUrl({
+        connection: "linear",
+        principal,
+        ...(scopes ? { scopes } : {}),
+      });
       const begun = await connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
       if (begun.kind !== "redirect") throw new Error("expected a redirect");
       const callback = new URL(await provider.approve(begun.url));
@@ -92,7 +109,14 @@ describe("refusals (design §3)", () => {
     );
     expect(r.code).toBe("not_granted");
     expect(r.message).toContain("linear:write");
-    expect(fake!.calls.refresh_token).toBe(0);
+    // Bob is refused even with a lookup that would fail: nothing past the grant check runs.
+    s.storage.getCredential = async () => {
+      throw new Error("looked up a credential");
+    };
+    const again = await refusal(
+      s.connect.token({ connection: "linear", principal: bob, tool: "linear.create_issue" }),
+    );
+    expect(again.code).toBe("not_granted");
   });
 
   it("refuses an unknown tool, a tool on another connection and a malformed principal", async () => {
@@ -144,12 +168,15 @@ describe("refusals (design §3)", () => {
   it("never hands one principal another's credential", async () => {
     const s = await setup();
     await s.consent(alice);
-    const r = await refusal(s.connect.token(search(bob)));
-    expect(r.code).toBe("not_connected");
-    const mine = await s.connect.token(search(alice));
+    expect((await refusal(s.connect.token(search(bob)))).code).toBe("not_connected");
+    const mine = (await s.connect.token(search(alice))).token;
     await s.consent(bob);
-    const theirs = await s.connect.token(search(bob));
-    expect(theirs.token).not.toBe(mine.token);
+    const theirs = (await s.connect.token(search(bob))).token;
+    expect(theirs).not.toBe(mine);
+    expect((await s.connect.token(search(alice))).token).toBe(mine);
+    await s.connect.connections.revoke("linear", bob);
+    expect((await refusal(s.connect.token(search(bob)))).code).toBe("not_connected");
+    expect((await s.connect.token(search(alice))).token).toBe(mine);
   });
 
   it("asks for consent again once the provider revokes the refresh token", async () => {
@@ -267,7 +294,230 @@ describe("connections", () => {
     });
     expect(JSON.stringify(list)).not.toContain(ok.token);
     expect(JSON.stringify(list)).not.toContain("secret");
+    for (const refresh of fake!.refreshTokens.keys()) expect(JSON.stringify(list)).not.toContain(refresh);
     await s.connect.connections.revoke("linear", alice);
     expect((await refusal(s.connect.token(search(alice)))).code).toBe("not_connected");
+  });
+});
+
+describe("shared credentials (bot and app tokens)", () => {
+  const botTools = {
+    "linear.bot_read": {
+      connection: "linear",
+      scopes: ["read"],
+      token: "bot" as const,
+      capability: "linear:read",
+    },
+    "linear.bot_write": {
+      connection: "linear",
+      scopes: ["read", "write"],
+      token: "bot" as const,
+      capability: "linear:read",
+    },
+  };
+
+  it("never puts a connect link for the shared credential in a refusal", async () => {
+    const s = await setup({ grantOnly: ["read"] }, { tools: botTools });
+    const r = await refusal(
+      s.connect.token({ connection: "linear", principal: bob, tool: "linear.bot_read" }),
+    );
+    expect(r.code).toBe("not_connected");
+    expect(r.connectUrl).toBeUndefined();
+    expect(r.message).toContain("admin");
+
+    await s.consent(APP_PRINCIPAL);
+    const shared = await s.connect.token({ connection: "linear", principal: bob, tool: "linear.bot_read" });
+    expect(
+      (await s.connect.token({ connection: "linear", principal: alice, tool: "linear.bot_read" })).token,
+    ).toBe(shared.token);
+    const missing = await refusal(
+      s.connect.token({ connection: "linear", principal: bob, tool: "linear.bot_write" }),
+    );
+    expect(missing.code).toBe("missing_scope");
+    expect(missing.missingScopes).toEqual(["write"]);
+    expect(missing.connectUrl).toBeUndefined();
+  });
+
+  it("asks an admin, with no link, when the shared credential is revoked", async () => {
+    const s = await setup({ rejectRefresh: true, expiresIn: 60 }, { tools: botTools });
+    await s.consent(APP_PRINCIPAL);
+    s.clock.now += 3_600_000;
+    const r = await refusal(
+      s.connect.token({ connection: "linear", principal: bob, tool: "linear.bot_read" }),
+    );
+    expect(r.code).toBe("reconsent_required");
+    expect(r.connectUrl).toBeUndefined();
+  });
+
+  it("mints client-credentials tokens on demand and lists their tools", async () => {
+    const cc = await startFakeProvider();
+    try {
+      const s = await setup(
+        {},
+        {
+          connections: {
+            service: {
+              provider: "linear",
+              clientId: CLIENT_ID,
+              clientSecret: CLIENT_SECRET,
+              scopes: ["read"],
+              overrides: { ...fakeOverrides(cc), auth_mode: "OAUTH2_CC" },
+            },
+          },
+          tools: {
+            "service.read": { connection: "service", scopes: ["read"], token: "app", capability: "svc" },
+          },
+          grants: { svc: ["user:alice"] },
+        },
+      );
+      expect(await s.connect.listTools(alice)).toContain("service.read");
+      expect(await s.connect.listTools(bob)).not.toContain("service.read");
+      const first = await s.connect.token({ connection: "service", principal: alice, tool: "service.read" });
+      expect(first.token).toBeTruthy();
+      expect(cc.calls.client_credentials).toBe(1);
+      const [row] = await s.storage.listCredentials({ connection: "service" });
+      expect(row?.principal).toEqual(APP_PRINCIPAL);
+      expect(
+        (await refusal(s.connect.token({ connection: "service", principal: bob, tool: "service.read" })))
+          .code,
+      ).toBe("not_granted");
+    } finally {
+      await cc.close();
+    }
+  });
+});
+
+describe("configuration is checked at startup", () => {
+  const base = () => ({
+    storage: memoryStorage(),
+    encryptionKeys: { current: "k1", keys: { k1: key() } },
+    baseUrl: "https://app.example.com/connect",
+    connections: { linear: { provider: "linear" } },
+  });
+
+  it("refuses a token owner other than user, bot or app", () => {
+    expect(() =>
+      openConnect({
+        ...base(),
+        tools: { t: { connection: "linear", token: "User" as "user", capability: "c" } },
+      }),
+    ).toThrow(/use "user", "bot" or "app"/);
+    expect(() =>
+      openConnect({
+        ...base(),
+        tools: { t: { connection: "linear", capability: "c" } as never },
+      }),
+    ).toThrow(/token/);
+  });
+
+  it("refuses grants and tools of the wrong shape", () => {
+    expect(() => openConnect({ ...base(), grants: { c: "user:alice" as never } })).toThrow(/isn't a list/);
+    expect(() =>
+      openConnect({
+        ...base(),
+        tools: { t: { connection: "linear", token: "user", capability: "c", scopes: "read" as never } },
+      }),
+    ).toThrow(/scopes/);
+  });
+});
+
+describe("races and edge cases", () => {
+  it("refuses, and mints nothing, when the credential is deleted while a refresh waits", async () => {
+    const s = await setup({ expiresIn: 60 });
+    await s.consent(alice);
+    s.clock.now += 3_600_000;
+    const read = s.storage.getCredential.bind(s.storage);
+    let first = true;
+    s.storage.getCredential = async (connection, principal) => {
+      const row = await read(connection, principal);
+      if (first && row) {
+        first = false;
+        await s.storage.deleteCredential(connection, principal);
+      }
+      return row;
+    };
+    expect((await refusal(s.connect.token(search(alice)))).code).toBe("not_connected");
+    expect(fake!.calls.client_credentials).toBe(0);
+    expect(fake!.calls.refresh_token).toBe(0);
+    expect(await s.storage.listCredentials({})).toEqual([]);
+  });
+
+  it("checks scopes again on the row it finds under the lock", async () => {
+    const s = await setup({ expiresIn: 60 });
+    await s.consent(alice);
+    s.clock.now += 3_600_000;
+    const read = s.storage.getCredential.bind(s.storage);
+    let first = true;
+    s.storage.getCredential = async (connection, principal) => {
+      const row = await read(connection, principal);
+      if (first && row) {
+        first = false;
+        await s.storage.saveCredential({ ...row, scopes: ["read"] } as CredentialRow);
+      }
+      return row;
+    };
+    const r = await refusal(
+      s.connect.token({ connection: "linear", principal: alice, tool: "linear.create_issue" }),
+    );
+    expect(r.code).toBe("missing_scope");
+    expect(fake!.calls.refresh_token).toBe(0);
+  });
+
+  it("turns configuration and decrypt errors into unavailable and reports them to onError", async () => {
+    const seen: Error[] = [];
+    const s = await setup({}, { onError: (error) => seen.push(error) });
+    await s.consent(alice);
+    const [row] = await s.storage.listCredentials({ principal: alice });
+    await s.storage.saveCredential({ ...row!, secret: { ...row!.secret, keyId: "k9" } });
+    const r = await refusal(s.connect.token(search(alice)));
+    expect(r.code).toBe("unavailable");
+    expect(seen).toHaveLength(1);
+    const audit = await s.connect.audit.list({ limit: 1 });
+    expect(audit[0]).toMatchObject({ decision: "refused", code: "unavailable" });
+  });
+
+  it("refuses requests whose tool or connection isn't a string", async () => {
+    const s = await setup();
+    await s.consent(alice);
+    const r = await refusal(s.connect.token({ ...search(alice), tool: ["linear.search"] as never }));
+    expect(r.code).toBe("not_granted");
+  });
+
+  it("passes a provider failure on as provider_error with its status", async () => {
+    const s = await setup({ failRefresh: true, expiresIn: 60 });
+    await s.consent(alice);
+    s.clock.now += 3_600_000;
+    const r = await refusal(s.connect.token(search(alice)));
+    expect(r.code).toBe("provider_error");
+    expect(r.providerStatus).toBe(503);
+  });
+
+  it("records the scopes asked for when a reconnect narrows them and the provider omits scope", async () => {
+    const s = await setup({ omitScope: true });
+    await s.consent(alice);
+    expect(
+      (await s.connect.token({ connection: "linear", principal: alice, tool: "linear.create_issue" })).token,
+    ).toBeTruthy();
+    await s.consent(alice, ["read"]);
+    expect(
+      (
+        await refusal(
+          s.connect.token({ connection: "linear", principal: alice, tool: "linear.create_issue" }),
+        )
+      ).code,
+    ).toBe("missing_scope");
+  });
+
+  it("leaves out of listTools an expired credential with no refresh token, and uses one until it expires", async () => {
+    const s = await setup();
+    await s.consent(alice);
+    const [row] = await s.storage.listCredentials({ principal: alice });
+    const secret = s.connect.engine.sealSecret("linear", alice, { accessToken: "plain-access" });
+    await s.storage.saveCredential({ ...row!, secret, expiresAt: s.clock.now + 1000 });
+    expect((await s.connect.token(search(alice))).token).toBe("plain-access");
+    expect(await s.connect.listTools(alice)).toEqual(["linear.create_issue", "linear.search"]);
+    s.clock.now += 2000;
+    expect(await s.connect.listTools(alice)).toEqual([]);
+    expect((await refusal(s.connect.token(search(alice)))).code).toBe("reconsent_required");
   });
 });

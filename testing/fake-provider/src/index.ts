@@ -28,6 +28,8 @@ export interface Quirks {
   rotateRefreshTokens: boolean;
   /** Grant only these of the requested scopes, as when a user unticks some on the consent screen. */
   grantOnly?: string[];
+  /** Leave `scope` out of token responses, as many providers do. */
+  omitScope?: boolean;
 }
 
 export const CLIENT_ID = "fake-client-id";
@@ -109,7 +111,7 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
       access_token: access,
       token_type: "bearer",
       expires_in: q.expiresIn,
-      scope: scopes.join(q.scopeSeparator),
+      ...(q.omitScope ? {} : { scope: scopes.join(q.scopeSeparator) }),
     };
     if (withRefresh) {
       const refresh = token("rt");
