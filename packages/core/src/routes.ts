@@ -113,11 +113,17 @@ export function createHandler(engine: Engine) {
     return response;
   }
 
-  /** A POST that changes state must come from one of our own pages, not a page on another site. */
+  /**
+   * A POST that changes state must come from one of our own pages, not a page on another site.
+   * Our pages send Referrer-Policy: no-referrer, and under it browsers send `Origin: null` on a form
+   * post, so a null origin is accepted only when Sec-Fetch-Site says the post came from this origin.
+   */
   function crossSite(request: Request): boolean {
     const origin = request.headers.get("origin");
-    if (origin !== null && !formOrigins.includes(origin)) return true;
-    return request.headers.get("sec-fetch-site") === "cross-site";
+    const site = request.headers.get("sec-fetch-site");
+    if (site === "cross-site") return true;
+    if (origin === "null") return site !== "same-origin";
+    return origin !== null && !formOrigins.includes(origin);
   }
 
   function redirect(location: string, cookies: string[] = []): Response {

@@ -267,8 +267,16 @@ describe("connect routes refuse what they must", () => {
     expect((await post("linear", { session }, { origin: "https://evil.example" })).status).toBe(403);
     expect((await post("linear", { session }, { "sec-fetch-site": "cross-site" })).status).toBe(403);
     expect((await post("form", { form: "x" }, { origin: "https://evil.example" })).status).toBe(403);
-    // Refused before the session was touched: the app's own page can still use it.
-    expect((await post("linear", { session }, { origin: "https://app.example.com" })).status).toBe(200);
+    // A sandboxed or privacy-stripped page sends Origin: null; without Sec-Fetch-Site to vouch, refuse.
+    expect((await post("linear", { session }, { origin: "null" })).status).toBe(403);
+    expect(
+      (await post("linear", { session }, { origin: "null", "sec-fetch-site": "same-site" })).status,
+    ).toBe(403);
+    // Refused before the session was touched: our own Continue page can still use it. Browsers send
+    // Origin: null from it (its Referrer-Policy is no-referrer) with Sec-Fetch-Site: same-origin.
+    expect(
+      (await post("linear", { session }, { origin: "null", "sec-fetch-site": "same-origin" })).status,
+    ).toBe(200);
   });
 
   it("says so when nobody is signed in at the callback", async () => {
