@@ -16,10 +16,10 @@ import { postgres } from "open-connect/pg";
 
 export const connect = openConnect({
   storage: postgres(pool),                    // your app's Postgres, in its own schema
-  encryptionKey: process.env.OPEN_CONNECT_KEY, // kept outside the database
+  encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } }, // kept outside the database
   connections: { linear: { provider: "linear", clientId, clientSecret } },
   tools: {
-    "linear.issue.create": { connection: "linear", scopes: ["write"], capability: "linear.write" },
+    "linear.issue.create": { connection: "linear", scopes: ["write"], token: "user", capability: "linear.write" },
   },
   grants: { "linear.write": ["group:engineering"] },
 });
