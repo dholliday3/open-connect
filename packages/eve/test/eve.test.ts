@@ -20,7 +20,7 @@ import {
   isConnectionAuthorizationRequiredError,
 } from "eve/connections";
 import { afterEach, describe, expect, it } from "vitest";
-import { groupsFromAccess, openConnectAuth } from "../src/index.js";
+import { groupsFromAccess, openConnectAuth, type PrincipalMapper } from "../src/index.js";
 
 const BASE = "https://agent.example.com/connect";
 const MCP = { url: "https://mcp.linear.app/mcp" };
@@ -95,26 +95,51 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
   return { connect: openConnect(options), storage, provider, clock, access, options };
 }
 
-function userAuth(connect: OpenConnect, tool = "linear.read"): InteractiveAuthorizationDefinition {
-  const auth = openConnectAuth(connect, { connection: "linear", tool });
+function userAuth(
+  connect: OpenConnect,
+  tool = "linear.read",
+  principal?: PrincipalMapper,
+): InteractiveAuthorizationDefinition {
+  const auth = openConnectAuth(connect, { connection: "linear", tool, ...(principal ? { principal } : {}) });
   if (typeof auth === "function" || !auth.startAuthorization) throw new Error("expected interactive auth");
   return auth as InteractiveAuthorizationDefinition;
 }
 
+type AuthContext = NonNullable<Parameters<ConnectionAuthResolver>[0]["session"]["auth"]["current"]>;
+
+// eve's Slack channel names a bot message's author `slack:<team>:bot:<id>`, as a service.
+const slackBot: AuthContext = {
+  attributes: { author_type: "bot", user_id: "B1" },
+  authenticator: "slack-webhook",
+  issuer: "slack:T1",
+  principalId: "slack:T1:bot:B1",
+  principalType: "service",
+};
+// What eve's schedules run as (`appAuth`).
+const scheduleAuth: AuthContext = {
+  attributes: {},
+  authenticator: "app",
+  principalId: "eve:app",
+  principalType: "runtime",
+};
+
 /** eve's session context, as a resolver sees it: who called this turn, and who steered it. */
 function session(
-  current: ConnectionPrincipal | null,
+  current: ConnectionPrincipal | AuthContext | null,
   steered = false,
 ): Parameters<ConnectionAuthResolver>[0] {
   const auth =
-    current?.type === "user"
-      ? {
-          authenticator: "slack-webhook",
-          issuer: current.issuer,
-          principalId: current.id,
-          principalType: "user",
-        }
-      : null;
+    current === null || "principalType" in current
+      ? current
+      : current.type === "user"
+        ? {
+            attributes: {},
+            authenticator: "slack-webhook",
+            issuer: current.issuer,
+            principalId: current.id,
+            principalType: "user",
+          }
+        : null;
   return {
     session: {
       id: "s1",
@@ -125,10 +150,15 @@ function session(
 
 async function appAuth(
   connect: OpenConnect,
-  current: ConnectionPrincipal | null,
+  current: ConnectionPrincipal | AuthContext | null,
   steered = false,
+  principal?: PrincipalMapper,
 ): Promise<AuthorizationDefinition> {
-  const auth = openConnectAuth(connect, { connection: "linear", tool: "linear.triage" });
+  const auth = openConnectAuth(connect, {
+    connection: "linear",
+    tool: "linear.triage",
+    ...(principal ? { principal } : {}),
+  });
   if (typeof auth !== "function") throw new Error("expected a resolver");
   return auth(session(current, steered));
 }
@@ -292,6 +322,103 @@ describe("refusals", () => {
     expect(s.provider.accessTokens.has((await shared(alice)).token)).toBe(true);
   });
 
+  it("refuses the shared token to a caller that isn't a person unless the app maps it", async () => {
+    const s = await setup();
+    await connectApp(s);
+    const shared = async (who: AuthContext | null, principal?: PrincipalMapper) =>
+      (await appAuth(s.connect, who, false, principal)).getToken({
+        principal: { type: "app" },
+        connection: MCP,
+      });
+
+    // A Slack bot's message is not the app: with no mapping it is refused, even once app:app holds the grant.
+    s.access.support.push("app:app");
+    expect(await thrown(shared(slackBot))).toMatchObject({ reason: "principal_required", retryable: false });
+    expect(await thrown(shared(slackBot, () => null))).toMatchObject({ reason: "principal_required" });
+
+    // Mapped, it is checked as the principal the app chose, with eve's own id and type.
+    const seen: unknown[] = [];
+    const asAgent: PrincipalMapper = (who) => {
+      seen.push(who);
+      return who.type === "service" ? { type: "agent", id: "triage-bot" } : null;
+    };
+    expect(await thrown(shared(slackBot, asAgent))).toMatchObject({ reason: "not_granted" });
+    s.access.support.push("agent:triage-bot");
+    expect(s.provider.accessTokens.has((await shared(slackBot, asAgent)).token)).toBe(true);
+    expect(seen[0]).toMatchObject({ type: "service", principalType: "service", id: "slack:T1:bot:B1" });
+
+    // Only a turn with no caller, or eve's schedule identity, is the app.
+    expect(s.provider.accessTokens.has((await shared(null)).token)).toBe(true);
+    expect(s.provider.accessTokens.has((await shared(scheduleAuth)).token)).toBe(true);
+  });
+
+  it("fails closed when the principal mapping fails, without passing its error to the model", async () => {
+    const reported: Error[] = [];
+    const s = await setup({}, { onError: (error) => reported.push(error) });
+    await connectApp(s);
+    const leak = "db password hunter2";
+    const throws: PrincipalMapper = () => {
+      throw new Error(leak);
+    };
+    const errors = [
+      await thrown(
+        userAuth(s.connect, "linear.read", throws).getToken({ principal: alice, connection: MCP }),
+      ),
+      await thrown(
+        (await appAuth(s.connect, alice, false, throws)).getToken({
+          principal: { type: "app" },
+          connection: MCP,
+        }),
+      ),
+    ];
+    for (const error of errors) {
+      expect(error).toMatchObject({ reason: "unavailable", retryable: true });
+      expect(`${error.message} ${JSON.stringify(error)}`).not.toContain(leak);
+    }
+    expect(reported.map((e) => e.message)).toEqual([leak, leak]);
+
+    const nobody = userAuth(s.connect, "linear.read", () => null);
+    expect(await thrown(nobody.getToken({ principal: alice, connection: MCP }))).toMatchObject({
+      reason: "principal_required",
+      retryable: false,
+    });
+  });
+
+  it("never mints a sign-in link that binds a person's account to a principal that isn't a user", async () => {
+    const s = await setup();
+    for (const mapped of [APP_PRINCIPAL, { type: "agent", id: "dwight" } as const]) {
+      const auth = userAuth(s.connect, "linear.read", () => mapped);
+      expect(await thrown(auth.getToken({ principal: alice, connection: MCP }))).toMatchObject({
+        reason: "principal_required",
+        retryable: false,
+      });
+      const start = auth.startAuthorization({ principal: alice, connection: MCP, callbackUrl: CALLBACK });
+      expect(await thrown(start)).toMatchObject({ reason: "principal_required" });
+    }
+  });
+
+  it("refuses eve's callback URL when its origin isn't allowed, as a config error", async () => {
+    const s = await setup();
+    const start = userAuth(s.connect).startAuthorization({
+      principal: alice,
+      connection: MCP,
+      callbackUrl: "https://agent-git-preview.vercel.app/eve/v1/connections/linear/callback/a/h",
+    });
+    const error = await thrown(start);
+    expect(error).toMatchObject({ reason: "config_error", retryable: false });
+    expect(error.message).toContain("allowedReturnOrigins");
+  });
+
+  it("passes only a well-formed connect_error code through as the reason", async () => {
+    const s = await setup();
+    const odd = "Bearer at_123 <b>";
+    const back = new URL(CALLBACK);
+    back.searchParams.set("connect_error", odd);
+    const error = await thrown(completeWith(userAuth(s.connect), alice, back));
+    expect(error).toMatchObject({ reason: "provider_error", retryable: false });
+    expect(`${error.message} ${JSON.stringify(error)}`).not.toContain("at_123");
+  });
+
   it("asks for a sign-in when the person's connection lacks a scope, and stops after one", async () => {
     const s = await setup({ grantOnly: ["read"] });
     const auth = userAuth(s.connect, "linear.write");
@@ -380,5 +507,17 @@ describe("eve's connection auth", () => {
       tools: { "notion.search": { connection: "notion", token: "user", capability: "notion:read" } },
     });
     expect(() => openConnectAuth(other, { connection: "linear", tool: "notion.search" })).toThrow(/notion/);
+  });
+});
+
+describe("groupsFromAccess", () => {
+  it("reads a principal key as that principal only, and any other member as a bare user id", async () => {
+    const groups = groupsFromAccess({ bots: ["agent:dwight"], people: ["U1", "user:U2"], apps: ["app:app"] });
+    expect(await groups({ type: "agent", id: "dwight" })).toEqual(["bots"]);
+    expect(await groups({ type: "user", id: "agent:dwight" })).toEqual([]);
+    expect(await groups({ type: "user", id: "U1" })).toEqual(["people"]);
+    expect(await groups({ type: "user", id: "U2" })).toEqual(["people"]);
+    expect(await groups({ type: "agent", id: "U1" })).toEqual([]);
+    expect(await groups(APP_PRINCIPAL)).toEqual(["apps"]);
   });
 });

@@ -6,7 +6,7 @@ import {
   type OpenConnect,
   OpenConnectError,
   type Principal,
-  principalKey,
+  parsePrincipal,
 } from "@open-connect/core";
 import {
   type ConnectionAuthDefinition,
@@ -18,10 +18,24 @@ import {
   type TokenResult,
 } from "eve/connections";
 
-/** Maps eve's principal to the open-connect principal that holds grants and credentials. `null` refuses. */
-export type PrincipalMapper = (
-  principal: ConnectionPrincipal,
-) => Principal | null | Promise<Principal | null>;
+/**
+ * A caller eve authenticated that isn't a person: a Slack bot (`slack:<team>:bot:<id>`), a service
+ * with a JWT, local development. `principalType` is eve's own, for example `"service"`.
+ */
+export interface EveServiceCaller {
+  readonly type: "service";
+  readonly principalType: string;
+  readonly id: string;
+  readonly authenticator: string;
+  readonly issuer?: string;
+  readonly attributes: Readonly<Record<string, string | readonly string[]>>;
+}
+
+/** Who is asking: eve's user, eve's app (a turn with no caller, or eve's own app identity), or another caller. */
+export type EveCaller = ConnectionPrincipal | EveServiceCaller;
+
+/** Maps eve's caller to the open-connect principal that holds grants and credentials. `null` refuses. */
+export type PrincipalMapper = (caller: EveCaller) => Principal | null | Promise<Principal | null>;
 
 export interface OpenConnectAuthOptions {
   /** The open-connect connection, for example `"linear"`. */
@@ -32,23 +46,43 @@ export interface OpenConnectAuthOptions {
   principal?: PrincipalMapper;
 }
 
-/** The default mapping: an eve user keeps its id (`slack:T1:U1` from eve's Slack channel); eve's app is `app:app`. */
-export function evePrincipal(principal: ConnectionPrincipal): Principal | null {
-  if (principal.type === "app") return APP_PRINCIPAL;
-  return principal.id ? { type: "user", id: principal.id } : null;
+/**
+ * The default mapping: an eve user keeps its id (`slack:T1:U1` from eve's Slack channel); eve's app
+ * is `app:app`. Any other caller is refused: map it yourself with the `principal` option.
+ */
+export function evePrincipal(caller: EveCaller): Principal | null {
+  if (caller.type === "app") return APP_PRINCIPAL;
+  if (caller.type === "user" && caller.id) return { type: "user", id: caller.id };
+  return null;
 }
 
 type SessionContext = Parameters<ConnectionAuthResolver>[0];
+type SessionAuthContext = NonNullable<SessionContext["session"]["auth"]["current"]>;
 
-/** Who called the agent this turn, for a tool on the shared credential. Anyone but a person is eve's app. */
-function caller(ctx: SessionContext): ConnectionPrincipal {
+/** eve's own app identity, `appAuth`, that schedules run as; the fields `isScheduleAuth` in eve/schedules checks. */
+function isEveApp(auth: SessionAuthContext): boolean {
+  return auth.authenticator === "app" && auth.principalId === "eve:app" && auth.principalType === "runtime";
+}
+
+/** Who called the agent this turn. Only a turn with no caller, or eve's own app identity, is eve's app. */
+function caller(ctx: SessionContext): EveCaller {
   const current = ctx.session.auth.current;
-  if (current?.principalType !== "user") return { type: "app" };
+  if (!current || isEveApp(current)) return { type: "app" };
   const issuer = current.issuer ?? current.authenticator;
+  if (current.principalType === "user") {
+    return {
+      type: "user",
+      id: current.principalId,
+      ...(issuer ? { issuer } : {}),
+      attributes: current.attributes,
+    };
+  }
   return {
-    type: "user",
+    type: "service",
+    principalType: current.principalType,
     id: current.principalId,
-    ...(issuer ? { issuer } : {}),
+    authenticator: current.authenticator,
+    ...(current.issuer ? { issuer: current.issuer } : {}),
     attributes: current.attributes,
   };
 }
@@ -65,7 +99,8 @@ const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
  *   person isn't connected, or must connect again, eve pauses the turn and privately sends them an
  *   open-connect link that returns to eve's callback.
  * - A tool on the shared token (`bot`, `app`) is an app-scoped eve connection. The grant check still
- *   applies to the person who called the agent; a turn with no person is checked as `app:app`.
+ *   applies to whoever called the agent; only a turn with no caller (a schedule) is checked as
+ *   `app:app`. Any other caller that isn't a person needs the `principal` option.
  */
 export function openConnectAuth(
   connect: OpenConnect,
@@ -96,15 +131,17 @@ export function openConnectAuth(
     return new ConnectionAuthorizationFailedError(connection, { message, reason, retryable });
   }
 
-  async function principalFor(principal: ConnectionPrincipal): Promise<Principal> {
+  /** `person`: the principal is the person who connects their own account, so it must be a user. */
+  async function principalFor(who: EveCaller, person: boolean): Promise<Principal> {
     let mapped: Principal | null;
     try {
-      mapped = await map(principal);
+      mapped = await map(who);
     } catch (error) {
       if (error instanceof Error) report(error);
       throw failed("unavailable", `Couldn't work out who is asking for ${displayName}. Try again.`, true);
     }
-    if (!mapped) {
+    const valid = mapped && typeof mapped.id === "string" && parsePrincipal(`${mapped.type}:${mapped.id}`);
+    if (!mapped || !valid || (person && mapped.type !== "user")) {
       throw failed("principal_required", `${displayName} needs a caller this agent can identify.`);
     }
     return mapped;
@@ -149,7 +186,7 @@ export function openConnectAuth(
       return {
         principalType: "app",
         displayName,
-        getToken: async () => token(await principalFor(who), "app"),
+        getToken: async () => token(await principalFor(who, false), "app"),
       };
     };
   }
@@ -157,9 +194,9 @@ export function openConnectAuth(
   const interactive: InteractiveAuthorizationDefinition = {
     principalType: "user",
     displayName,
-    getToken: async ({ principal }) => token(await principalFor(principal), "user"),
+    getToken: async ({ principal }) => token(await principalFor(principal, true), "user"),
     async startAuthorization({ principal, callbackUrl }) {
-      const who = await principalFor(principal);
+      const who = await principalFor(principal, true);
       let url: string;
       try {
         url = await connect.connectUrl({ connection, principal: who, returnTo: callbackUrl });
@@ -183,7 +220,7 @@ export function openConnectAuth(
         const reason = ERROR_CODE.test(code) ? code : "provider_error";
         throw failed(reason, `${displayName} wasn't connected (${reason}). Ask again for a new link.`);
       }
-      return token(await principalFor(principal), "complete");
+      return token(await principalFor(principal, true), "complete");
     },
   };
   return interactive;
@@ -191,19 +228,22 @@ export function openConnectAuth(
 
 /**
  * Builds open-connect's `groups` option from an app's access groups (group name → member ids), such
- * as Dwight's `config/access.ts`. A member is a principal key (`user:U123`, `agent:dwight`) or a bare
- * user id. It is read on every token request, so removing someone takes effect on their next call.
+ * as Dwight's `config/access.ts`. A member that parses as a principal key (`user:U123`,
+ * `agent:dwight`, `app:app`) names that principal only; any other member is a bare user id. It is
+ * read on every token request, so removing someone takes effect on their next call.
  */
 export function groupsFromAccess(
   access: Readonly<Record<string, readonly string[]>> | (() => Readonly<Record<string, readonly string[]>>),
 ): GroupResolver {
+  const names = (member: string, principal: Principal): boolean => {
+    const key = parsePrincipal(member);
+    if (key) return key.type === principal.type && key.id === principal.id;
+    return principal.type === "user" && member === principal.id;
+  };
   return (principal) => {
     const groups = typeof access === "function" ? access() : access;
-    const key = principalKey(principal);
     return Object.entries(groups)
-      .filter(([, members]) =>
-        members.some((member) => member === key || (principal.type === "user" && member === principal.id)),
-      )
+      .filter(([, members]) => members.some((member) => names(member, principal)))
       .map(([group]) => group);
   };
 }
