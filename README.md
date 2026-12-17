@@ -8,7 +8,7 @@ Connections to third-party tools for AI agents, the way Better Auth does sign-in
 - [PLAN.md](PLAN.md): milestones, each with how it's proven.
 - [AGENTS.md](AGENTS.md): guiding principles and rules for anyone, person or agent, working on it.
 
-Sibling: [open-memory](https://github.com/dholliday3/open-memory) (agent memory as sourced notes) reads the same groups resolver and grants format, so one access config covers what an agent may do and what it may remember.
+Siblings: [open-inbox](https://github.com/dholliday3/open-inbox) (an always-on inbox and outbox) and [open-memory](https://github.com/dholliday3/open-memory) (agent memory as sourced notes) reads the same groups resolver and grants format, so one access config covers what an agent may do and what it may remember.
 
 ## The idea in one example
 
