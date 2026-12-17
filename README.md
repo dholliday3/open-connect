@@ -13,12 +13,15 @@ Siblings: [open-inbox](https://github.com/dholliday3/open-inbox) (an always-on i
 ## The idea in one example
 
 ```ts
-import { openConnect } from "open-connect";
-import { postgres } from "open-connect/pg";
+import { openConnect } from "@open-connect/core";
+import { openConnectAuth } from "@open-connect/eve";
+import { postgresStorage } from "@open-connect/postgres";
+import { defineMcpClientConnection } from "eve/connections";
 
 export const connect = openConnect({
-  storage: postgres(pool),                    // your app's Postgres, in its own schema
+  storage: postgresStorage(pool),             // your app's Postgres, in its own schema
   encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } }, // kept outside the database
+  baseUrl: "https://agent.example.com/eve/v1/open-connect", // where the connect routes are mounted
   connections: { linear: { provider: "linear", clientId, clientSecret } },
   tools: {
     "linear.issue.create": { connection: "linear", scopes: ["write"], token: "user", capability: "linear.write" },
@@ -26,8 +29,12 @@ export const connect = openConnect({
   grants: { "linear.write": ["group:engineering"] },
 });
 
-// In an eve connection:
-auth: { getToken: (ctx) => connect.token({ connection: "linear", principal: ctx.user, tool: "linear.issue.create" }) }
+// An eve connection: every token eve asks for passes the grant and scope checks. See packages/eve/README.md.
+export default defineMcpClientConnection({
+  url: "https://mcp.linear.app/mcp",
+  description: "Linear: issues, projects, cycles and comments.",
+  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.issue.create" }),
+});
 ```
 
 The same engine also runs as a standalone service with its own Postgres, for callers that can't import TypeScript. `open-connect/client` exposes the same `token()` over HTTP, so switching is one import.
