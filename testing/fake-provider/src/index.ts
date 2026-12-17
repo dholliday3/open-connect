@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { escapeHtml, readBody, send, token } from "./http.js";
+import { escapeHtml, readBody, send, token } from "./http.ts";
 
-export { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "./mcp.js";
+export { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "./mcp.ts";
 
 /** The catalog quirks the fake provider can act out. */
 export interface Quirks {

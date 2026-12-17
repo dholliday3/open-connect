@@ -125,7 +125,7 @@ connections: {
 
 Any failure in steps 2 to 5 is a `provider_error` refusal that names the check that failed. The message never repeats what the server sent (an issuer, a resource, an endpoint URL). Nothing is registered, and the connect link stays usable for a retry.
 
-**Host rules.** A malicious MCP server or authorization server could point open-connect's server-side calls at the app's own network. So every URL from discovery (the authorization servers, the endpoints) and every URL the SDK fetches, redirects included, is checked:
+**Host rules.** A malicious MCP server or authorization server could point open-connect's server-side calls at the app's own network. So every URL from discovery (the authorization servers, the endpoints) and every URL the SDK fetches is checked. open-connect follows redirects itself, checks every hop, follows only same-origin hops (a request can carry a code, a verifier, a refresh token or a client secret) and stops after 20, the Fetch standard's limit:
 - **Dev mode,** when the configured MCP server URL is itself loopback (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`): https anywhere, plain http only to loopback, private or link-local hosts. No DNS check.
 - **Otherwise:** https only. Refused: the names `localhost` and `*.localhost`, and IP literals that are loopback, unspecified (0.0.0.0/8, `::`), private (RFC 1918, `fc00::/7`), link-local (169.254.0.0/16, `fe80::/10`) or CGNAT (100.64.0.0/10), IPv4-mapped IPv6 included. Before each fetch the host name is looked up, and the fetch is refused if any address is in those ranges or the name doesn't resolve.
 - This refusal carries no `providerStatus`, so it reveals nothing about what answers on an internal port.

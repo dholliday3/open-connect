@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { escapeHtml, readBody, send, token } from "./http.js";
+import { escapeHtml, readBody, send, token } from "./http.ts";
 
 /** What the fake MCP server and its authorization server publish and enforce. */
 export interface McpQuirks {

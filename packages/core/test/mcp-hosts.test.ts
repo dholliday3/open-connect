@@ -20,6 +20,7 @@ const AS = "https://auth.example.com";
 
 interface Stub {
   fetch: typeof fetch;
+  redirects: Map<string, { status: number; to: string }>;
   requests: string[];
   registrations: Record<string, unknown>[];
 }
@@ -27,6 +28,7 @@ interface Stub {
 /** A public MCP server and authorization server, answered without a network. */
 function stub(asUrl: string, metadata: Record<string, unknown> = {}): Stub {
   const requests: string[] = [];
+  const redirects = new Map<string, { status: number; to: string }>();
   const registrations: Record<string, unknown>[] = [];
   const as = {
     issuer: asUrl,
@@ -40,8 +42,11 @@ function stub(asUrl: string, metadata: Record<string, unknown> = {}): Stub {
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetchStub: typeof fetch = async (input, init) => {
-    const url = new URL(input instanceof Request ? input.url : String(input));
+    const request = new Request(input, init);
+    const url = new URL(request.url);
     requests.push(url.href);
+    const redirect = redirects.get(url.href);
+    if (redirect) return new Response(null, { status: redirect.status, headers: { location: redirect.to } });
     if (
       url.origin === new URL(MCP).origin &&
       url.pathname.startsWith("/.well-known/oauth-protected-resource")
@@ -49,14 +54,15 @@ function stub(asUrl: string, metadata: Record<string, unknown> = {}): Stub {
       return json({ resource: MCP, authorization_servers: [asUrl], scopes_supported: ["read"] });
     }
     if (url.href === `${new URL(asUrl).origin}/.well-known/oauth-authorization-server`) return json(as);
-    if (url.href === as.registration_endpoint && init?.method === "POST") {
-      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    const registers = url.href === as.registration_endpoint || url.href === `${asUrl}/register`;
+    if (registers && request.method === "POST") {
+      const body = JSON.parse(await request.text()) as Record<string, unknown>;
       registrations.push(body);
       return json({ ...body, client_id: "client-1", token_endpoint_auth_method: "none" }, 201);
     }
     return json({ error: "not_found" }, 404);
   };
-  return { fetch: fetchStub, requests, registrations };
+  return { fetch: fetchStub, redirects, requests, registrations };
 }
 
 async function begin(s: Stub) {
@@ -117,6 +123,12 @@ describe("MCP hosts outside dev mode", () => {
     "https://[fd00::1]",
     "https://[fe80::1]",
     "https://[::ffff:127.0.0.1]",
+    "https://[::7f00:1]",
+    "https://[64:ff9b::7f00:1]",
+    "https://[2002:7f00:1::1]",
+    "https://198.18.0.1",
+    "https://224.0.0.1",
+    "https://255.255.255.255",
   ];
   it.each(internal)("refuses an authorization server at %s and never calls it", async (asUrl) => {
     const s = stub(asUrl);
@@ -137,6 +149,39 @@ describe("MCP hosts outside dev mode", () => {
     expect(refused.message).toMatch(/resolves to a loopback, private or link-local address/);
     expect(s.requests.some((url) => new URL(url).hostname.endsWith(".internal.example"))).toBe(false);
     expect(s.registrations).toEqual([]);
+  });
+
+  describe("redirects", () => {
+    it("follows a same-origin 307 and keeps the POST body", async () => {
+      const s = stub(AS, { registration_endpoint: `${AS}/old-register` });
+      s.redirects.set(`${AS}/old-register`, { status: 307, to: "/register" });
+      const begun = await begin(s);
+      expect(begun.kind).toBe("redirect");
+      expect(s.registrations).toHaveLength(1);
+      expect(s.requests).toContain(`${AS}/register`);
+    });
+
+    const elsewhere = [
+      "http://169.254.169.254/latest",
+      "https://10.0.0.5/register",
+      "https://other.example.com/register",
+    ];
+    it.each(elsewhere)("refuses a redirect to %s and never calls it", async (to) => {
+      const s = stub(AS);
+      s.redirects.set(`${AS}/register`, { status: 307, to });
+      const refused = await refusal(s);
+      expect(refused.message).not.toContain(new URL(to).hostname);
+      expect(s.requests).not.toContain(to);
+      expect(s.registrations).toEqual([]);
+    });
+
+    it("stops after 20 same-origin redirects", async () => {
+      const s = stub(AS);
+      s.redirects.set(`${AS}/register`, { status: 307, to: `${AS}/register` });
+      const refused = await refusal(s);
+      expect(refused.message).toMatch(/redirected too many times/);
+      expect(s.requests.filter((url) => url === `${AS}/register`)).toHaveLength(21);
+    });
   });
 
   it("refuses a host that doesn't resolve", async () => {

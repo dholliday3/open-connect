@@ -70,12 +70,27 @@ for (const [net, bits] of [
   ["169.254.0.0", 16],
   ["172.16.0.0", 12],
   ["192.168.0.0", 16],
+  // IANA special-purpose (RFC 6890): IETF protocol assignments 192.0.0/24, benchmarking 198.18/15 (RFC 2544),
+  // multicast 224/4 (RFC 5771) and reserved 240/4 (RFC 1112), which includes broadcast 255.255.255.255.
+  ["192.0.0.0", 24],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
 ] as const)
   INTERNAL.addSubnet(net, bits, "ipv4");
-INTERNAL.addAddress("::", "ipv6");
+// IPv6: unspecified and IPv4-compatible ::/96 (RFC 4291 §2.5.5.1), loopback, IPv4-translated ::ffff:0:0:0/96
+// (RFC 2765), NAT64 64:ff9b::/96 (RFC 6052), 6to4 2002::/16 (RFC 3056), unique local fc00::/7 (RFC 4193),
+// link-local fe80::/10 and site-local fec0::/10 (RFC 3879), multicast ff00::/8 (RFC 4291 §2.7). The embedded
+// forms can reach an IPv4 host the IPv4 rules would refuse, so they're refused outright.
+INTERNAL.addSubnet("::", 96, "ipv6");
 INTERNAL.addAddress("::1", "ipv6");
+INTERNAL.addSubnet("::ffff:0:0:0", 96, "ipv6");
+INTERNAL.addSubnet("64:ff9b::", 96, "ipv6");
+INTERNAL.addSubnet("2002::", 16, "ipv6");
 INTERNAL.addSubnet("fc00::", 7, "ipv6");
 INTERNAL.addSubnet("fe80::", 10, "ipv6");
+INTERNAL.addSubnet("fec0::", 10, "ipv6");
+INTERNAL.addSubnet("ff00::", 8, "ipv6");
 
 const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -188,13 +203,12 @@ export function createMcp(deps: {
 
   /**
    * Runs SDK calls with the provider timeout, checking every URL the SDK fetches (redirects included)
-   * against the host rules. A failure keeps only the HTTP status and the OAuth error code.
+   * against the host rules, following only same-origin redirects. A failure keeps only the HTTP status and the OAuth error code.
    */
   async function call<T>(provider: ResolvedProvider, fn: (fetchFn: typeof fetch) => Promise<T>): Promise<T> {
     const dev = devMode(mcpServerUrl(provider));
     let status = 0;
-    const fetchFn: typeof fetch = async (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
+    const check = async (url: string) => {
       const why = unsafeUrl(url, dev) ?? (dev ? undefined : await unsafeAddress(url));
       if (why) {
         throw new Refusal(
@@ -202,9 +216,48 @@ export function createMcp(deps: {
           `${provider.display_name} sent open-connect to an address it won't call: one that ${why}.`,
         );
       }
-      const response = await deps.fetch(input, { ...init, signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
-      status = response.status;
-      return response;
+    };
+    // Redirects are followed by hand so each hop passes the host rules. Only same-origin hops are followed,
+    // since a request can carry a code, a verifier, a refresh token or a client secret.
+    const fetchFn: typeof fetch = async (input, init) => {
+      const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+      let request = new Request(input, init);
+      for (let hops = 0; ; hops++) {
+        await check(request.url);
+        const response = await deps.fetch(request.clone(), { redirect: "manual", signal });
+        const location = response.headers.get("location");
+        if (response.status < 300 || response.status > 399 || location === null) {
+          status = response.status;
+          return response;
+        }
+        // The Fetch standard's redirect limit (WHATWG Fetch, HTTP-redirect fetch: "If request's redirect
+        // count is 20, then return a network error").
+        if (hops >= 20)
+          throw new Refusal("provider_error", `${provider.display_name} redirected too many times.`);
+        let next: URL;
+        try {
+          next = new URL(location, request.url);
+        } catch {
+          throw new Refusal(
+            "provider_error",
+            `${provider.display_name} sent a redirect that isn't a valid URL.`,
+          );
+        }
+        if (next.origin !== new URL(request.url).origin) {
+          throw new Refusal(
+            "provider_error",
+            `${provider.display_name} redirected a request to another origin, which open-connect doesn't follow.`,
+          );
+        }
+        await response.body?.cancel();
+        // Method rules from the Fetch standard: 303, and 301/302 after a POST, become a GET without a body.
+        const toGet =
+          (response.status === 303 && request.method !== "GET" && request.method !== "HEAD") ||
+          ((response.status === 301 || response.status === 302) && request.method === "POST");
+        request = toGet
+          ? new Request(next, { method: "GET", headers: request.headers })
+          : new Request(next, request);
+      }
     };
     try {
       return await fn(fetchFn);
