@@ -263,3 +263,6 @@ export async function startFakeProvider(
       }),
   };
 }
+
+export * from "./github.ts";
+export * from "./slack.ts";

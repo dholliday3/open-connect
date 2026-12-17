@@ -25,6 +25,11 @@ export interface ToolDefinition {
   capability: string;
   /** GitHub App only: installation permissions the tool needs, for example `{ issues: "write" }`. */
   permissions?: Record<string, "read" | "write" | "admin">;
+  /**
+   * GitHub App only: a token request may name no repositories and get every repository the
+   * installation reaches. Without it, each request must name its `repositories`.
+   */
+  allRepositories?: boolean;
 }
 
 /** Capability name → principals (`user:alice`, `agent:dwight`, `app:app`) or groups (`group:engineering`). */
@@ -40,12 +45,23 @@ export interface ConnectionDefinition {
   connectionConfig?: Record<string, string>;
   /** Replacements for catalog fields, for this connection only. */
   overrides?: ProviderOverrides;
-  /** GitHub App: the numeric app id. */
+  /** GitHub App: the numeric app id, the `iss` of the app JWT. */
   appId?: string;
-  /** GitHub App: the app's private key (PEM). */
+  /** GitHub App: the app's private key (PEM). Read from config (an env var); never stored or logged. */
   privateKey?: string;
   /** Slack: the app id whose manifest `slack.syncManifest` updates. */
   slackAppId?: string;
+  /**
+   * Slack: the workspace (team id) every install must come from. Without it, installs are pinned to
+   * the workspace of the stored bot install, and a person can't consent until the bot is installed.
+   */
+  slackTeamId?: string;
+  /**
+   * Slack: the app manifest to create the app from (`display_information.name` at least), returned
+   * by `slack.manifest` with `oauth_config.scopes` set from the enabled tools and the connect callback
+   * added to the redirect URLs. `slack.syncManifest` starts from the app's live manifest instead.
+   */
+  slackManifest?: Record<string, unknown>;
   /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */
   narrowTokens?: boolean;
   /**
@@ -105,8 +121,10 @@ export interface TokenRequest {
   connection: string;
   principal: Principal;
   tool: string;
-  /** GitHub App: the repositories this token may reach. */
+  /** GitHub App: the repositories this token may reach, by name (`repo` or `owner/repo`). At most 500. */
   repositories?: string[];
+  /** GitHub App: narrow further than the tool's declared permissions. Must be within them. */
+  permissions?: Record<string, "read" | "write" | "admin">;
   /** Who asked, recorded in the audit event (for example a service token name). */
   caller?: string;
   /** Put a connect link in not_connected, reconsent_required and missing_scope refusals. Default true. */

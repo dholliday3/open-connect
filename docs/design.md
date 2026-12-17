@@ -179,16 +179,65 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 ## 5. Special providers
 
 **Slack**
-- `slack.manifest(connection)` builds the app manifest from the enabled tools:
-  - bot scopes from tools with `token: "bot"`;
-  - user scopes from tools with `token: "user"`.
-- `slack.syncManifest(connection)` pushes it with `apps.manifest.update`, using the configuration token. That token needs one manual click to create and rotates every 12 hours, so open-connect stores it and its refresh token like any other credential.
-- The install is OAuth v2. The bot token and the installing user's token are stored as two credentials: principal `app`, and the installing user.
+
+```ts
+connections: {
+  slack: {
+    provider: "slack", clientId, clientSecret,
+    slackAppId: "A0123",
+    slackTeamId: "T0123", // optional: the workspace every install must come from
+    slackManifest: { display_information: { name: "Dwight" }, features: { bot_user: { display_name: "dwight" } } },
+  },
+},
+```
+
+- **The manifest.** `connect.slack.manifest("slack")` returns `slackManifest`, the manifest to create the app from, with two things filled in from the enabled tools:
+  - `oauth_config.scopes.bot`: the scopes of tools with `token: "bot"` or `"app"`, plus the connection's own `scopes`;
+  - `oauth_config.scopes.user`: the scopes of tools with `token: "user"`.
+  - Both are sorted and deduped, and replace whatever `slackManifest` had there. The connect callback is added to `oauth_config.redirect_urls`.
+  - Slack takes at most 255 scopes in each list ([app manifest reference](https://docs.slack.dev/reference/app-manifest)); more is a `config_error`.
+- **The sync.** `connect.slack.syncManifest("slack")` reads the app's live manifest with `apps.manifest.export`, sets only `oauth_config.scopes` (bot and user, as above) and adds the callback to `oauth_config.redirect_urls` (keeping the others), and posts the result to `apps.manifest.update`, both with the app configuration token. Slack says update "entirely replaces any previous configuration", so the manifest "must contain both unmodified and modified fields" ([apps.manifest.update](https://docs.slack.dev/reference/methods/apps.manifest.update)): event subscriptions, slash commands and settings made by hand at api.slack.com/apps survive a sync because they are sent back as exported. `slackManifest` isn't used by the sync. Removing a tool removes its scope on the next sync. Slack's `permissions_updated` comes back as `permissionsUpdated`: when it's true, the app must be installed again to get the new scopes. Tokens already issued keep their old scopes until then; the grant check stops a removed tool at once, because it is no longer enabled.
+- **The configuration token.** Slack makes it by hand at api.slack.com/apps, with a refresh token, and it expires 12 hours after it is made ([configuring apps with manifests](https://docs.slack.dev/app-manifests/configuring-apps-with-app-manifests/)). Save it once with `connect.slack.saveConfigToken("slack", { token, refreshToken, expiresAt? })`.
+  - It is stored encrypted, as a credential of the app principal under the internal name `slack#slack-config`. Connection names can't contain `#`, so no tool can reach it, and listings leave it out.
+  - Before a sync, a token past half its life is rotated with `tooling.tokens.rotate`, which returns a new token and a new refresh token. If the export or the update answers `token_expired` or `invalid_auth` anyway, open-connect rotates once and tries again.
+  - If Slack won't rotate it (`invalid_refresh_token` or `token_revoked`), the row is marked revoked and every sync refuses with `reconsent_required`, saying to make a new token, until one is saved. Any other rotate error, `invalid_auth` included, is a `provider_error` and leaves the row as it is, because no Slack doc we found says that code means the refresh token is dead.
+- **The install** is OAuth v2. Slack's authorize URL takes bot scopes as `scope` and user scopes as `user_scope`, and the two tokens go to two principals:
+  - A connect link for the app principal (`connectUrl({ principal: APP_PRINCIPAL })`, made by an admin) asks for the bot scopes only and stores the bot token as the `app` credential.
+  - A connect link for a person asks for the user scopes only and stores that person's token (`authed_user`) as their credential, with `authed_user.id` in its metadata.
+  - A person's consent never writes the bot token, even if Slack's answer carries one. Otherwise anyone handed a connect link (refusals carry them) could replace the shared bot with one from another workspace. This differs from storing both tokens from one install: the admin installs the bot, and each person consents for their own token.
+  - **One workspace.** A Slack token is good only in the workspace that issued it, so a connection is pinned to one: `slackTeamId` if set, otherwise the `team.id` (and `enterprise.id`, if any) of the stored bot install. At the callback, before anything is stored, an install or consent from another workspace (or another enterprise org) is refused `not_granted` and audited. With no `slackTeamId` and no bot install, only the admin's app install is taken, and it sets the workspace; a person's consent is refused `not_connected`, saying to install the app first or set `slackTeamId`. An admin's reinstall into another workspace is refused too, unless `slackTeamId` names the new one. An answer that names no team is refused `provider_error`.
+- **Token rotation**, when the app has it on: tokens expire in 43,200 seconds and come with a refresh token ([token rotation](https://docs.slack.dev/authentication/using-token-rotation)). The ordinary refresh path handles it: `oauth.v2.access` with `grant_type=refresh_token`, under the credential's lock. Slack's `invalid_refresh_token` marks the credential revoked.
+- **Secret metadata.** The catalog's `token_response_metadata` for Slack includes `incoming_webhook.url`, and Slack says that URL "contains a secret" ([incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks)). Such values are sealed inside the credential's ciphertext, not kept in the `metadata` column, and no listing returns them. The list is explicit, after reading every metadata key in the pinned catalog: `incoming_webhook.url` and `id_token` (an OpenID Connect ID token is a bearer assertion). The others are ids, names and API base URLs that apps need to read. Code can read the sealed values with `connect.engine.openSecret(row).metadata`.
 
 **GitHub App**
-- The app's private key is stored encrypted.
-- `token()` signs an app JWT, then calls `POST /app/installations/{id}/access_tokens` with the tool's `permissions` and the repositories the request names.
-- The token lasts an hour and can't exceed what the installation was granted.
+
+```ts
+connections: {
+  github: { provider: "github-app", appId: "123456", privateKey: process.env.GITHUB_APP_PRIVATE_KEY },
+},
+tools: {
+  "github.issue.create": { connection: "github", token: "app", permissions: { issues: "write" }, capability: "github.write" },
+},
+```
+
+- **The private key** comes from config (an env var). It is never stored in the database, logged or put in an error: an unreadable key is a `config_error` that doesn't quote it.
+- **The app JWT** is signed RS256 with `node:crypto`. `iat` is 60 seconds in the past and `exp` is `iat` plus 10 minutes, `iss` is the app id ([GitHub: generating a JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app): iat "60 seconds in the past", exp "no more than 10 minutes into the future"). Counting the 10 minutes from the backdated `iat` keeps a clock up to 60 seconds fast inside GitHub's limit.
+- **Installations, linked to the app.** `connect.github.linkInstallation({ connection, principal: APP_PRINCIPAL, installation })` finds the app's installation by `{ installationId }`, `{ org }` or `{ user }` and stores it for the `app` principal: the installation id, the account, the permissions the installation granted and its repository selection, in `metadata`. The row holds no secret. It is an admin call: whoever makes it picks which account's repositories the app's tools reach, so expose it only to admins (the service doesn't expose it). Linking again replaces the link.
+  - An installation token acts as the app, not as a person: GitHub attributes its actions to the app. So a GitHub App tool must use `token: "app"` or `"bot"`; one with `token: "user"` is a `config_error` at startup, and a link to any principal but `app` is a `bad_request`. Acting as a person needs a user-to-server (OAuth) token, which isn't built.
+  - Linking from GitHub's setup URL (the `installation_id` it appends after an install) isn't built: that id can be edited by whoever follows the link, so it needs a check that the person owns the account first.
+- **Tokens.** For a tool on a GitHub App connection, `token()` runs the grant check, then:
+  1. **Declared permissions:** every GitHub App tool must declare `permissions`; one without them is a `config_error` at startup, because GitHub would grant every permission of the installation. A request may name `permissions` to narrow further. Anything outside the tool's declared permissions (another permission, or a higher level) is refused `not_granted`: it is something the code and config never enabled, the same kind of refusal as a tool on the wrong connection.
+  2. **The installation's grant (the scope check):** if the installation didn't grant a permission at the level asked, the refusal is `missing_scope`, with `missingScopes` such as `administration:write`. The installation's grant plays the part of a credential's granted scopes, and fixing it is the same kind of re-consent: an owner accepts the app's new permissions on GitHub, then the installation is linked again. `listTools` applies the same check.
+  3. **Repositories:** the request must name the repositories its token may reach, up to 500, as `repo` or `owner/repo` (GitHub: "You can list up to 500 repositories", [generating an installation access token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)). A request that names none is refused `not_granted`, because GitHub would give the token every repository the installation reaches, unless the tool declares `allRepositories: true`. More than 500, a name that isn't a repository name, or an owner other than the installation's account is refused `not_granted` before GitHub is called.
+  4. `POST /app/installations/{id}/access_tokens` with `permissions` and `repositories`. GitHub's 422 (a repository or permission the installation doesn't have) is a `provider_error` with status 422. A 404 means the installation is gone: under the credential's lock, the row is read again and marked revoked only if it still holds that installation id (an admin may have linked another meanwhile, and then the request is refused `unavailable`, to try again), with an audit row `github_installation_gone`. Later requests refuse `reconsent_required` without calling GitHub.
+  5. If GitHub's answer carries more permissions or repositories than were asked for, the token isn't returned (`provider_error`). When repositories were named, the answer must say `repository_selection: "selected"` and list only repositories that were named, compared without case as GitHub does. The one exception for permissions is `metadata: read`, which every GitHub App holds and a narrowed token may carry unasked.
+- **No caching.** Design §2 says a token request returns a short-lived token for exactly that tool, and nothing here allows keeping one, so every `token()` call mints a new installation token. Tokens last an hour (GitHub). Caching per (installation, permissions, repositories) is an open question if GitHub's rate limits bite.
+
+**Never run against real Slack or GitHub.** Everything above is tested only against `testing/fake-provider`'s fake Slack and fake GitHub, which follow the reference pages read on 2026-12-17. Not yet seen for real:
+- Slack accepting a user-scope-only authorize for a person, and a scope-only one for the admin; the exact shape of the refresh answer for a rotated user token; `apps.manifest.update` taking our manifest, and what Slack does when the redirect URLs change.
+- `tooling.tokens.rotate` and its error codes for a used or deleted refresh token.
+- GitHub's exact status and body for an over-broad permissions request (the fake answers 422), the format of `expires_at`, whether a narrowed token's answer adds `metadata: read`, and installation lookups by org and user.
+- The manual checks in PLAN.md M7 (a real sync and install on a test Slack workspace, a real narrowed GitHub token) are still to do.
 
 **Google**
 - **User OAuth:** each tool asks only for the scopes its methods need. Google's discovery documents list the scopes per method.
@@ -203,7 +252,7 @@ const connect = openConnect({
   baseUrl: "https://app.example.com/connect",
   connections: {
     linear: { provider: "linear", clientId, clientSecret },
-    slack:  { provider: "slack", clientId, clientSecret, configToken: "secret" },
+    slack:  { provider: "slack", clientId, clientSecret, slackAppId, slackManifest },
   },
   tools: { /* section 3 */ },
   grants: { /* section 3 */ },
@@ -216,6 +265,8 @@ connect.listTools(principal)                     // → tools that pass both che
 connect.connectUrl({ connection, principal, returnTo })
 connect.handler                                  // (Request) => Promise<Response>: connect, callback, forms, disconnect
 connect.connections.list({ principal }) / .revoke(connection, principal)
+connect.slack.manifest(connection) / .syncManifest(connection) / .saveConfigToken(connection, { token, refreshToken })
+connect.github.linkInstallation({ connection, principal: APP_PRINCIPAL, installation: { org } | { user } | { installationId } })  // admin only
 connect.audit.list({ limit })
 ```
 
@@ -344,7 +395,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 | Table | Columns |
 |---|---|
-| `credentials` | id, connection, principal type and id (unique together), provider, status, granted scopes, metadata (JSON), ciphertext, key id, expires, created, updated and refreshed times |
+| `credentials` | id, connection, principal type and id (unique together), provider, status, granted scopes, metadata (JSON, never a secret: secret metadata is sealed in the ciphertext, §5), ciphertext, key id, expires, created, updated and refreshed times |
 | `flows` | id (a hash of the secret), kind (connect session, OAuth state or form session), connection, principal, expires at, data (JSON; the PKCE verifier inside is sealed) |
 | `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
@@ -352,7 +403,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
 
-**Metadata is not encrypted.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. Some are secrets: Slack's `incoming_webhook.url` lets anyone post to a channel. Today they sit unencrypted beside the sealed credential, and the service never returns them. When Slack lands (M7), secret-like metadata must be sealed with the credential.
+**Metadata.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. The ones that are secrets (Slack's `incoming_webhook.url`, which lets anyone post to a channel, and `id_token`) are sealed in the ciphertext instead (§5), so neither the column, `token()` nor any listing carries them. The service returns no metadata at all.
 
 **Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
 

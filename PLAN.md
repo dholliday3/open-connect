@@ -131,6 +131,7 @@ Also:
 ### M7. Slack and GitHub (about 4 days)
 - `slack.manifest()` and `slack.syncManifest()`, the configuration token kept as a credential, and the install storing the bot and user tokens.
 - GitHub App: a signed app JWT, and installation tokens narrowed per tool's permissions and the repositories each request names.
+- Decided while building (design §5): the admin's app install stores the bot token and each person's consent stores only their user token; the GitHub private key stays in config, never in the database; installation tokens aren't cached; Slack's incoming webhook URL is sealed with the token; the sync edits the live manifest (export, then update); a Slack connection is pinned to one workspace; GitHub App tools act as the app only and must name repositories unless they declare `allRepositories`.
 
 *Done when:*
 - The manifest's scopes equal the union of the enabled tools.

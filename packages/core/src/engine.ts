@@ -16,7 +16,15 @@ import {
   ProviderCallError,
   parseTokenResponse,
   postTokenEndpoint,
+  SECRET_METADATA,
 } from "./provider-http.js";
+import {
+  checkSlackWorkspace,
+  isSlack,
+  parseSlackInstall,
+  slackScopeParam,
+  slackToolScopes,
+} from "./slack-scopes.js";
 import type { AuditEvent, CredentialRow, FlowRow } from "./storage.js";
 import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
 import {
@@ -38,6 +46,8 @@ export interface CredentialSecret {
   fields?: Record<string, string>;
   /** MCP: the secret of the OAuth client that holds this grant, so refresh doesn't depend on a later registration. */
   clientSecret?: string;
+  /** Token-response metadata that is itself a secret, such as Slack's incoming webhook URL. */
+  metadata?: Record<string, unknown>;
 }
 
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
@@ -221,14 +231,28 @@ export function createEngine(options: OpenConnectOptions) {
     return url.toString();
   }
 
-  /** Scopes asked for at consent: the connection's own, the catalog defaults, and every enabled tool's. */
-  function consentScopes(connection: string, provider: ResolvedProvider, requested?: string[]): string[] {
-    const all = new Set<string>([
-      ...(provider.default_scopes ?? []),
-      ...(definition(connection).scopes ?? []),
-    ]);
-    for (const tool of Object.values(options.tools ?? {})) {
-      if (tool.connection === connection) for (const scope of tool.scopes ?? []) all.add(scope);
+  /**
+   * Scopes asked for at consent: the connection's own, the catalog defaults, and every enabled tool's.
+   * Slack keeps bot and user scopes apart: an app install asks for the bot tools' scopes, a person's
+   * consent for the user tools' scopes only.
+   */
+  function consentScopes(
+    connection: string,
+    provider: ResolvedProvider,
+    requested?: string[],
+    principal?: Principal,
+  ): string[] {
+    const slackUser = isSlack(provider) && principal !== undefined && principal.type !== "app";
+    const all = new Set<string>(
+      slackUser ? [] : [...(provider.default_scopes ?? []), ...(definition(connection).scopes ?? [])],
+    );
+    if (isSlack(provider) && principal !== undefined) {
+      for (const scope of slackToolScopes(options.tools, connection, slackUser ? "user" : "bot"))
+        all.add(scope);
+    } else {
+      for (const tool of Object.values(options.tools ?? {})) {
+        if (tool.connection === connection) for (const scope of tool.scopes ?? []) all.add(scope);
+      }
     }
     if (requested === undefined) return [...all];
     const extra = requested.filter((scope) => !all.has(scope));
@@ -245,7 +269,7 @@ export function createEngine(options: OpenConnectOptions) {
     checkPrincipal(input.principal);
     const provider = providerFor(input.connection);
     const returnTo = checkReturnTo(input.returnTo);
-    if (input.scopes) consentScopes(input.connection, provider, input.scopes);
+    if (input.scopes) consentScopes(input.connection, provider, input.scopes, input.principal);
     const token = randomToken();
     await storage.deleteExpiredFlows(now());
     await storage.saveFlow({
@@ -268,6 +292,7 @@ export function createEngine(options: OpenConnectOptions) {
     scopes: string[],
     state: string,
     challenge: string | undefined,
+    principal: Principal,
   ): string {
     if (!provider.authorization_url) {
       throw new OpenConnectError("config_error", `Provider "${provider.name}" has no authorization_url.`);
@@ -281,7 +306,8 @@ export function createEngine(options: OpenConnectOptions) {
       redirect_uri: callbackUrl,
       state,
     });
-    if (scopes.length > 0) params.set("scope", scopes.join(provider.scope_separator ?? " "));
+    if (scopes.length > 0)
+      params.set(slackScopeParam(provider, principal), scopes.join(provider.scope_separator ?? " "));
     if (challenge) {
       params.set("code_challenge", challenge);
       params.set("code_challenge_method", "S256");
@@ -382,7 +408,7 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     const requested = stringList(session.data.scopes);
-    let scopes = consentScopes(session.connection, provider, requested);
+    let scopes = consentScopes(session.connection, provider, requested, session.principal);
     const state = randomToken();
     const browserNonce = randomToken();
     const stateId = sha256(state);
@@ -417,7 +443,14 @@ export function createEngine(options: OpenConnectOptions) {
       }
     } else {
       verifier = provider.disable_pkce ? undefined : randomToken(48);
-      url = authorizeUrl(provider, def, scopes, state, verifier ? pkceChallenge(verifier) : undefined);
+      url = authorizeUrl(
+        provider,
+        def,
+        scopes,
+        state,
+        verifier ? pkceChallenge(verifier) : undefined,
+        session.principal,
+      );
     }
     await storage.saveFlow({
       id: stateId,
@@ -461,6 +494,13 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     const at = now();
     const refreshToken = tokens.refreshToken ?? keepRefresh;
+    const metadata: Record<string, unknown> = { ...(previous?.metadata ?? {}), ...tokens.metadata };
+    for (const key of SECRET_METADATA) delete metadata[key];
+    // A refresh keeps the sealed metadata (a refresh response has none); a reconnect replaces it.
+    const secretMetadata = {
+      ...(previous && keepRefresh !== undefined ? openSecret(previous).metadata : undefined),
+      ...tokens.secretMetadata,
+    };
     const row: CredentialRow = {
       id: previous?.id ?? randomToken(16),
       connection,
@@ -469,11 +509,12 @@ export function createEngine(options: OpenConnectOptions) {
       status: "active",
       // A code exchange records what was asked for; a refresh passes the row's own scopes.
       scopes: tokens.scopes ?? requestedScopes,
-      metadata: { ...(previous?.metadata ?? {}), ...tokens.metadata, ...extra.metadata },
+      metadata: { ...metadata, ...extra.metadata },
       secret: sealSecret(connection, principal, {
         accessToken: tokens.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
         ...(extra.clientSecret ? { clientSecret: extra.clientSecret } : {}),
+        ...(Object.keys(secretMetadata).length > 0 ? { metadata: secretMetadata } : {}),
       }),
       expiresAt: tokens.expiresAt,
       createdAt: previous?.createdAt ?? at,
@@ -636,7 +677,9 @@ export function createEngine(options: OpenConnectOptions) {
         }
         throw error;
       }
-      const tokens = parseTokenResponse(provider, body, now());
+      const tokens = isSlack(provider)
+        ? parseSlackInstall(provider, body, flow.principal, now())
+        : parseTokenResponse(provider, body, now());
       if (!tokens) {
         throw new Refusal(
           "provider_error",
@@ -647,6 +690,28 @@ export function createEngine(options: OpenConnectOptions) {
       // A reconnect replaces the old tokens whole: the new grant may be another provider account.
       await storage.withCredentialLock(flow.connection, flow.principal, async () => {
         const previous = await storage.getCredential(flow.connection, flow.principal);
+        if (isSlack(provider)) {
+          try {
+            checkSlackWorkspace({
+              connection: flow.connection,
+              principal: flow.principal,
+              slackTeamId: def.slackTeamId,
+              install: tokens.metadata,
+              bot: await storage.getCredential(flow.connection, APP_PRINCIPAL),
+            });
+          } catch (error) {
+            if (isRefusal(error)) {
+              await audit({
+                action: "connect",
+                decision: "refused",
+                connection: flow.connection,
+                principal: flow.principal,
+                code: error.code,
+              });
+            }
+            throw error;
+          }
+        }
         await storeTokens(
           flow.connection,
           flow.principal,
@@ -1127,6 +1192,8 @@ export function createEngine(options: OpenConnectOptions) {
     storage,
     keyring,
     now,
+    fetch: fetchImpl,
+    callbackUrl,
     audit,
     definition,
     providerFor,

@@ -37,6 +37,8 @@ export interface FieldSchema {
   example?: string;
   default_value?: string;
   hidden?: boolean;
+  /** Learned per credential during auth (a GitHub installation id), not set in config. */
+  automated?: boolean;
 }
 
 export interface JwtTemplate {
@@ -140,7 +142,10 @@ export const catalog = {
     const resolved: ResolvedProvider = { ...merged, name };
     for (const field of URL_FIELDS) {
       const value = merged[field];
-      if (typeof value === "string") resolved[field] = fillUrl(value, vars, where(field), check);
+      if (typeof value !== "string") continue;
+      // A URL built from a value learned per credential can't be filled from config; leave it out.
+      if (needsAutomated(value, merged.connection_config, connectionConfig)) delete resolved[field];
+      else resolved[field] = fillUrl(value, vars, where(field), check);
     }
     if (merged.authorization_params) {
       // Some providers ask for a fresh nonce as `${random}`.
@@ -160,6 +165,18 @@ export const catalog = {
     return resolved;
   },
 };
+
+function needsAutomated(
+  template: string,
+  schema: Record<string, FieldSchema> | undefined,
+  given: Record<string, string>,
+): boolean {
+  for (const [, key] of template.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_]+)\}/g)) {
+    if (key && !Object.hasOwn(given, key) && schema && Object.hasOwn(schema, key) && schema[key]?.automated)
+      return true;
+  }
+  return false;
+}
 
 /** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
 function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema> | undefined): ValueCheck {
