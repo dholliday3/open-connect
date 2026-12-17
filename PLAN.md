@@ -1,167 +1,191 @@
 # open-connect plan
 
-Daniel, 2026-12-16. Written from the Connie design note (`eve-internal-agent/docs/design/scopes-in-code.md`) and a survey of Nango, Arcade, Composio, Auth0 Token Vault and Vercel Connect.
+What gets built, in what order, and how each step is proven. For how it works and why, read [docs/design.md](docs/design.md).
 
-## 1. Why
+Started 2026-12-16, from the Connie design note (`eve-internal-agent/docs/design/scopes-in-code.md`) and a survey of Nango, Arcade, Composio, Auth0 Token Vault and Vercel Connect.
 
-Every agent we build writes its own connector glue: an OAuth dance per provider, token refresh, somewhere to keep secrets, and a check of who may use what. The products that solve this run as someone else's service or as a heavy self-host:
+## 1. Goal
 
-- **Nango:** the free self-host covers auth and proxy only. It runs a Node server, Postgres and Redis, under ELv2.
-- **Arcade:** self-hosting means Kubernetes and an enterprise contract.
-- **Vercel Connect:** what eve uses for OAuth. It keeps refresh tokens on Vercel.
-- **Composio:** closed runtime. It reported a credential breach in May 2026.
+A TypeScript library that any agent or app imports to connect to third-party tools. It needs no second service and keeps its tables in the app's own Postgres. It:
 
-None of them lives in your own database the way Better Auth does, and none ties a provider's scopes to the code that uses them.
+- gets and refreshes credentials for any provider in Nango's catalog;
+- gives each tool call a token only when the code and the config both allow it.
 
-## 2. What it is
+The same engine also runs as a standalone service.
 
-One engine, two ways to run it:
+**First adopter:** Dwight (ServicePro `apps/dwight`, an eve agent), which today keeps its tokens in env vars and its access list in `config/access.ts`.
 
-- **Library (the default).** Import it, run its migrations, mount its routes. Its tables live in your app's Postgres, in their own schema.
-- **Service.** The same engine behind HTTP, with its own Postgres, for callers that can't import TypeScript (Quarry is in Go) or that want tokens kept apart from the app's database.
+## 2. Scope
 
-Both expose `token({ connection, principal, tool })`, so an app switches between them by swapping one import.
+**In:**
+- **Auth modes:** `OAUTH2` (authorization code with refresh), `OAUTH2_CC`, `API_KEY`, `BASIC`, `MCP_OAUTH2`, and JWT for Snowflake and Google service accounts. The first five, plus `TWO_STEP`, cover about 95% of the catalog's 1,802 providers.
+- **Postgres storage** with migrations in its own schema, and in-memory storage for tests.
+- **The grant check and the scope check,** `listTools`, and audit events.
+- **Connect, callback, form and disconnect routes** as `Request → Response` handlers.
+- **Special providers:** the Slack manifest built from the enabled tools, and narrowed GitHub App tokens.
+- **Packages:** an eve adapter, and the service plus client.
 
-## 3. Scopes in code, permission in config
-
-All the functionality is written in code. A tool works only when it is permitted. Every token request passes two gates, and both fail closed:
-
-1. **Can the credential do it?** Each tool declares the provider scopes it needs and whose token it uses (`bot`, `user` or `app`). The config turns tools on, and the credential is cut from the tools that are on:
-   - **Slack:** the app manifest is generated with exactly the enabled tools' scopes (`apps.manifest.create` / `apps.manifest.update`). A bot token can't be narrowed after install.
-   - **GitHub:** each installation token is requested with only that tool's `permissions` and `repositories`. It lasts an hour.
-   - **Google:** only the scopes the enabled methods need are requested.
-2. **May this principal ask for it?** Each tool declares a capability, and the config grants capabilities to groups.
-   - The caller can list the tools a principal may use, so a model only sees those.
-   - Anything else is refused and audited.
-
-```ts
-tools: {
-  "slack.channels.create":  { connection: "slack", scopes: ["channels:manage"], token: "bot",  capability: "slack.channels" },
-  "slack.channels.archive": { connection: "slack", scopes: ["channels:manage"], token: "bot",  capability: "slack.admin" },
-  "slack.profile.photo":    { connection: "slack", scopes: ["users.profile:write"], token: "user", capability: "slack.admin" },
-},
-grants: { "slack.admin": ["group:it-admins"], "slack.channels": ["group:everyone"] }
-```
-
-## 4. What we reuse, and what we write
-
-**Reuse:**
-- **Provider settings from Nango's catalog** (`@nangohq/providers` on npm, pinned):
-  - 1,802 providers, each described in up to about 70 fields: authorize and token URLs, parameters, scope separator, PKCE, token response paths, refresh rules, MCP endpoints.
-  - The valid scopes for 430 providers.
-  - We read it as data at runtime and do not copy it. The Nango repo is ELv2; check the terms before publishing open-connect under a different license.
-- **The MCP SDK's client auth:** discovery, dynamic client registration and PKCE, for vendors' MCP servers.
-- **Vendors' hosted MCP servers for the tools themselves:** Notion, HubSpot, Linear, Sybill, Metabase, Snowflake, ClickHouse, PostHog, Ramp, and Google Calendar and Gmail. open-connect supplies their tokens; it does not wrap their APIs.
-
-**Write:**
-- **One generic engine that interprets the catalog.** Six auth modes cover about 95% of its providers: `API_KEY`, `OAUTH2`, `BASIC`, `OAUTH2_CC`, `TWO_STEP` and `MCP_OAUTH2`.
-- **Per-provider code only where the catalog needs a hook,** and only for providers we use. 105 of the 1,802 need one, for example HubSpot's `portalId`.
-- **The parts that make it ours:** the two gates, storage in your database, encryption, audit, the Slack manifest, GitHub token narrowing.
-
-## 5. Shape
-
-```
-packages/core     catalog, auth flows, refresh, encryption, the two gates, audit events, a storage interface
-packages/pg       Postgres storage: schema, migrations, advisory locks for refresh
-packages/server   the service: HTTP API, service tokens per caller, its own Postgres
-packages/client   HTTP client with the same token() call
-packages/eve      a getToken adapter for eve connections
-```
-
-Routes are plain Web `Request → Response` handlers, so any framework can mount them.
-
-**Tables, in their own schema:**
-
-| Table | Holds |
-|---|---|
-| `connections` | provider, principal type and id, granted scopes, provider metadata, status |
-| `credentials` | encrypted secret material, expiry, key id |
-| `oauth_states` | state, PKCE verifier, redirect, expiry |
-| `audit_events` | every token issued and every refusal: principal, tool, connection, outcome |
-
-Grants live in config, not the database, for now.
-
-## 6. Security rules
-
-- **Encryption:** tokens are encrypted with AES-256-GCM under a key kept outside the database. Each row records its key id, so keys can rotate.
-- **Database access:** the schema is closed to every database role except the one open-connect uses. Agents often get a read-only database URL, and it must not reach this schema. A test proves it.
-- **Refresh:** a Postgres advisory lock per credential means one refresh at a time, so no Redis.
-- **No token in a prompt:** `token()` returns a token to code, never to a prompt or a log.
-- **Refusals first:** each refusal gets its test before the happy path gets a second one. The refusals:
-  - a principal outside the grant;
-  - a tool whose scopes the connection lacks;
-  - another principal's connection;
-  - an expired or revoked credential;
-  - a state that doesn't match.
-- **The service:** each caller has its own service token, limited to the connections it may use.
-
-## 7. Milestones
-
-Each step ends with its "Done when" proven by named tests.
-
-**M0. Repo and catalog**
-- pnpm workspace, TypeScript, Vitest, and a pinned `@nangohq/providers`.
-- *Done when:* the configs for `linear`, `notion`, `slack`, `posthog` and `google` load and resolve aliases (`google-calendar` → `google`).
-
-**M1. Core engine and in-memory storage**
-- OAuth2 authorization code with refresh, API key, basic auth and client credentials. Encryption. A fake OAuth provider for tests.
-- *Done when:* the fake provider completes consent, exchange and refresh, and every refusal in section 6 has a passing test.
-
-**M2. The two gates**
-- The tool registry, grants, a principal-groups resolver interface, `listTools(principal)`, and audit events.
-- *Done when:* `token()` refuses outside the grant and outside the connection's scopes, and records both refusals.
-
-**M3. Postgres storage**
-- The `open_connect` schema, migrations, a CLI (`open-connect migrate`) and advisory locks.
-- *Done when:* the storage conformance suite passes against Postgres, two concurrent refreshes make one call to the provider, and a read-only role can't read the schema.
-
-**M4. Connect routes**
-- Start, callback, disconnect, and list connections, plus Hono and Next.js examples.
-- *Done when:* a browser run against the fake provider stores a connection.
-
-**M5. Service and client**
-- `packages/server` with service tokens, `packages/client`, a Docker image and a Bun single binary.
-- *Done when:* the same end-to-end test passes through the library and through the client against the service.
-
-**M6. MCP OAuth**
-- Dynamic client registration and CIMD through the MCP SDK.
-- *Done when:* Notion's and Linear's MCP servers connect with real consent, as a manual check.
-
-**M7. Special providers**
-- The Slack manifest generated from the enabled tools, plus its install. Narrowed GitHub App installation tokens. Snowflake key-pair JWT. Google service accounts.
-- *Done when:* each has its "Done when" test, and Slack and GitHub get a real check.
-
-**M8. eve adapter and first adopter**
-- `packages/eve`, and Dwight (ServicePro `apps/dwight`) moves one connection to open-connect.
-- *Done when:* Dwight uses Linear through open-connect, and a grant change takes the tool away.
-
-## 8. First providers
-
-The order follows what Daniel uses:
-
-| Tool | Auth | Vendor MCP server |
-|---|---|---|
-| Linear | OAuth2 | `mcp.linear.app` |
-| Notion | OAuth2 | `mcp.notion.com` |
-| Slack | OAuth2 v2, app manifest | `mcp.slack.com` |
-| Google Drive, Calendar | OAuth2, or a service account | Calendar and Gmail: yes. Drive: use the REST API |
-| HubSpot | OAuth2 | `mcp.hubspot.com` |
-| PostHog | API key or OAuth2 | hosted |
-| GrowthBook | API key or PAT | `@growthbook/mcp`, or hosted OAuth for Cloud |
-| Sybill | scoped API key | `mcp.sybill.ai/mcp` (the API is alpha) |
-| Metabase | OAuth2 through Metabase | built into Metabase |
-| Snowflake | OAuth2, PAT, key-pair JWT | Snowflake-managed |
-| ClickHouse | OAuth2 or Cloud API key | `mcp.clickhouse.cloud/mcp` |
-| Ramp | OAuth2 | hosted |
-
-## 9. Not doing
-
-- Syncs, unified APIs, or our own wrappers for vendor APIs. Vendor MCP servers and the caller's code do that.
+**Out:**
+- Syncs, unified APIs, and wrappers for vendor APIs. Vendors' MCP servers and the caller's code do that.
 - A hosted SaaS.
-- A UI beyond the connect and callback pages and a JSON list of connections.
+- A dashboard beyond JSON endpoints and the connect pages.
 
-## 10. Open questions
+## 3. Repository layout
 
-- **License** for open-connect, given the catalog's ELv2.
-- **Where groups come from:** in the library, the app resolves them. In the service, it syncs them from an identity provider, or trusts a signed claim from the caller.
-- **Proxy mode** (tokens never leave the service): after M5, only if a caller needs it.
+```
+packages/core     catalog, auth flows, refresh, encryption, the two checks, audit events, storage interface, in-memory storage
+packages/pg       Postgres storage: migrations, advisory locks, the open-connect CLI (migrate, rotate-key)
+packages/server   the service: HTTP API, service tokens, its own Postgres
+packages/client   HTTP client with the same token() and listTools()
+packages/eve      getToken adapter for eve connections
+testing/fake-provider   local OAuth2 provider with a switch for each catalog quirk
+examples/hono, examples/next
+```
+
+The published package `open-connect` re-exports `core`, with subpaths `open-connect/pg`, `/server`, `/client` and `/eve`.
+
+**Tooling:**
+- pnpm workspace, TypeScript (strict), Vitest.
+- Node 24, the current LTS; Bun for the single-binary build.
+- Exact pins for `@nangohq/providers` and the MCP SDK.
+
+## 4. Milestones
+
+Each milestone lands as one pull request with its tests. "Done when" items are named tests unless marked as a manual check.
+
+### M0. Skeleton and catalog (about 1 day)
+- Workspace, lint, type-check, test scripts, and CI on pull requests.
+- `catalog.get(name)`: loads the pinned `@nangohq/providers`, resolves `alias`, returns a typed subset of the fields we use, and fills `${connectionConfig.*}` templates.
+
+*Done when:*
+- `linear`, `notion`, `slack`, `posthog` and `google-calendar` load with the right auth mode and URLs.
+- A missing template variable is a clear error naming the variable.
+
+### M1. Core engine (about 4 days)
+- The storage interface, with in-memory storage.
+- Encryption: AES-256-GCM, key ids, and decryption under old keys.
+- `OAUTH2` connect (state, PKCE, authorize URL), callback exchange, refresh, and revoke, all driven by catalog fields.
+- `API_KEY`, `BASIC` and `OAUTH2_CC`.
+- The fake provider, covering scope separators, a JSON token body, basic auth on the token call, an alternate token path, `invalid_grant` on refresh, and PKCE on and off.
+
+*Done when:*
+- Consent, exchange and refresh work against every fake-provider quirk.
+- A rejected refresh marks the credential revoked.
+- A state used twice, expired or mismatched is refused.
+- Ciphertext never contains the token.
+
+### M2. The two checks and audit (about 3 days)
+- Tool definitions (scopes, token type, capability) and grants.
+- A group resolver supplied by the app.
+- `token()`, `listTools()`, and the typed `Refusal`.
+- An audit event for every decision.
+
+*Done when:* the refusal table passes, one row per code:
+- `not_granted`
+- `missing_scope` (names the scopes)
+- `not_connected` (with a connect URL)
+- `reconsent_required`
+- another principal's credential
+
+Also:
+- `listTools` returns exactly the tools that pass both checks.
+- Every refusal writes an audit event.
+
+### M3. Postgres storage (about 3 days)
+- Migrations for the `open_connect` schema.
+- An advisory lock per credential around refresh.
+- CLI: `open-connect migrate`, `open-connect rotate-key`.
+- The same storage conformance suite as in-memory storage.
+
+*Done when:*
+- The conformance suite passes on Postgres.
+- Two concurrent `token()` calls on an expiring credential make one refresh call to the provider.
+- A read-only role without a grant can't read the schema.
+- Key rotation re-encrypts every row and old keys stop working.
+
+### M4. Routes and examples (about 3 days)
+- `connect.handler`: connect, callback, API-key form, disconnect, list.
+- Example apps on Hono and Next.js.
+
+*Done when:*
+- A Playwright run against the fake provider connects, refreshes and disconnects through the example app.
+- `return_to` must be on an allowed origin.
+
+### M5. MCP OAuth (about 3 days)
+- Discovery, dynamic client registration and CIMD through the MCP SDK's client auth, with registrations stored.
+
+*Done when:*
+- A fake MCP authorization server completes discovery, registration and consent.
+- Manual check: real consent with Notion's and Linear's MCP servers, then a tool call through eve.
+
+### M6. eve adapter and Dwight (about 3 days)
+- `packages/eve`: `openConnectAuth(connect, { connection, tool })`.
+- Dwight moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver.
+
+*Done when:*
+- Manual check: Dwight reads Linear through open-connect in Slack.
+- Removing the grant takes the tool away on the next turn, and the audit row shows the refusal.
+
+### M7. Slack and GitHub (about 4 days)
+- `slack.manifest()` and `slack.syncManifest()`, the configuration token kept as a credential, and the install storing the bot and user tokens.
+- GitHub App: a signed app JWT, and installation tokens narrowed per tool's permissions and the repositories each request names.
+
+*Done when:*
+- The manifest's scopes equal the union of the enabled tools.
+- Removing a tool removes its scope on the next sync.
+- A GitHub token is refused outside its permissions.
+- Manual check: a real sync and install on a test Slack workspace, and a real narrowed GitHub token.
+
+### M8. Service and client (about 4 days)
+- `packages/server` on Hono: endpoints, service tokens scoped to connections, its own Postgres, a Docker image, a Bun single binary.
+- `packages/client`.
+
+*Done when:*
+- The M2 refusal table and the M4 browser run pass through the client against the service.
+- A service token refuses connections it isn't scoped to.
+
+### M9. Remaining first providers (about 1 day each)
+- Google: OAuth scopes per method; service account with domain-wide delegation.
+- Snowflake key-pair JWT.
+- HubSpot's `portalId` hook.
+- API-key providers: PostHog, GrowthBook, Sybill, Metabase, ClickHouse.
+
+*Done when:* each provider has a test against the fake provider or a recorded response, plus a manual check when we have an account.
+
+**Total:** roughly 5 to 6 weeks of focused work. The estimates are guesses, to be replaced with measured times as milestones land.
+
+## 5. Provider order
+
+| # | Tool | Auth | Vendor MCP server | Milestone |
+|---|---|---|---|---|
+| 1 | Linear | OAuth2 | `mcp.linear.app` | M1, M5, M6 |
+| 2 | Notion | OAuth2 | `mcp.notion.com` | M1, M5 |
+| 3 | Slack | OAuth2 v2, app manifest | `mcp.slack.com` | M7 |
+| 4 | GitHub | GitHub App | none needed | M7 |
+| 5 | Google Drive, Calendar | OAuth2 or service account | Calendar and Gmail: yes. Drive: REST | M9 |
+| 6 | HubSpot | OAuth2 | `mcp.hubspot.com` | M9 |
+| 7 | PostHog | API key or OAuth2 | hosted | M9 |
+| 8 | Snowflake | OAuth2, PAT, key-pair JWT | Snowflake-managed | M9 |
+| 9 | ClickHouse | OAuth2 or Cloud API key | `mcp.clickhouse.cloud/mcp` | M9 |
+| 10 | Metabase | OAuth2 through Metabase | built in | M9 |
+| 11 | Ramp | OAuth2 | hosted | M9 |
+| 12 | GrowthBook | API key or PAT | `@growthbook/mcp`, or hosted OAuth for Cloud | M9 |
+| 13 | Sybill | scoped API key | `mcp.sybill.ai/mcp` (the API is alpha) | M9 |
+
+## 6. Risks
+
+| Risk | What we do |
+|---|---|
+| The catalog changes shape between versions | Pin exactly. Upgrade by pull request with the provider tests. Type only the fields we use |
+| ELv2 on the catalog blocks publishing under MIT | Decide the license before publishing; until then, keep the repo private |
+| Provider quirks the catalog doesn't capture | Overrides in config. A hook only for a provider we support, with a test |
+| Slack's configuration token needs a manual click and expires | Store it with its refresh token as a credential. Show a clear refusal when it lapses |
+| Refresh storms or races | Advisory lock per credential; expiry buffer from the catalog |
+| Scope creep toward Nango | Section 2's "Out" list. A request for syncs or unified APIs needs Daniel's yes |
+
+## 7. Open questions
+
+1. **License:** MIT, Apache-2.0 or ELv2, given the catalog dependency.
+2. **Groups in service mode:** an identity-provider sync, or a signed claim from the caller.
+3. **Proxy mode,** where tokens never leave the service: only if a caller needs it, after M8.
+4. **Publishing:** an npm scope, and when.

@@ -1,0 +1,232 @@
+# open-connect design
+
+How open-connect works and why. [PLAN.md](../PLAN.md) says what gets built in what order. This document says what it is.
+
+## 1. The problem
+
+An agent that does real work needs other people's systems: Linear, Notion, Slack, Google, HubSpot, a warehouse. Each one needs the same glue:
+
+1. Get a credential: an OAuth consent, an API key, an app install, a signed JWT.
+2. Store it safely and refresh it before it expires.
+3. Decide, on every call, whether this person or agent may use it for this action.
+4. Keep a record of what was used, by whom, for what.
+
+Today every agent rewrites steps 1 to 4 per provider, or hands them to a hosted service:
+
+| Option | Where tokens live | Self-host | Ties scopes to code |
+|---|---|---|---|
+| Nango | Nango's Postgres | Free edition: auth and proxy only. Node server, Postgres, Redis. ELv2 | No |
+| Arcade | Arcade's vault | Kubernetes, Helm, enterprise contract | Per tool, in its own runtime |
+| Composio | Composio's cloud | Enterprise only. Reported a credential breach in May 2026 | No |
+| Auth0 Token Vault, Scalekit | Their cloud | No | No |
+| Vercel Connect (eve's default) | Vercel | No | No |
+| Better Auth | Your Postgres | It's a library | No. It's built for sign-in, not tools |
+
+open-connect is the missing cell: a library in your own Postgres, like Better Auth, that does steps 1 to 4 for connectors and ties each provider scope to the code that needs it.
+
+## 2. Concepts
+
+- **Provider:** a third-party system and how to authenticate with it, for example `linear`, `slack` or `google`. Provider settings come from Nango's catalog.
+- **Connection:** a configured use of a provider in your app. It names the provider, your OAuth client or app credentials, and who holds its credentials. One provider can back several connections, for example two Slack apps for two agents.
+- **Principal:** who a credential belongs to, or who is asking for a token.
+  - `user`: a person, identified by your app's user id.
+  - `agent`: an agent acting as itself.
+  - `app`: the app as a whole, with one shared credential.
+- **Credential:** the secret material for one connection and one principal: an access token, a refresh token, an API key, a private key. Always encrypted.
+- **Tool:** a named action your code performs with a connection, for example `linear.issue.create`. It declares:
+  - the provider scopes it needs;
+  - whose token it uses (`bot`, `user` or `app`);
+  - the capability it requires.
+- **Capability:** a permission name, for example `linear.write` or `slack.admin`.
+- **Grant:** config that gives a capability to principals or groups.
+- **Token request:** `token({ connection, principal, tool })`. Returns a short-lived token for exactly that tool, or a refusal.
+
+## 3. Scopes in code, permission in config
+
+The code holds every tool. The config decides which tools are on and who may use them. A token request passes two checks, the grant check and then the scope check, and either can refuse.
+
+**The grant check: may this principal use this tool?**
+- The principal's groups come from a resolver the app supplies.
+- The tool's capability must be granted to the principal or to one of their groups.
+- If not: refusal `not_granted`.
+
+**The scope check: can the credential do it?**
+- The credential's granted scopes must include every scope the tool declares.
+  - If not: refusal `missing_scope`, naming the missing scopes and how to re-consent.
+- Where the provider can narrow a token, the token handed back is narrowed to the tool:
+  - **GitHub App:** an installation token carrying only the tool's `permissions` and `repositories`.
+  - **Google:** an access token for a subset of the granted scopes.
+- Where the provider can't narrow a token, the scope set is cut at consent or install time instead:
+  - **Slack:** the app manifest carries exactly the scopes of the enabled tools.
+  - **OAuth providers in general:** consent asks only for the scopes of the enabled tools.
+
+Every decision, allowed or refused, writes an audit event.
+
+`listTools(principal)` returns the tools that would pass both checks, so a caller can show a model only those.
+
+### Why both checks
+
+The grant check alone leaves a token that can do more than the tool needs, so a bug or a prompt injection that reaches the token can go further. The scope check alone lets anyone who reaches the code use any enabled tool.
+
+Together, the code can only do what is enabled, and only for the people the config names. It also works with a broad token: an app installed with every Slack scope is still held to the grants. That's how Dwight runs today.
+
+## 4. Flows
+
+### Connect (OAuth2 authorization code)
+
+1. The app sends a person to `GET /connect/:connection?principal=…&return_to=…`. The route is mounted by the app, or served by the service.
+2. open-connect works out the scopes:
+   - the union of the enabled tools on that connection;
+   - or the scopes the request names, if they are a subset of that union.
+3. It stores a state row (state, PKCE verifier, principal, scopes, return URL, expiry), then redirects to the provider's authorize URL built from the catalog. The catalog supplies `authorization_params`, `scope_separator`, PKCE unless `disable_pkce` is set, and any `authorization_url_replacements`.
+4. The provider redirects to `/connect/callback`. open-connect checks the state, consuming it so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
+5. It reads the token response using `token_response`, `alternate_access_token_response_path` and `token_response_metadata`. It stores the credential encrypted, along with the granted scopes the provider reported.
+6. If the provider has a post-connection hook that we implement (for example HubSpot's `portalId`), it runs and fills in the connection metadata.
+7. It redirects to `return_to`.
+
+### MCP OAuth
+
+Vendors' MCP servers use OAuth 2.1 with discovery:
+- protected-resource metadata;
+- authorization-server metadata;
+- client registration, either dynamic (DCR) or by a client ID metadata document (CIMD);
+- PKCE.
+
+The MCP SDK's client auth does that discovery and registration. open-connect stores the client registration and the tokens through the same storage, so an MCP connection looks like any other connection to `token()`.
+
+### Token request
+
+1. The grant check.
+2. Load the credential for `(connection, principal)`. If there isn't one: refusal `not_connected`, with a connect URL.
+3. The scope check.
+4. If the access token expires within the catalog's `token_expiration_buffer` (or a default taken from the provider's `expires_in`), refresh it under a Postgres advisory lock keyed on the credential. A second caller waits for the lock and then reads the refreshed token.
+5. Narrow the token if the provider allows it.
+6. Write an audit event and return `{ token, expiresAt, headers? }`.
+
+### Refresh failure and revocation
+
+- **A refresh rejected for good** (`invalid_grant`): the credential is marked revoked, and later requests get refusal `reconsent_required` with a connect URL.
+- **A temporary failure:** retried by the caller, never in a loop.
+- **Disconnect:** deletes the credential and, where the provider has a revoke endpoint, revokes it there first.
+
+### API keys, basic auth, client credentials, JWT
+
+- **API key or basic auth:** the key is entered through a form route (or set by an admin through the API), checked against the catalog's `credentials` pattern if there is one, then stored encrypted.
+- **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop.
+- **JWT** (Snowflake key pair, Google service accounts): open-connect signs the assertion with the stored private key and exchanges it.
+
+## 5. Special providers
+
+**Slack**
+- `slack.manifest(connection)` builds the app manifest from the enabled tools:
+  - bot scopes from tools with `token: "bot"`;
+  - user scopes from tools with `token: "user"`.
+- `slack.syncManifest(connection)` pushes it with `apps.manifest.update`, using the configuration token. That token needs one manual click to create and rotates every 12 hours, so open-connect stores it and its refresh token like any other credential.
+- The install is OAuth v2. The bot token and the installing user's token are stored as two credentials: principal `app`, and the installing user.
+
+**GitHub App**
+- The app's private key is stored encrypted.
+- `token()` signs an app JWT, then calls `POST /app/installations/{id}/access_tokens` with the tool's `permissions` and the repositories the request names.
+- The token lasts an hour and can't exceed what the installation was granted.
+
+**Google**
+- **User OAuth:** each tool asks only for the scopes its methods need. Google's discovery documents list the scopes per method.
+- **Service account:** for app-wide access, with optional domain-wide delegation.
+
+## 6. Library API
+
+```ts
+const connect = openConnect({
+  storage: postgres(pool, { schema: "open_connect" }),
+  encryptionKeys: { current: "k2", keys: { k1: oldKey, k2: newKey } },
+  baseUrl: "https://app.example.com/connect",
+  connections: {
+    linear: { provider: "linear", clientId, clientSecret },
+    slack:  { provider: "slack", clientId, clientSecret, configToken: "secret" },
+  },
+  tools: { /* section 3 */ },
+  grants: { /* section 3 */ },
+  groups: async (principal) => lookUpGroups(principal),
+});
+
+connect.token({ connection, principal, tool })   // → { token, expiresAt } or throws a Refusal
+connect.listTools(principal)                     // → tools that pass both checks
+connect.connectUrl({ connection, principal, returnTo })
+connect.handler                                  // (Request) => Promise<Response>: connect, callback, forms, disconnect
+connect.connections.list(principal) / .revoke(id)
+```
+
+A refusal is a typed error:
+- `code`: one of `not_granted`, `missing_scope`, `not_connected`, `reconsent_required`, `provider_error`;
+- `message`: plain words saying what failed and what to do;
+- `connectUrl`, where one helps.
+
+**eve adapter:**
+```ts
+export default defineConnection({
+  url: "https://mcp.linear.app/mcp",
+  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.read" }),
+});
+```
+`openConnectAuth` maps eve's session principal to an open-connect principal and returns eve's `{ token, expiresAt }`.
+
+## 7. Service API
+
+The same engine, behind HTTP with its own Postgres:
+
+| Endpoint | Does |
+|---|---|
+| `POST /v1/token` | `{ connection, principal, tool }` → `{ token, expiresAt }` or a refusal |
+| `POST /v1/tools/list` | `{ principal }` → the tools that pass both checks |
+| `GET /connect/...` | the same connect routes as the library |
+| `GET /v1/connections`, `DELETE /v1/connections/:id` | list and revoke |
+| `GET /healthz` | liveness |
+
+- **Service tokens:** each caller has one, and it limits which connections that caller may request.
+- **Client:** `open-connect/client` implements `token()` and `listTools()` over this API.
+- **Groups:** in service mode they come from a configured resolver, either an identity-provider sync or a signed claim from the caller.
+
+## 8. Data model
+
+All tables live in one Postgres schema (default `open_connect`), created by open-connect's migrations.
+
+| Table | Columns |
+|---|---|
+| `connections` | id, connection name, provider, principal type, principal id, granted scopes, metadata (JSON), status, created and updated times |
+| `credentials` | connection id, kind, ciphertext, key id, expires at, refreshed at |
+| `oauth_states` | state, connection, principal, scopes, PKCE verifier, return URL, expires at |
+| `client_registrations` | MCP dynamic or CIMD client registrations per connection |
+| `audit_events` | time, principal, tool, connection, decision, refusal code, caller |
+
+Grants and tools live in config, so they are reviewed like code.
+
+## 9. Security
+
+**Threats and their answers:**
+
+| Threat | Answer |
+|---|---|
+| A database dump or read-only role | Ciphertext only; the key is outside the database. The schema is closed to every role but open-connect's own; a test proves it |
+| A model or prompt injection asking for a token | `token()` returns to code. Tools only reach a model through the caller's tool layer, and the grant check applies to the principal behind the request |
+| One person using another's credential | Credentials are keyed by principal. Every lookup includes it, and there's a refusal test for it |
+| A tool doing more than it should | The scope check, plus narrowing where the provider allows it |
+| A replayed or forged OAuth state | The state is random and used once, with an expiry and PKCE |
+| Refresh races corrupting tokens | An advisory lock per credential |
+| A stolen service token | It is scoped to named connections, revocable, and audited |
+
+- **Keys:** AES-256-GCM. Each row stores its key id. A rotation adds a key, re-encrypts in the background, then drops the old key.
+- **Logs:** never contain tokens, codes or secrets. Tests check redaction on the error paths.
+
+## 10. The catalog
+
+- `@nangohq/providers` is pinned, read at startup, and kept as data. Aliases resolve (`google-calendar` → `google`).
+- An upgrade is a pull request: bump the pin, run the provider tests, read the changelog for the providers we support.
+- Overrides for one provider go in config, not in a fork of the catalog.
+- **License:** the Nango repository is ELv2. Using the package as a dependency is fine for us. Before publishing open-connect under another license, check how ELv2 applies to a dependency used as data.
+
+## 11. Testing
+
+- **Fake provider:** a local OAuth2 server with authorize, token, refresh and revoke endpoints, and switches for each catalog quirk (scope separators, JSON bodies, basic auth on the token call, alternate token paths, rejected refresh). Every flow is tested against it.
+- **Storage conformance suite:** one suite, run against in-memory storage and Postgres.
+- **Refusal table:** one table-driven test covering every refusal code.
+- **Live checks:** manual, recorded in the pull request. Real consent with Linear and Notion; Slack manifest sync and install; a GitHub App token narrowed and then refused outside its permissions.

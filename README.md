@@ -2,7 +2,11 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** planning. Nothing is built yet. Read [PLAN.md](PLAN.md).
+**Status:** planning. Nothing is built yet.
+
+- [docs/design.md](docs/design.md): what it is, how it works, and why.
+- [PLAN.md](PLAN.md): milestones, each with how it's proven.
+- [AGENTS.md](AGENTS.md): guiding principles and rules for anyone, person or agent, working on it.
 
 ## The idea in one example
 
