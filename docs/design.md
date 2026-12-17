@@ -161,13 +161,17 @@ connect.token({ connection, principal, tool })   // → { token, expiresAt } or 
 connect.listTools(principal)                     // → tools that pass both checks
 connect.connectUrl({ connection, principal, returnTo })
 connect.handler                                  // (Request) => Promise<Response>: connect, callback, forms, disconnect
-connect.connections.list(principal) / .revoke(id)
+connect.connections.list({ principal }) / .revoke(connection, principal)
+connect.audit.list({ limit })
 ```
 
 A refusal is a typed error:
-- `code`: one of `not_granted`, `missing_scope`, `not_connected`, `reconsent_required`, `provider_error`;
+- `code`: one of `not_granted`, `missing_scope`, `not_connected`, `reconsent_required`, `provider_error`, `unavailable`;
 - `message`: plain words saying what failed and what to do;
-- `connectUrl`, where one helps.
+- `missingScopes` for `missing_scope`, and `providerStatus` with the provider's OAuth error code for `provider_error`;
+- `connectUrl`, where one helps. Never for a `bot` or `app` tool: the refusal goes back to the model and the user, and whoever opened that link would bind their own account as everyone's credential. An admin connects the shared credential with an explicit `connectUrl({ principal: { type: "app", id: "app" } })`.
+
+`token()` and `listTools()` only ever throw a Refusal. Storage failures, a key that is missing for a stored row and other configuration faults become `unavailable`, and the original error goes to the `onError` option so operators can see it. Tool and grant definitions are checked at startup, because the service loads them from JSON. `listTools()` calls no provider, so a tool whose refresh token was revoked at the provider stays listed until `token()` finds out.
 
 **eve adapter:**
 ```ts

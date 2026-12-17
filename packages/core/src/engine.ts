@@ -353,7 +353,8 @@ export function createEngine(options: OpenConnectOptions) {
       principal,
       provider: provider.name,
       status: "active",
-      scopes: tokens.scopes ?? previous?.scopes ?? requestedScopes,
+      // A code exchange records what was asked for; a refresh passes the row's own scopes.
+      scopes: tokens.scopes ?? requestedScopes,
       metadata: { ...(previous?.metadata ?? {}), ...tokens.metadata },
       secret: sealSecret(connection, principal, {
         accessToken: tokens.accessToken,
@@ -626,10 +627,39 @@ export function createEngine(options: OpenConnectOptions) {
     throw new OpenConnectError("config_error", "The stored credential holds no token.");
   }
 
+  /**
+   * A connect link to put in a refusal. Never for the shared app credential: a refusal goes back
+   * to the model and the user, and whoever opens a link for `app:app` would bind their own account
+   * as everyone's credential. Admins connect the app credential with an explicit connectUrl call.
+   */
+  async function refusalLink(connection: string, principal: Principal): Promise<{ connectUrl?: string }> {
+    if (principal.type === "app") return {};
+    return { connectUrl: await connectUrl({ connection, principal }) };
+  }
+
+  function reconnectHint(principal: Principal, again: boolean): string {
+    if (principal.type === "app") return "Ask an admin to connect the shared connection again.";
+    return again ? "Connect it again." : "Connect it first.";
+  }
+
   async function reconsentRefusal(connection: string, principal: Principal, why: string): Promise<Refusal> {
-    return new Refusal("reconsent_required", `${why} Connect it again.`, {
-      connectUrl: await connectUrl({ connection, principal }),
-    });
+    return new Refusal(
+      "reconsent_required",
+      `${why} ${reconnectHint(principal, true)}`,
+      await refusalLink(connection, principal),
+    );
+  }
+
+  async function notConnectedRefusal(
+    connection: string,
+    provider: ResolvedProvider,
+    principal: Principal,
+  ): Promise<Refusal> {
+    return new Refusal(
+      "not_connected",
+      `${provider.display_name} isn't connected for this ${principal.type}. ${reconnectHint(principal, false)}`,
+      await refusalLink(connection, principal),
+    );
   }
 
   async function refresh(
@@ -642,6 +672,8 @@ export function createEngine(options: OpenConnectOptions) {
     const secret = openSecret(row);
     const url = provider.refresh_url ?? provider.token_url;
     if (provider.auth_mode === "OAUTH2_CC") return clientCredentials(connection, provider, row);
+    // Without a refresh token, use the token until it actually expires.
+    if ((!secret.refreshToken || !url) && row.expiresAt !== null && row.expiresAt > now()) return row;
     if (!secret.refreshToken || !url) {
       throw await reconsentRefusal(
         connection,
@@ -757,40 +789,44 @@ export function createEngine(options: OpenConnectOptions) {
    * Loads (connection, principal)'s credential and refreshes it if it is about to expire.
    * Callers must run the grant and scope checks first; this only fetches.
    */
-  async function access(connection: string, principal: Principal): Promise<AccessResult> {
+  async function access(
+    connection: string,
+    principal: Principal,
+    beforeUse?: (row: CredentialRow) => void | Promise<void>,
+  ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
     const provider = providerFor(connection);
     const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
     let row = await storage.getCredential(connection, owner);
-    if (!row && provider.auth_mode !== "OAUTH2_CC") {
-      throw new Refusal(
-        "not_connected",
-        `${provider.display_name} isn't connected for this ${principal.type}. Connect it first.`,
-        {
-          connectUrl: await connectUrl({ connection, principal }),
-        },
-      );
-    }
+    if (!row && provider.auth_mode !== "OAUTH2_CC")
+      throw await notConnectedRefusal(connection, provider, owner);
     if (row?.status === "revoked") {
-      throw await reconsentRefusal(
-        connection,
-        principal,
-        `The ${provider.display_name} connection was revoked.`,
-      );
+      throw await reconsentRefusal(connection, owner, `The ${provider.display_name} connection was revoked.`);
     }
+    // The check runs before any refresh, so a refusal never spends one.
+    if (row && beforeUse) await beforeUse(row);
     if (!row || needsRefresh(provider, row, now())) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
         if (current?.status === "revoked") {
           throw await reconsentRefusal(
             connection,
-            principal,
+            owner,
             `The ${provider.display_name} connection was revoked.`,
           );
         }
-        if (current && !needsRefresh(provider, current, now())) return current;
-        if (!current) return clientCredentials(connection, provider, null);
+        if (!current) {
+          // Disconnected while we waited for the lock: only client credentials can mint a new one.
+          if (provider.auth_mode !== "OAUTH2_CC")
+            throw await notConnectedRefusal(connection, provider, owner);
+          const fresh = await clientCredentials(connection, provider, null);
+          if (beforeUse) await beforeUse(fresh);
+          return fresh;
+        }
+        // The row may have changed while we waited (a reconnect with other scopes), so check it again.
+        if (beforeUse) await beforeUse(current);
+        if (!needsRefresh(provider, current, now())) return current;
         return refresh(connection, owner, provider, current);
       });
     }
