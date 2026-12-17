@@ -1,0 +1,155 @@
+import type { Sealed } from "./crypto.js";
+import { type Principal, principalKey } from "./types.js";
+
+export type CredentialStatus = "active" | "revoked";
+
+/** One principal's credential for one connection. The secret is always ciphertext. */
+export interface CredentialRow {
+  id: string;
+  connection: string;
+  principal: Principal;
+  provider: string;
+  status: CredentialStatus;
+  /** Scopes the provider granted. */
+  scopes: string[];
+  /** Non-secret details from the provider, such as a team id or an installation id. */
+  metadata: Record<string, unknown>;
+  secret: Sealed;
+  /** Milliseconds since the Unix epoch, or null when the credential doesn't expire. */
+  expiresAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  refreshedAt: number | null;
+}
+
+export type FlowKind = "connect_session" | "oauth_state" | "form_session";
+
+/** A short-lived, single-use row: a connect session or an OAuth state. The id is a hash of the secret. */
+export interface FlowRow {
+  id: string;
+  kind: FlowKind;
+  connection: string;
+  principal: Principal;
+  expiresAt: number;
+  data: Record<string, unknown>;
+}
+
+export type AuditDecision = "allowed" | "refused";
+
+export interface AuditEvent {
+  at: number;
+  action: string;
+  decision: AuditDecision;
+  connection?: string;
+  principal?: Principal;
+  tool?: string;
+  code?: string;
+  caller?: string;
+}
+
+/** An MCP client registration for one connection. */
+export interface RegistrationRow {
+  connection: string;
+  /** The authorization server the registration belongs to. */
+  issuer: string;
+  clientId: string;
+  /** Encrypted client information (secret and metadata), when there is a secret. */
+  secret: Sealed | null;
+  createdAt: number;
+}
+
+/** Where open-connect keeps its rows. Every credential lookup names the principal. */
+export interface Storage {
+  getCredential(connection: string, principal: Principal): Promise<CredentialRow | null>;
+  /** Inserts or replaces the row for (connection, principal). */
+  saveCredential(row: CredentialRow): Promise<void>;
+  deleteCredential(connection: string, principal: Principal): Promise<boolean>;
+  listCredentials(filter: { principal?: Principal; connection?: string }): Promise<CredentialRow[]>;
+  /** Runs fn while holding a lock on (connection, principal), across processes where the storage allows. */
+  withCredentialLock<T>(connection: string, principal: Principal, fn: () => Promise<T>): Promise<T>;
+  saveFlow(row: FlowRow): Promise<void>;
+  /** Deletes the row and returns it, so a second take of the same id gets null. */
+  takeFlow(id: string, kind: FlowKind): Promise<FlowRow | null>;
+  appendAudit(event: AuditEvent): Promise<void>;
+  /** Newest first. */
+  listAudit(options?: { limit?: number }): Promise<AuditEvent[]>;
+  getRegistration(connection: string, issuer: string): Promise<RegistrationRow | null>;
+  saveRegistration(row: RegistrationRow): Promise<void>;
+  listRegistrations(): Promise<RegistrationRow[]>;
+}
+
+function clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+/** Storage in process memory, for tests and local development. Everything is lost on restart. */
+export function memoryStorage(): Storage {
+  const credentials = new Map<string, CredentialRow>();
+  const flows = new Map<string, FlowRow>();
+  const audit: AuditEvent[] = [];
+  const registrations = new Map<string, RegistrationRow>();
+  const locks = new Map<string, Promise<unknown>>();
+  const key = (connection: string, principal: Principal) => `${connection}\u0000${principalKey(principal)}`;
+
+  return {
+    async getCredential(connection, principal) {
+      const row = credentials.get(key(connection, principal));
+      return row ? clone(row) : null;
+    },
+    async saveCredential(row) {
+      credentials.set(key(row.connection, row.principal), clone(row));
+    },
+    async deleteCredential(connection, principal) {
+      return credentials.delete(key(connection, principal));
+    },
+    async listCredentials(filter) {
+      return [...credentials.values()]
+        .filter((row) => !filter.connection || row.connection === filter.connection)
+        .filter((row) => !filter.principal || principalKey(row.principal) === principalKey(filter.principal))
+        .map(clone);
+    },
+    async withCredentialLock(connection, principal, fn) {
+      const id = key(connection, principal);
+      const previous = locks.get(id) ?? Promise.resolve();
+      const run = previous.then(fn, fn);
+      const settled = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      locks.set(id, settled);
+      try {
+        return await run;
+      } finally {
+        if (locks.get(id) === settled) locks.delete(id);
+      }
+    },
+    async saveFlow(row) {
+      flows.set(row.id, clone(row));
+    },
+    async takeFlow(id, kind) {
+      const row = flows.get(id);
+      if (!row || row.kind !== kind) return null;
+      flows.delete(id);
+      return row;
+    },
+    async appendAudit(event) {
+      audit.push(clone(event));
+    },
+    async listAudit(options) {
+      return audit
+        .slice(-(options?.limit ?? audit.length))
+        .reverse()
+        .map(clone);
+    },
+    async getRegistration(connection, issuer) {
+      const row = registrations.get(`${connection}\u0000${issuer}`);
+      return row ? clone(row) : null;
+    },
+    async saveRegistration(row) {
+      registrations.set(`${row.connection}\u0000${row.issuer}`, clone(row));
+    },
+    async listRegistrations() {
+      return [...registrations.values()].map(clone);
+    },
+  };
+}

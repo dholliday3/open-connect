@@ -1,4 +1,31 @@
 export type { AuthMode, ProviderOverrides, ProviderSpec, ResolvedProvider } from "./catalog.js";
 export { catalog, SUPPORTED_AUTH_MODES } from "./catalog.js";
+export { Keyring, type Sealed } from "./crypto.js";
 export type { OpenConnectErrorCode, RefusalCode, RefusalDetails } from "./errors.js";
 export { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+export type {
+  AuditDecision,
+  AuditEvent,
+  CredentialRow,
+  CredentialStatus,
+  FlowKind,
+  FlowRow,
+  RegistrationRow,
+  Storage,
+} from "./storage.js";
+export { memoryStorage } from "./storage.js";
+export type {
+  ConnectionDefinition,
+  EncryptionKeys,
+  Grants,
+  GroupResolver,
+  KeyMaterial,
+  OpenConnectOptions,
+  Principal,
+  PrincipalType,
+  TokenOwner,
+  TokenRequest,
+  TokenResult,
+  ToolDefinition,
+} from "./types.js";
+export { APP_PRINCIPAL, parsePrincipal, principalKey } from "./types.js";

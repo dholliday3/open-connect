@@ -1,0 +1,826 @@
+import { type AuthMode, catalog, type ResolvedProvider } from "./catalog.js";
+import { Keyring, pkceChallenge, randomToken, safeEqual, sha256 } from "./crypto.js";
+import { OpenConnectError, Refusal } from "./errors.js";
+import {
+  type ClientSecrets,
+  type ParsedTokens,
+  ProviderCallError,
+  parseTokenResponse,
+  postTokenEndpoint,
+} from "./provider-http.js";
+import type { AuditEvent, CredentialRow, FlowRow } from "./storage.js";
+import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
+import {
+  APP_PRINCIPAL,
+  type ConnectionDefinition,
+  type OpenConnectOptions,
+  type Principal,
+  principalKey,
+} from "./types.js";
+
+/** The secret part of a credential. Stored only as ciphertext. */
+export interface CredentialSecret {
+  accessToken?: string;
+  refreshToken?: string;
+  apiKey?: string;
+  username?: string;
+  password?: string;
+  /** Other secret fields a provider's credentials schema asks for. */
+  fields?: Record<string, string>;
+}
+
+// RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
+export const FLOW_TTL_MS = 10 * 60 * 1000;
+
+// RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
+const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
+
+const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
+const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
+
+export interface ConnectSessionInput {
+  connection: string;
+  principal: Principal;
+  /** Where to send the person when the connect flow ends. Must be on an allowed origin. */
+  returnTo?: string;
+  /** Ask for fewer scopes than the enabled tools need. Must be a subset of them. */
+  scopes?: string[];
+}
+
+export type BeginConnectResult =
+  | { kind: "redirect"; url: string; browserNonce: string }
+  | { kind: "form"; formToken: string; connection: string; fields: FormField[] };
+
+export interface FormField {
+  name: string;
+  title: string;
+  secret: boolean;
+  pattern?: string;
+}
+
+export interface FinishConnectResult {
+  connection: string;
+  principal: Principal;
+  returnTo?: string;
+}
+
+export interface AccessResult {
+  token: string;
+  expiresAt?: number;
+  headers: Record<string, string>;
+  row: CredentialRow;
+}
+
+function checkPrincipal(principal: Principal): void {
+  const ok =
+    principal &&
+    (principal.type === "user" || principal.type === "agent" || principal.type === "app") &&
+    typeof principal.id === "string" &&
+    principal.id !== "";
+  if (!ok)
+    throw new OpenConnectError("bad_request", "A principal needs a type (user, agent or app) and an id.");
+}
+
+function flowExpired(row: FlowRow, now: number): boolean {
+  return row.expiresAt <= now;
+}
+
+/** The engine behind every entry point. The library, the service and the adapters call it. */
+export function createEngine(options: OpenConnectOptions) {
+  const keyring = new Keyring(options.encryptionKeys);
+  const storage = options.storage;
+  const fetchImpl = options.fetch ?? fetch;
+  const now = () => (options.now ? options.now() : new Date()).getTime();
+  const base = options.baseUrl.replace(/\/+$/, "");
+  const callbackUrl = `${base}/callback`;
+  const allowedOrigins = new Set(
+    (options.allowedReturnOrigins ?? [base]).map((origin) => new URL(origin).origin),
+  );
+
+  function definition(connection: string): ConnectionDefinition {
+    const def = Object.hasOwn(options.connections, connection) ? options.connections[connection] : undefined;
+    if (!def) throw new OpenConnectError("config_error", `There is no connection named "${connection}".`);
+    return def;
+  }
+
+  function providerFor(connection: string): ResolvedProvider {
+    const def = definition(connection);
+    return catalog.get(def.provider, {
+      ...(def.connectionConfig ? { connectionConfig: def.connectionConfig } : {}),
+      ...(def.overrides ? { overrides: def.overrides } : {}),
+    });
+  }
+
+  function client(def: ConnectionDefinition): ClientSecrets {
+    return { clientId: def.clientId, clientSecret: def.clientSecret };
+  }
+
+  const credentialAad = (connection: string, principal: Principal) =>
+    `credential\u0000${connection}\u0000${principalKey(principal)}`;
+
+  function sealSecret(connection: string, principal: Principal, secret: CredentialSecret) {
+    return keyring.seal(JSON.stringify(secret), credentialAad(connection, principal));
+  }
+
+  function openSecret(row: CredentialRow): CredentialSecret {
+    return JSON.parse(
+      keyring.open(row.secret, credentialAad(row.connection, row.principal)),
+    ) as CredentialSecret;
+  }
+
+  async function audit(event: Omit<AuditEvent, "at">): Promise<void> {
+    await storage.appendAudit({ at: now(), ...event });
+  }
+
+  function checkReturnTo(returnTo: string | undefined): string | undefined {
+    if (returnTo === undefined) return undefined;
+    let url: URL;
+    try {
+      url = new URL(returnTo, `${new URL(base).origin}/`);
+    } catch {
+      throw new OpenConnectError("bad_request", "return_to isn't a valid URL.");
+    }
+    if (!allowedOrigins.has(url.origin) || (url.protocol !== "https:" && url.protocol !== "http:")) {
+      throw new OpenConnectError(
+        "bad_request",
+        `return_to must be on an allowed origin (${[...allowedOrigins].join(", ")}). Add the origin to allowedReturnOrigins.`,
+      );
+    }
+    return url.toString();
+  }
+
+  /** Scopes asked for at consent: the connection's own, the catalog defaults, and every enabled tool's. */
+  function consentScopes(connection: string, provider: ResolvedProvider, requested?: string[]): string[] {
+    const all = new Set<string>([
+      ...(provider.default_scopes ?? []),
+      ...(definition(connection).scopes ?? []),
+    ]);
+    for (const tool of Object.values(options.tools ?? {})) {
+      if (tool.connection === connection) for (const scope of tool.scopes ?? []) all.add(scope);
+    }
+    if (requested === undefined) return [...all];
+    const extra = requested.filter((scope) => !all.has(scope));
+    if (extra.length > 0) {
+      throw new OpenConnectError(
+        "bad_request",
+        `Scopes ${extra.join(", ")} aren't used by any enabled tool on "${connection}".`,
+      );
+    }
+    return [...new Set(requested)];
+  }
+
+  async function connectUrl(input: ConnectSessionInput): Promise<string> {
+    checkPrincipal(input.principal);
+    const provider = providerFor(input.connection);
+    const returnTo = checkReturnTo(input.returnTo);
+    if (input.scopes) consentScopes(input.connection, provider, input.scopes);
+    const token = randomToken();
+    await storage.saveFlow({
+      id: sha256(token),
+      kind: "connect_session",
+      connection: input.connection,
+      principal: input.principal,
+      expiresAt: now() + FLOW_TTL_MS,
+      data: {
+        ...(returnTo ? { returnTo } : {}),
+        ...(input.scopes ? { scopes: input.scopes } : {}),
+      },
+    });
+    return `${base}/${encodeURIComponent(input.connection)}?session=${token}`;
+  }
+
+  function authorizeUrl(
+    provider: ResolvedProvider,
+    def: ConnectionDefinition,
+    scopes: string[],
+    state: string,
+    challenge: string | undefined,
+  ): string {
+    if (!provider.authorization_url) {
+      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no authorization_url.`);
+    }
+    if (!def.clientId) {
+      throw new OpenConnectError("config_error", `Connection for "${provider.name}" needs a clientId.`);
+    }
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: def.clientId,
+      redirect_uri: callbackUrl,
+      state,
+    });
+    if (scopes.length > 0) params.set("scope", scopes.join(provider.scope_separator ?? " "));
+    if (challenge) {
+      params.set("code_challenge", challenge);
+      params.set("code_challenge_method", "S256");
+    }
+    for (const [key, value] of Object.entries(provider.authorization_params ?? {})) params.set(key, value);
+    for (const [from, to] of Object.entries(provider.authorization_url_replacements ?? {})) {
+      if (from.endsWith("=")) continue;
+      const value = params.get(from);
+      if (value !== null) {
+        params.delete(from);
+        if (to !== "") params.set(to, value);
+      }
+    }
+    let query = params.toString();
+    for (const [from, to] of Object.entries(provider.authorization_url_replacements ?? {})) {
+      if (from.endsWith("=")) query = query.replace(new RegExp(`(^|&)${from}`), `$1${to}`);
+    }
+    const url = new URL(provider.authorization_url);
+    return `${url.origin}${url.pathname}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
+  }
+
+  function formFields(provider: ResolvedProvider): FormField[] {
+    if (provider.auth_mode === "BASIC") {
+      return [
+        { name: "username", title: "Username", secret: false },
+        { name: "password", title: "Password", secret: true },
+      ];
+    }
+    const fields = Object.entries(provider.credentials ?? { apiKey: { title: "API key" } }).filter(
+      ([, schema]) => !schema.hidden,
+    );
+    return fields.map(([name, schema]) => ({
+      name,
+      title: schema.title || name,
+      secret: schema.secret ?? true,
+      ...(schema.pattern ? { pattern: schema.pattern } : {}),
+    }));
+  }
+
+  /** Starts a connect flow from the single-use session in a connect URL. */
+  async function beginConnect(sessionToken: string): Promise<BeginConnectResult> {
+    const session = await storage.takeFlow(sha256(sessionToken), "connect_session");
+    if (!session || flowExpired(session, now())) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This connect link has expired or was already used. Go back to the app and start again.",
+      );
+    }
+    const provider = providerFor(session.connection);
+    const def = definition(session.connection);
+    const returnTo = typeof session.data.returnTo === "string" ? session.data.returnTo : undefined;
+    if (FORM_MODES.has(provider.auth_mode)) {
+      const formToken = randomToken();
+      await storage.saveFlow({
+        id: sha256(formToken),
+        kind: "form_session",
+        connection: session.connection,
+        principal: session.principal,
+        expiresAt: now() + FLOW_TTL_MS,
+        data: returnTo ? { returnTo } : {},
+      });
+      return { kind: "form", formToken, connection: session.connection, fields: formFields(provider) };
+    }
+    if (!CONSENT_MODES.has(provider.auth_mode)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${session.connection}" uses ${provider.auth_mode}, which has no connect flow.`,
+      );
+    }
+    const requested = Array.isArray(session.data.scopes) ? (session.data.scopes as string[]) : undefined;
+    const scopes = consentScopes(session.connection, provider, requested);
+    const state = randomToken();
+    const browserNonce = randomToken();
+    const verifier = provider.disable_pkce ? undefined : randomToken(48);
+    const stateId = sha256(state);
+    await storage.saveFlow({
+      id: stateId,
+      kind: "oauth_state",
+      connection: session.connection,
+      principal: session.principal,
+      expiresAt: now() + FLOW_TTL_MS,
+      data: {
+        scopes,
+        browser: sha256(browserNonce),
+        ...(returnTo ? { returnTo } : {}),
+        ...(verifier ? { verifier: keyring.seal(verifier, `state\u0000${stateId}`) } : {}),
+      },
+    });
+    const url = authorizeUrl(provider, def, scopes, state, verifier ? pkceChallenge(verifier) : undefined);
+    return { kind: "redirect", url, browserNonce };
+  }
+
+  function tokenVars(def: ConnectionDefinition): TemplateVars {
+    return {
+      connectionConfig: def.connectionConfig ?? {},
+      credentials: { clientId: def.clientId, clientSecret: def.clientSecret },
+    };
+  }
+
+  async function storeTokens(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    tokens: ParsedTokens,
+    requestedScopes: string[],
+    previous: CredentialRow | null,
+    keepRefresh?: string,
+  ): Promise<CredentialRow> {
+    const at = now();
+    const refreshToken = tokens.refreshToken ?? keepRefresh;
+    const row: CredentialRow = {
+      id: previous?.id ?? randomToken(16),
+      connection,
+      principal,
+      provider: provider.name,
+      status: "active",
+      scopes: tokens.scopes ?? previous?.scopes ?? requestedScopes,
+      metadata: { ...(previous?.metadata ?? {}), ...tokens.metadata },
+      secret: sealSecret(connection, principal, {
+        accessToken: tokens.accessToken,
+        ...(refreshToken ? { refreshToken } : {}),
+      }),
+      expiresAt: tokens.expiresAt,
+      createdAt: previous?.createdAt ?? at,
+      updatedAt: at,
+      refreshedAt: previous ? at : null,
+    };
+    await storage.saveCredential(row);
+    return row;
+  }
+
+  /** Finishes an OAuth flow: checks the state against this browser, exchanges the code, stores the tokens. */
+  async function finishConnect(
+    query: URLSearchParams,
+    browserNonce: string | undefined,
+  ): Promise<FinishConnectResult> {
+    const state = query.get("state");
+    if (!state)
+      throw new OpenConnectError("flow_error", "The callback has no state. Start the connect flow again.");
+    const flow = await storage.takeFlow(sha256(state), "oauth_state");
+    if (!flow) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This sign-in was already finished or never started here. Start the connect flow again.",
+      );
+    }
+    if (flowExpired(flow, now())) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This sign-in took too long and expired. Start the connect flow again.",
+      );
+    }
+    if (
+      !browserNonce ||
+      typeof flow.data.browser !== "string" ||
+      !safeEqual(sha256(browserNonce), flow.data.browser)
+    ) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This sign-in was started in a different browser. Start the connect flow again from this browser.",
+      );
+    }
+    const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
+    const providerError = query.get("error");
+    if (providerError) {
+      const code = /^[A-Za-z0-9_.-]{1,64}$/.test(providerError) ? providerError : "error";
+      await audit({
+        action: "connect",
+        decision: "refused",
+        connection: flow.connection,
+        principal: flow.principal,
+        code,
+      });
+      throw new OpenConnectError(
+        "flow_error",
+        `The provider didn't grant access (${code}). Try connecting again.`,
+      );
+    }
+    const code = query.get("code");
+    if (!code)
+      throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
+    const def = definition(flow.connection);
+    const provider = providerFor(flow.connection);
+    if (!provider.token_url) {
+      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
+    }
+    const params: Record<string, string> = {
+      grant_type: "authorization_code",
+      ...fillRecord(provider.token_params, tokenVars(def), `Provider "${provider.name}" field token_params`),
+      code,
+      redirect_uri: callbackUrl,
+    };
+    const sealedVerifier = flow.data.verifier as { ciphertext: string; keyId: string } | undefined;
+    if (sealedVerifier) params.code_verifier = keyring.open(sealedVerifier, `state\u0000${flow.id}`);
+    let body: Record<string, unknown>;
+    try {
+      body = await postTokenEndpoint(
+        fetchImpl,
+        provider,
+        provider.token_url,
+        params,
+        client(def),
+        tokenVars(def),
+      );
+    } catch (error) {
+      if (error instanceof ProviderCallError) {
+        await audit({
+          action: "connect",
+          decision: "refused",
+          connection: flow.connection,
+          principal: flow.principal,
+          code: "provider_error",
+        });
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} refused the code exchange. ${error.message}`,
+          {
+            providerStatus: error.status,
+            ...(error.errorCode ? { providerError: error.errorCode } : {}),
+          },
+        );
+      }
+      throw error;
+    }
+    const tokens = parseTokenResponse(provider, body, now());
+    if (!tokens) {
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} answered the code exchange without a token.`,
+      );
+    }
+    const previous = await storage.getCredential(flow.connection, flow.principal);
+    const scopes = Array.isArray(flow.data.scopes) ? (flow.data.scopes as string[]) : [];
+    await storeTokens(
+      flow.connection,
+      flow.principal,
+      provider,
+      tokens,
+      scopes,
+      previous?.status === "active" ? previous : null,
+    );
+    await audit({
+      action: "connect",
+      decision: "allowed",
+      connection: flow.connection,
+      principal: flow.principal,
+    });
+    return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
+  }
+
+  function checkFields(provider: ResolvedProvider, values: Record<string, string>): CredentialSecret {
+    const fields = formFields(provider);
+    const secret: CredentialSecret = {};
+    for (const field of fields) {
+      const value = values[field.name];
+      if (typeof value !== "string" || value === "") {
+        throw new OpenConnectError("bad_request", `${field.title} is required.`);
+      }
+      if (field.pattern && !new RegExp(field.pattern).test(value)) {
+        throw new OpenConnectError(
+          "bad_request",
+          `${field.title} doesn't look right. Check it and try again.`,
+        );
+      }
+      if (field.name === "apiKey") secret.apiKey = value;
+      else if (field.name === "username") secret.username = value;
+      else if (field.name === "password") secret.password = value;
+      else secret.fields = { ...secret.fields, [field.name]: value };
+    }
+    return secret;
+  }
+
+  /** Stores an API key or basic-auth credential, checked against the catalog's credentials schema. */
+  async function saveCredentials(input: {
+    connection: string;
+    principal: Principal;
+    credentials: Record<string, string>;
+  }): Promise<void> {
+    checkPrincipal(input.principal);
+    const provider = providerFor(input.connection);
+    if (!FORM_MODES.has(provider.auth_mode)) {
+      throw new OpenConnectError(
+        "bad_request",
+        `Connection "${input.connection}" uses ${provider.auth_mode}; only API_KEY and BASIC connections take credentials.`,
+      );
+    }
+    const secret = checkFields(provider, input.credentials);
+    const previous = await storage.getCredential(input.connection, input.principal);
+    const at = now();
+    await storage.saveCredential({
+      id: previous?.id ?? randomToken(16),
+      connection: input.connection,
+      principal: input.principal,
+      provider: provider.name,
+      status: "active",
+      scopes: [],
+      metadata: {},
+      secret: sealSecret(input.connection, input.principal, secret),
+      expiresAt: null,
+      createdAt: previous?.createdAt ?? at,
+      updatedAt: at,
+      refreshedAt: null,
+    });
+    await audit({
+      action: "connect",
+      decision: "allowed",
+      connection: input.connection,
+      principal: input.principal,
+    });
+  }
+
+  /** Stores the credentials a connect form posted, using its single-use form session. */
+  async function submitForm(formToken: string, values: Record<string, string>): Promise<FinishConnectResult> {
+    const flow = await storage.takeFlow(sha256(formToken), "form_session");
+    if (!flow || flowExpired(flow, now())) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This form has expired or was already sent. Start the connect flow again.",
+      );
+    }
+    try {
+      await saveCredentials({ connection: flow.connection, principal: flow.principal, credentials: values });
+    } catch (error) {
+      // Give the person another try with the same form while it is still valid.
+      if (error instanceof OpenConnectError && error.code === "bad_request") await storage.saveFlow(flow);
+      throw error;
+    }
+    const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
+    return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
+  }
+
+  /** How long before expiry a token is refreshed: the catalog's buffer, or else half the token's lifetime (design §4). */
+  function needsRefresh(provider: ResolvedProvider, row: CredentialRow, at: number): boolean {
+    if (row.expiresAt === null) return false;
+    const issuedAt = row.refreshedAt ?? row.createdAt;
+    const buffer =
+      provider.token_expiration_buffer !== undefined
+        ? provider.token_expiration_buffer * 1000
+        : Math.max(0, (row.expiresAt - issuedAt) / 2);
+    return row.expiresAt - at <= buffer;
+  }
+
+  function headersFor(provider: ResolvedProvider, secret: CredentialSecret, def: ConnectionDefinition) {
+    const headers: Record<string, string> = {};
+    const vars: TemplateVars = {
+      connectionConfig: def.connectionConfig ?? {},
+      credentials: {
+        ...secret.fields,
+        apiKey: secret.apiKey,
+        username: secret.username,
+        password: secret.password,
+      },
+      ...(secret.apiKey ? { apiKey: secret.apiKey } : {}),
+      ...(secret.accessToken ? { accessToken: secret.accessToken } : {}),
+    };
+    for (const [name, template] of Object.entries(provider.proxy?.headers ?? {})) {
+      try {
+        headers[name.toLowerCase()] = fillTemplate(
+          template,
+          vars,
+          `Provider "${provider.name}" header ${name}`,
+        );
+      } catch {
+        // A header that needs a value we don't hold (or a catalog function) is left to the caller.
+      }
+    }
+    if (secret.accessToken) headers.authorization = `Bearer ${secret.accessToken}`;
+    if (secret.username !== undefined && secret.password !== undefined && provider.auth_mode === "BASIC") {
+      headers.authorization = `Basic ${Buffer.from(`${secret.username}:${secret.password}`).toString("base64")}`;
+    }
+    return headers;
+  }
+
+  function tokenOf(secret: CredentialSecret, headers: Record<string, string>): string {
+    if (secret.accessToken) return secret.accessToken;
+    if (secret.apiKey) return secret.apiKey;
+    const basic = headers.authorization;
+    if (basic?.startsWith("Basic ")) return basic.slice("Basic ".length);
+    throw new OpenConnectError("config_error", "The stored credential holds no token.");
+  }
+
+  async function reconsentRefusal(connection: string, principal: Principal, why: string): Promise<Refusal> {
+    return new Refusal("reconsent_required", `${why} Connect it again.`, {
+      connectUrl: await connectUrl({ connection, principal }),
+    });
+  }
+
+  async function refresh(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+  ): Promise<CredentialRow> {
+    const def = definition(connection);
+    const secret = openSecret(row);
+    const url = provider.refresh_url ?? provider.token_url;
+    if (provider.auth_mode === "OAUTH2_CC") return clientCredentials(connection, provider, row);
+    if (!secret.refreshToken || !url) {
+      throw await reconsentRefusal(
+        connection,
+        principal,
+        `The ${provider.display_name} token expired and can't be refreshed.`,
+      );
+    }
+    const params = {
+      grant_type: "refresh_token",
+      ...fillRecord(
+        provider.refresh_params,
+        tokenVars(def),
+        `Provider "${provider.name}" field refresh_params`,
+      ),
+      refresh_token: secret.refreshToken,
+    };
+    let body: Record<string, unknown>;
+    try {
+      body = await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
+    } catch (error) {
+      if (!(error instanceof ProviderCallError)) throw error;
+      if (error.errorCode && REVOKED_REFRESH_ERRORS.has(error.errorCode) && error.status < 500) {
+        await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
+        await audit({
+          action: "refresh",
+          decision: "refused",
+          connection,
+          principal,
+          code: "reconsent_required",
+        });
+        throw await reconsentRefusal(
+          connection,
+          principal,
+          `${provider.display_name} revoked this connection.`,
+        );
+      }
+      await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} failed to refresh the token. ${error.message} Try again.`,
+        {
+          providerStatus: error.status,
+          ...(error.errorCode ? { providerError: error.errorCode } : {}),
+        },
+      );
+    }
+    const tokens = parseTokenResponse(provider, body, now());
+    if (!tokens)
+      throw new Refusal("provider_error", `${provider.display_name} answered the refresh without a token.`);
+    const saved = await storeTokens(
+      connection,
+      principal,
+      provider,
+      tokens,
+      row.scopes,
+      row,
+      secret.refreshToken,
+    );
+    await audit({ action: "refresh", decision: "allowed", connection, principal });
+    return saved;
+  }
+
+  /** OAUTH2_CC: fetches a token with the client credentials grant and keeps it as the app's credential. */
+  async function clientCredentials(
+    connection: string,
+    provider: ResolvedProvider,
+    previous: CredentialRow | null,
+  ): Promise<CredentialRow> {
+    const def = definition(connection);
+    if (!provider.token_url)
+      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
+    const scopes = consentScopes(connection, provider);
+    const params: Record<string, string> = {
+      grant_type: "client_credentials",
+      ...fillRecord(provider.token_params, tokenVars(def), `Provider "${provider.name}" field token_params`),
+    };
+    if (scopes.length > 0 && params.scope === undefined)
+      params.scope = scopes.join(provider.scope_separator ?? " ");
+    let body: Record<string, unknown>;
+    try {
+      body = await postTokenEndpoint(
+        fetchImpl,
+        provider,
+        provider.token_url,
+        params,
+        client(def),
+        tokenVars(def),
+      );
+    } catch (error) {
+      if (!(error instanceof ProviderCallError)) throw error;
+      await audit({
+        action: "refresh",
+        decision: "refused",
+        connection,
+        principal: APP_PRINCIPAL,
+        code: "provider_error",
+      });
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} refused the client credentials. ${error.message}`,
+        {
+          providerStatus: error.status,
+          ...(error.errorCode ? { providerError: error.errorCode } : {}),
+        },
+      );
+    }
+    const tokens = parseTokenResponse(provider, body, now());
+    if (!tokens) throw new Refusal("provider_error", `${provider.display_name} answered without a token.`);
+    return storeTokens(connection, APP_PRINCIPAL, provider, tokens, scopes, previous);
+  }
+
+  /**
+   * Loads (connection, principal)'s credential and refreshes it if it is about to expire.
+   * Callers must run the grant and scope checks first; this only fetches.
+   */
+  async function access(connection: string, principal: Principal): Promise<AccessResult> {
+    checkPrincipal(principal);
+    const def = definition(connection);
+    const provider = providerFor(connection);
+    const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
+    let row = await storage.getCredential(connection, owner);
+    if (!row && provider.auth_mode !== "OAUTH2_CC") {
+      throw new Refusal(
+        "not_connected",
+        `${provider.display_name} isn't connected for this ${principal.type}. Connect it first.`,
+        {
+          connectUrl: await connectUrl({ connection, principal }),
+        },
+      );
+    }
+    if (row?.status === "revoked") {
+      throw await reconsentRefusal(
+        connection,
+        principal,
+        `The ${provider.display_name} connection was revoked.`,
+      );
+    }
+    if (!row || needsRefresh(provider, row, now())) {
+      row = await storage.withCredentialLock(connection, owner, async () => {
+        const current = await storage.getCredential(connection, owner);
+        if (current?.status === "revoked") {
+          throw await reconsentRefusal(
+            connection,
+            principal,
+            `The ${provider.display_name} connection was revoked.`,
+          );
+        }
+        if (current && !needsRefresh(provider, current, now())) return current;
+        if (!current) return clientCredentials(connection, provider, null);
+        return refresh(connection, owner, provider, current);
+      });
+    }
+    const secret = openSecret(row);
+    const headers = headersFor(provider, secret, def);
+    return {
+      token: tokenOf(secret, headers),
+      ...(row.expiresAt !== null ? { expiresAt: row.expiresAt } : {}),
+      headers,
+      row,
+    };
+  }
+
+  /** Deletes a credential, revoking it at the provider first where the connection names a revoke_url. */
+  async function disconnect(
+    connection: string,
+    principal: Principal,
+  ): Promise<{ deleted: boolean; revokedAtProvider: boolean }> {
+    checkPrincipal(principal);
+    const def = definition(connection);
+    const provider = providerFor(connection);
+    const row = await storage.getCredential(connection, principal);
+    if (!row) return { deleted: false, revokedAtProvider: false };
+    let revokedAtProvider = false;
+    if (provider.revoke_url) {
+      const secret = openSecret(row);
+      const token = secret.refreshToken ?? secret.accessToken;
+      if (token) {
+        try {
+          await postTokenEndpoint(
+            fetchImpl,
+            provider,
+            provider.revoke_url,
+            { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
+            client(def),
+            tokenVars(def),
+          );
+          revokedAtProvider = true;
+        } catch (error) {
+          if (!(error instanceof ProviderCallError)) throw error;
+        }
+      }
+    }
+    const deleted = await storage.deleteCredential(connection, principal);
+    await audit({ action: "disconnect", decision: "allowed", connection, principal });
+    return { deleted, revokedAtProvider };
+  }
+
+  return {
+    options,
+    storage,
+    keyring,
+    now,
+    audit,
+    definition,
+    providerFor,
+    connectUrl,
+    beginConnect,
+    finishConnect,
+    saveCredentials,
+    submitForm,
+    access,
+    disconnect,
+    openSecret,
+    sealSecret,
+  };
+}
+
+export type Engine = ReturnType<typeof createEngine>;

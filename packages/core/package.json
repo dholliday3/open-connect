@@ -15,5 +15,8 @@
   ],
   "dependencies": {
     "@nangohq/providers": "0.72.10"
+  },
+  "devDependencies": {
+    "@open-connect/fake-provider": "workspace:*"
   }
 }

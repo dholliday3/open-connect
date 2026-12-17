@@ -74,12 +74,14 @@ Together, the code can only do what is enabled, and only for the people the conf
 
 ### Connect (OAuth2 authorization code)
 
-1. The app sends a person to `GET /connect/:connection?principal=…&return_to=…`. The route is mounted by the app, or served by the service.
+1. The app calls `connectUrl({ connection, principal, returnTo })` and sends the person to the link it returns: `GET /connect/:connection?session=…`. The route is mounted by the app, or served by the service.
+   - The session is random, single-use and lives 10 minutes. It names the principal, so a link can't be edited to connect someone else's account.
+   - A principal is never read from the query string.
 2. open-connect works out the scopes:
    - the union of the enabled tools on that connection;
    - or the scopes the request names, if they are a subset of that union.
-3. It stores a state row (state, PKCE verifier, principal, scopes, return URL, expiry), then redirects to the provider's authorize URL built from the catalog. The catalog supplies `authorization_params`, `scope_separator`, PKCE unless `disable_pkce` is set, and any `authorization_url_replacements`.
-4. The provider redirects to `/connect/callback`. open-connect checks the state, consuming it so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
+3. It stores a state row (state, PKCE verifier, principal, scopes, return URL, expiry), sets a cookie that ties the state to this browser, then redirects to the provider's authorize URL built from the catalog. The catalog supplies `authorization_params`, `scope_separator`, PKCE unless `disable_pkce` is set, and any `authorization_url_replacements`.
+4. The provider redirects to `/connect/callback`. open-connect checks the state and the browser cookie, consuming the state so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
 5. It reads the token response using `token_response`, `alternate_access_token_response_path` and `token_response_metadata`. It stores the credential encrypted, along with the granted scopes the provider reported.
 6. If the provider has a post-connection hook that we implement (for example HubSpot's `portalId`), it runs and fills in the connection metadata.
 7. It redirects to `return_to`.

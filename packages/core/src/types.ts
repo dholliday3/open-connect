@@ -1,0 +1,110 @@
+import type { ProviderOverrides } from "./catalog.js";
+import type { Storage } from "./storage.js";
+
+export type PrincipalType = "user" | "agent" | "app";
+
+/** Who a credential belongs to, or who is asking for a token. */
+export interface Principal {
+  type: PrincipalType;
+  id: string;
+}
+
+/** The app as a whole: holder of shared credentials such as a bot token. */
+export const APP_PRINCIPAL: Principal = Object.freeze({ type: "app", id: "app" });
+
+export type TokenOwner = "user" | "bot" | "app";
+
+/** A named action your code performs with a connection. */
+export interface ToolDefinition {
+  connection: string;
+  /** Provider scopes the tool needs. */
+  scopes?: string[];
+  /** Whose token the tool uses: the caller's own (`user`), or the app's shared one (`bot`, `app`). */
+  token: TokenOwner;
+  /** The capability a principal must hold. */
+  capability: string;
+  /** GitHub App only: installation permissions the tool needs, for example `{ issues: "write" }`. */
+  permissions?: Record<string, "read" | "write" | "admin">;
+}
+
+/** Capability name → principals (`user:alice`, `agent:dwight`, `app:app`) or groups (`group:engineering`). */
+export type Grants = Record<string, string[]>;
+
+export interface ConnectionDefinition {
+  provider: string;
+  clientId?: string;
+  clientSecret?: string;
+  /** Scopes always asked for at consent, on top of the enabled tools' scopes. */
+  scopes?: string[];
+  /** Values for the catalog's `${connectionConfig.*}` templates. */
+  connectionConfig?: Record<string, string>;
+  /** Replacements for catalog fields, for this connection only. */
+  overrides?: ProviderOverrides;
+  /** GitHub App: the numeric app id. */
+  appId?: string;
+  /** GitHub App: the app's private key (PEM). */
+  privateKey?: string;
+  /** Slack: the app id whose manifest `slack.syncManifest` updates. */
+  slackAppId?: string;
+  /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */
+  narrowTokens?: boolean;
+}
+
+export type KeyMaterial = string | Uint8Array;
+
+export interface EncryptionKeys {
+  /** The key id new ciphertext is written with. */
+  current: string;
+  /** Key id → 32-byte key, as raw bytes or base64. */
+  keys: Record<string, KeyMaterial>;
+}
+
+export type GroupResolver = (principal: Principal) => Promise<string[]> | string[];
+
+export interface OpenConnectOptions {
+  storage: Storage;
+  encryptionKeys: EncryptionKeys;
+  /** Public URL the connect routes are mounted at, for example `https://app.example.com/connect`. */
+  baseUrl: string;
+  connections: Record<string, ConnectionDefinition>;
+  tools?: Record<string, ToolDefinition>;
+  grants?: Grants;
+  groups?: GroupResolver;
+  /** Origins a `returnTo` may point at. Defaults to the origin of `baseUrl`. */
+  allowedReturnOrigins?: string[];
+  /** Replaces global fetch for calls to providers. */
+  fetch?: typeof fetch;
+  /** Clock, for tests. */
+  now?: () => Date;
+}
+
+export interface TokenRequest {
+  connection: string;
+  principal: Principal;
+  tool: string;
+  /** GitHub App: the repositories this token may reach. */
+  repositories?: string[];
+  /** Who asked, recorded in the audit event (for example a service token name). */
+  caller?: string;
+}
+
+export interface TokenResult {
+  token: string;
+  /** Milliseconds since the Unix epoch. */
+  expiresAt?: number;
+  /** Ready-to-send auth headers. */
+  headers: Record<string, string>;
+}
+
+export function principalKey(principal: Principal): string {
+  return `${principal.type}:${principal.id}`;
+}
+
+export function parsePrincipal(key: string): Principal | null {
+  const index = key.indexOf(":");
+  if (index < 0) return null;
+  const type = key.slice(0, index);
+  const id = key.slice(index + 1);
+  if ((type !== "user" && type !== "agent" && type !== "app") || id === "") return null;
+  return { type, id };
+}

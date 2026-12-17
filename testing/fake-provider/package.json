@@ -1,0 +1,12 @@
+{
+  "name": "@open-connect/fake-provider",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}
