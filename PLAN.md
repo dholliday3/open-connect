@@ -120,12 +120,13 @@ Also:
 - Manual check: real consent with Notion's and Linear's MCP servers, then a tool call through eve.
 
 ### M6. eve adapter and Dwight (about 3 days)
-- `packages/eve`: `openConnectAuth(connect, { connection, tool })`.
-- Dwight moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver.
+- `packages/eve`: `openConnectAuth(connect, { connection, tool, principal? })`, built against eve 1.9.0. A `user` tool is an interactive eve connection whose sign-in link is open-connect's; a `bot` or `app` tool is app-scoped and checks the turn's caller.
+- `groupsFromAccess(access)`: an app's access groups feed the group resolver.
+- Dwight moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver. The steps are in `packages/eve/README.md`.
 
 *Done when:*
 - Manual check: Dwight reads Linear through open-connect in Slack.
-- Removing the grant takes the tool away on the next turn, and the audit row shows the refusal.
+- Removing the grant takes the tool away on the next turn, and the audit row shows the refusal (`packages/eve/test/eve.test.ts`, "takes the tool away on the next call when the grant goes, and audits the refusal"; eve itself asks again each turn).
 
 ### M7. Slack and GitHub (about 4 days)
 - `slack.manifest()` and `slack.syncManifest()`, the configuration token kept as a credential, and the install storing the bot and user tokens.

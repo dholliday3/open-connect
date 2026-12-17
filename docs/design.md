@@ -247,14 +247,21 @@ A refusal is a typed error:
 
 `token()` and `listTools()` only ever throw a Refusal. Storage failures, a key that is missing for a stored row and other configuration faults become `unavailable`, and the original error goes to the `onError` option so operators can see it. Tool and grant definitions are checked at startup, because the service loads them from JSON. `listTools()` calls no provider, so a tool whose refresh token was revoked at the provider stays listed until `token()` finds out.
 
-**eve adapter:**
+**eve adapter** (`@open-connect/eve`, against eve 1.9.0's `eve/connections`):
 ```ts
-export default defineConnection({
+export default defineMcpClientConnection({
   url: "https://mcp.linear.app/mcp",
+  description: "Linear: issues, projects, cycles and comments.",
   auth: openConnectAuth(connect, { connection: "linear", tool: "linear.read" }),
 });
 ```
-`openConnectAuth` maps eve's session principal to an open-connect principal and returns eve's `{ token, expiresAt }`.
+`openConnectAuth(connect, { connection, tool, principal? })` returns eve's connection `auth`, and each `getToken` calls `token()`, so the two checks, refresh and the audit event apply to every token eve asks for. It returns eve's `{ token, expiresAt }`, `expiresAt` in milliseconds. A tool that isn't defined, or is on another connection, is a `config_error` when the connection is defined.
+- **Principals:** eve's user `{ type: "user", id }` becomes `{ type: "user", id }` (eve's Slack channel names a person `slack:<team>:<user>`); eve's app becomes `app:app`. The `principal` option replaces the mapping, and `null` refuses.
+- **A `user` tool** is an interactive, user-scoped eve connection. `not_connected`, `reconsent_required` and `missing_scope` throw eve's `ConnectionAuthorizationRequiredError`: eve pauses the turn and calls `startAuthorization`, which returns a `connectUrl` whose `return_to` is eve's callback URL, so eve's origin must be in `allowedReturnOrigins`. eve sends the link to the person privately. open-connect's callback redirects to eve with `connected=<connection>` (or `connect_error=<code>`), and `completeAuthorization` calls `token()` again. Any refusal there is final, so eve never asks again in a loop.
+- **A `bot` or `app` tool** is an app-scoped eve connection, written as an auth resolver so it can read the turn's caller: the grant check applies to the person who called the agent, a turn with no person (a schedule, a service caller) is checked as `app:app`, and a turn another person has joined is refused with `turn_steered`, as eve does for its own user-scoped connections. A refusal never asks for a sign-in: an admin connects the shared credential.
+- **Errors:** `not_granted` and the refusals above that can't be fixed by a sign-in become `ConnectionAuthorizationFailedError` with `retryable: false`; `provider_error` and `unavailable` become `retryable: true`. `reason` is the refusal code and the message is open-connect's, which never carries a token, a secret or a connect link.
+- **Groups:** `groupsFromAccess(access)` turns an app's access groups (group name → member ids, such as Dwight's `config/access.ts`) into the `groups` resolver. It is read on every token request.
+- **When a change takes effect:** eve keeps an MCP client, and the token it connected with, for the rest of a turn (its client pool is keyed on the session, the turn and the caller). A removed grant takes the tool away on the next turn.
 
 ## 7. Service API
 

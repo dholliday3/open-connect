@@ -1,0 +1,7 @@
+{
+  // eve's types reach eventsource-parser, whose "source" export is raw .ts; resolve as a consumer does.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "customConditions": [] },
+  "include": ["src"],
+  "references": [{ "path": "../core" }]
+}
