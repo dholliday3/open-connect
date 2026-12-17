@@ -8,11 +8,12 @@
   },
   "scripts": {
     "build": "tsc -b packages/*/tsconfig.json",
-    "type-check": "tsc -b packages/*/tsconfig.json && tsc -p tsconfig.test.json",
+    "type-check": "tsc -b packages/*/tsconfig.json && tsc -p tsconfig.test.json && tsc -p examples/hono && tsc -p examples/next && tsc -p testing/e2e",
     "lint": "biome check --error-on-warnings .",
     "format": "biome check --write .",
     "test": "vitest run",
-    "check": "pnpm type-check && pnpm lint && pnpm test && pnpm build"
+    "check": "pnpm type-check && pnpm lint && pnpm test && pnpm build",
+    "e2e": "pnpm build && pnpm --filter @open-connect/example-next build && pnpm --filter @open-connect/e2e test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

@@ -56,7 +56,14 @@ export interface ConnectSessionInput {
 }
 
 export type BeginConnectResult =
-  | { kind: "redirect"; url: string; browserNonce: string }
+  | {
+      kind: "redirect";
+      url: string;
+      browserNonce: string;
+      /** Names the cookie that carries browserNonce; the callback finds it from the state. */
+      cookieKey: string;
+      connection: string;
+    }
   | { kind: "form"; formToken: string; connection: string; fields: FormField[] };
 
 export interface FormField {
@@ -100,6 +107,33 @@ function sealedValue(value: unknown): Sealed | undefined {
   return typeof ciphertext === "string" && typeof keyId === "string" ? { ciphertext, keyId } : undefined;
 }
 
+/** A connection's name is a path segment of the connect routes. */
+const CONNECTION_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+/** Paths the connect routes use under baseUrl, so no connection may take them. */
+export const RESERVED_NAMES: ReadonlySet<string> = new Set(["callback", "form", "connections"]);
+
+/** Names the browser cookie that ties an OAuth state to the browser that started it. */
+export function stateCookieKey(state: string): string {
+  return sha256(state).slice(0, 16);
+}
+
+/**
+ * Set on an error thrown after a callback's state was checked: where to send the person, and for
+ * which connection. Before the state is checked the return URL can't be trusted, so it isn't set.
+ */
+export const FLOW_TARGET = Symbol("open-connect flow target");
+export interface FlowTarget {
+  connection: string;
+  returnTo?: string;
+  /** The provider's error code when it sent the person back with one, such as access_denied. */
+  reason?: string;
+}
+
+function withTarget(error: unknown, target: FlowTarget): unknown {
+  if (error && typeof error === "object") (error as { [FLOW_TARGET]?: FlowTarget })[FLOW_TARGET] = target;
+  return error;
+}
+
 function flowExpired(row: FlowRow, now: number): boolean {
   return row.expiresAt <= now;
 }
@@ -115,6 +149,15 @@ export function createEngine(options: OpenConnectOptions) {
   const allowedOrigins = new Set(
     (options.allowedReturnOrigins ?? [base]).map((origin) => new URL(origin).origin),
   );
+
+  for (const name of Object.keys(options.connections)) {
+    if (!CONNECTION_NAME.test(name) || RESERVED_NAMES.has(name)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection name "${name}" must be letters, digits, "-", "_" or "." (at most 64), and not one of ${[...RESERVED_NAMES].join(", ")}: the connect routes use those paths.`,
+      );
+    }
+  }
 
   function definition(connection: string): ConnectionDefinition {
     const def = Object.hasOwn(options.connections, connection) ? options.connections[connection] : undefined;
@@ -331,7 +374,13 @@ export function createEngine(options: OpenConnectOptions) {
       },
     });
     const url = authorizeUrl(provider, def, scopes, state, verifier ? pkceChallenge(verifier) : undefined);
-    return { kind: "redirect", url, browserNonce };
+    return {
+      kind: "redirect",
+      url,
+      browserNonce,
+      cookieKey: stateCookieKey(state),
+      connection: session.connection,
+    };
   }
 
   function tokenVars(def: ConnectionDefinition): TemplateVars {
@@ -407,92 +456,110 @@ export function createEngine(options: OpenConnectOptions) {
     }
     const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
     const providerError = query.get("error");
-    if (providerError) {
-      const code = /^[A-Za-z0-9_.-]{1,64}$/.test(providerError) ? providerError : "error";
-      await audit({
-        action: "connect",
-        decision: "refused",
-        connection: flow.connection,
-        principal: flow.principal,
-        code,
-      });
-      throw new OpenConnectError(
-        "flow_error",
-        `The provider didn't grant access (${code}). Try connecting again.`,
-      );
-    }
-    const code = query.get("code");
-    if (!code)
-      throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
-    const def = definition(flow.connection);
-    const provider = providerFor(flow.connection);
-    if (!provider.token_url) {
-      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
-    }
-    const params: Record<string, string> = {
-      grant_type: "authorization_code",
-      ...fillRecord(provider.token_params, tokenVars(def), `Provider "${provider.name}" field token_params`),
-      code,
-      redirect_uri: callbackUrl,
-    };
-    const sealedVerifier = sealedValue(flow.data.verifier);
-    if (sealedVerifier) params.code_verifier = keyring.open(sealedVerifier, `state\u0000${flow.id}`);
-    let body: Record<string, unknown>;
+    // The provider's own error code, such as access_denied when the person clicked Deny (RFC 6749 §4.1.2.1).
+    const denial = providerError
+      ? /^[A-Za-z0-9_.-]{1,64}$/.test(providerError)
+        ? providerError
+        : "error"
+      : undefined;
     try {
-      body = await postTokenEndpoint(
-        fetchImpl,
-        provider,
-        provider.token_url,
-        params,
-        client(def),
-        tokenVars(def),
-      );
-    } catch (error) {
-      if (error instanceof ProviderCallError) {
+      if (denial) {
+        const code = denial;
         await audit({
           action: "connect",
           decision: "refused",
           connection: flow.connection,
           principal: flow.principal,
-          code: "provider_error",
+          code,
         });
-        throw new Refusal(
-          "provider_error",
-          `${provider.display_name} refused the code exchange. ${error.message}`,
-          {
-            providerStatus: error.status,
-            ...(error.errorCode ? { providerError: error.errorCode } : {}),
-          },
+        throw new OpenConnectError(
+          "flow_error",
+          `The provider didn't grant access (${code}). Try connecting again.`,
         );
       }
-      throw error;
+      const code = query.get("code");
+      if (!code)
+        throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
+      const def = definition(flow.connection);
+      const provider = providerFor(flow.connection);
+      if (!provider.token_url) {
+        throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
+      }
+      const params: Record<string, string> = {
+        grant_type: "authorization_code",
+        ...fillRecord(
+          provider.token_params,
+          tokenVars(def),
+          `Provider "${provider.name}" field token_params`,
+        ),
+        code,
+        redirect_uri: callbackUrl,
+      };
+      const sealedVerifier = sealedValue(flow.data.verifier);
+      if (sealedVerifier) params.code_verifier = keyring.open(sealedVerifier, `state\u0000${flow.id}`);
+      let body: Record<string, unknown>;
+      try {
+        body = await postTokenEndpoint(
+          fetchImpl,
+          provider,
+          provider.token_url,
+          params,
+          client(def),
+          tokenVars(def),
+        );
+      } catch (error) {
+        if (error instanceof ProviderCallError) {
+          await audit({
+            action: "connect",
+            decision: "refused",
+            connection: flow.connection,
+            principal: flow.principal,
+            code: "provider_error",
+          });
+          throw new Refusal(
+            "provider_error",
+            `${provider.display_name} refused the code exchange. ${error.message}`,
+            {
+              providerStatus: error.status,
+              ...(error.errorCode ? { providerError: error.errorCode } : {}),
+            },
+          );
+        }
+        throw error;
+      }
+      const tokens = parseTokenResponse(provider, body, now());
+      if (!tokens) {
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} answered the code exchange without a token.`,
+        );
+      }
+      const scopes = stringList(flow.data.scopes) ?? [];
+      // A reconnect replaces the old tokens whole: the new grant may be another provider account.
+      await storage.withCredentialLock(flow.connection, flow.principal, async () => {
+        const previous = await storage.getCredential(flow.connection, flow.principal);
+        await storeTokens(
+          flow.connection,
+          flow.principal,
+          provider,
+          tokens,
+          scopes,
+          previous?.status === "active" ? previous : null,
+        );
+      });
+      await audit({
+        action: "connect",
+        decision: "allowed",
+        connection: flow.connection,
+        principal: flow.principal,
+      });
+    } catch (error) {
+      throw withTarget(error, {
+        connection: flow.connection,
+        ...(returnTo ? { returnTo } : {}),
+        ...(denial ? { reason: denial } : {}),
+      });
     }
-    const tokens = parseTokenResponse(provider, body, now());
-    if (!tokens) {
-      throw new Refusal(
-        "provider_error",
-        `${provider.display_name} answered the code exchange without a token.`,
-      );
-    }
-    const scopes = stringList(flow.data.scopes) ?? [];
-    // A reconnect replaces the old tokens whole: the new grant may be another provider account.
-    await storage.withCredentialLock(flow.connection, flow.principal, async () => {
-      const previous = await storage.getCredential(flow.connection, flow.principal);
-      await storeTokens(
-        flow.connection,
-        flow.principal,
-        provider,
-        tokens,
-        scopes,
-        previous?.status === "active" ? previous : null,
-      );
-    });
-    await audit({
-      action: "connect",
-      decision: "allowed",
-      connection: flow.connection,
-      principal: flow.principal,
-    });
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
   }
 
@@ -576,7 +643,7 @@ export function createEngine(options: OpenConnectOptions) {
     } catch (error) {
       // Give the person another try with the same form while it is still valid.
       if (error instanceof OpenConnectError && error.code === "bad_request") await storage.saveFlow(flow);
-      throw error;
+      throw withTarget(error, { connection: flow.connection });
     }
     const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
@@ -894,6 +961,7 @@ export function createEngine(options: OpenConnectOptions) {
     connectUrl,
     beginConnect,
     finishConnect,
+    formFieldsFor: (connection: string) => formFields(providerFor(connection)),
     saveCredentials,
     submitForm,
     access,

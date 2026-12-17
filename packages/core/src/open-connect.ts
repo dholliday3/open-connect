@@ -1,5 +1,6 @@
 import { createChecks } from "./checks.js";
 import { type ConnectSessionInput, createEngine } from "./engine.js";
+import { createHandler } from "./routes.js";
 import type { CredentialRow } from "./storage.js";
 import type { OpenConnectOptions, Principal, TokenRequest, TokenResult } from "./types.js";
 
@@ -54,6 +55,8 @@ export function openConnect(options: OpenConnectOptions) {
     audit: {
       list: (query: { limit: number }) => engine.storage.listAudit(query),
     },
+    /** The connect routes, as `(Request) => Promise<Response>`; mount it at `baseUrl`. */
+    handler: createHandler(engine),
     /** Lower-level engine for routes, the service and adapters. */
     engine,
   };

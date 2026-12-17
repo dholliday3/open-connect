@@ -85,7 +85,7 @@ Together, the code can only do what is enabled, and only for the people the conf
 4. The provider redirects to `/connect/callback`. open-connect checks the state and the browser cookie, consuming the state so it works only once, and exchanges the code. The catalog supplies `token_url`, `token_params`, `token_request_auth_method` and `body_format`.
 5. It reads the token response using `token_response`, `alternate_access_token_response_path` and `token_response_metadata`. It stores the credential encrypted, along with the granted scopes the provider reported.
 6. If the provider has a post-connection hook that we implement (for example HubSpot's `portalId`), it runs and fills in the connection metadata.
-7. It redirects to `return_to`.
+7. It redirects to `return_to` with `connected=<connection>`. When the provider sends the person back with an error (they clicked Deny) or the code exchange fails, it redirects with `connect_error=<code>&connection=<connection>` instead, where the code is the provider's (`access_denied`) or open-connect's (`provider_error`). Before the state and the browser cookie check out, `return_to` can't be trusted, so a bad callback gets a page, never a redirect.
 
 ### MCP OAuth
 
@@ -164,6 +164,22 @@ connect.handler                                  // (Request) => Promise<Respons
 connect.connections.list({ principal }) / .revoke(connection, principal)
 connect.audit.list({ limit })
 ```
+
+**Connect routes.** `connect.handler` is one `(Request) => Promise<Response>`, mounted at `baseUrl`. With Hono: `app.all("/connect/*", (c) => connect.handler(c.req.raw))`. With Next.js: export it as `GET`, `POST` and `DELETE` from `app/api/connect/[...path]/route.ts`. Both are in `examples/`.
+
+| Route | What it does |
+|---|---|
+| `GET {base}/:connection?session=…` | Starts a connect: a redirect to the provider, or a form for API-key and basic-auth providers |
+| `GET {base}/callback` | Finishes an OAuth connect |
+| `POST {base}/form` | Stores what a connect form posted. A value the catalog's pattern rejects shows the form again |
+| `GET {base}/connections` | The signed-in principal's connections, every configured one with `connected` (needs `authenticate`) |
+| `DELETE {base}/connections/:connection` | Revokes and deletes the signed-in principal's credential (needs `authenticate`) |
+
+- **authenticate:** `(request) => Principal | null`, from the app's own session. With it, a link opens only for the principal it names, and the list and disconnect routes are on. The principal always comes from it, never from the request.
+- **The browser cookie:** `oc_<hash of the state>`, `HttpOnly`, `SameSite=Lax`, `Secure` when `baseUrl` is https, `Path` the callback, and it lives as long as the state. Lax is what lets it ride the provider's top-level redirect back.
+- **Pages:** no-store, no referrer (links and callbacks carry single-use secrets), no framing, and a CSP that only lets forms post to `baseUrl`'s origin. A failure shows a message written for people; anything unexpected shows a generic page and goes to `onError`.
+- **Cross-site requests:** `DELETE` needs a CORS preflight these routes never approve, and a request that sends an `Origin` must send an allowed one.
+- **Names:** a connection's name is a path segment, so it must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` and can't be `callback`, `form` or `connections`. Checked at startup.
 
 A refusal is a typed error:
 - `code`: one of `not_granted`, `missing_scope`, `not_connected`, `reconsent_required`, `provider_error`, `unavailable`;
