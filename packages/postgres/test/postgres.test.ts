@@ -276,6 +276,39 @@ describe.skipIf(!url)("postgres", () => {
     });
   });
 
+  it("creates nothing in a schema another role owns, even one that granted it USAGE and CREATE", async () => {
+    await withReader(async (role, _reader, admin, roleUrl) => {
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      schemas.push(schema);
+      await admin.query(`CREATE SCHEMA "${schema}"`);
+      await admin.query(`GRANT USAGE, CREATE ON SCHEMA "${schema}" TO ${role}`);
+      const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
+      try {
+        await expect(migrate(own, { schema })).rejects.toMatchObject({ code: "config_error" });
+      } finally {
+        await own.end();
+      }
+      const tables = await admin.query("SELECT 1 FROM pg_tables WHERE schemaname = $1", [schema]);
+      expect(tables.rowCount).toBe(0);
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    });
+  });
+
+  it("refuses with config_error when the schema is missing and the role can't create it", async () => {
+    await withReader(async (_role, _reader, _admin, roleUrl) => {
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
+      try {
+        await expect(migrate(own, { schema })).rejects.toMatchObject({
+          code: "config_error",
+          message: expect.stringContaining("CREATE SCHEMA"),
+        });
+      } finally {
+        await own.end();
+      }
+    });
+  });
+
   it("doesn't leak a lock when taking it times out on the client", async () => {
     const schema = await freshSchema();
     const holder = pool(1);

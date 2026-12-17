@@ -381,6 +381,10 @@ describe("shared credentials (bot and app tokens)", () => {
         (await refusal(s.connect.token({ connection: "service", principal: bob, tool: "service.read" })))
           .code,
       ).toBe("not_granted");
+      // Nothing for a person to connect: no link from connectUrl, none in a refusal.
+      await expect(s.connect.connectUrl({ connection: "service", principal: alice })).rejects.toMatchObject({
+        code: "bad_request",
+      });
     } finally {
       await cc.close();
     }
@@ -435,6 +439,7 @@ describe("configuration is checked at startup", () => {
       { servicetitan: { provider: "servicetitan" } },
       { app: { provider: "linear", overrides: { auth_mode: "APP" } } },
       { jwt: { provider: "linear", overrides: { auth_mode: "JWT" } } },
+      { github: { provider: "github-app", overrides: { auth_mode: "OAUTH2" } } },
     ];
     for (const connections of cases) {
       expect(refused(connections)).toMatchObject({ name: "OpenConnectError", code: "config_error" });

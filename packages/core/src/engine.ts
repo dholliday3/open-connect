@@ -312,11 +312,14 @@ export function createEngine(options: OpenConnectOptions) {
     return [...new Set(requested)];
   }
 
-  /** Connections a person can't connect through the connect routes: nothing to authorize or type. */
-  function hasConnectFlow(connection: string, provider: ResolvedProvider): boolean {
+  /**
+   * Whether a person connects this connection through the connect routes: the modes beginConnect
+   * handles, so a new mode has no link until it gets a flow. Signed providers have nothing to connect.
+   */
+  function hasConnectFlow(connection: string, provider: ResolvedProvider = providerFor(connection)): boolean {
+    const mode = provider.auth_mode;
     return (
-      provider.auth_mode !== "OAUTH2_CC" &&
-      provider.auth_mode !== "APP" &&
+      (CONSENT_MODES.has(mode) || MCP_MODES.has(mode) || FORM_MODES.has(mode)) &&
       !isSignedProvider(definition(connection).provider)
     );
   }
@@ -1069,7 +1072,7 @@ export function createEngine(options: OpenConnectOptions) {
     links: boolean,
   ): Promise<{ connectUrl?: string }> {
     if (!links || principal.type === "app") return {};
-    if (!hasConnectFlow(connection, providerFor(connection))) return {};
+    if (!hasConnectFlow(connection)) return {};
     return { connectUrl: await connectUrl({ connection, principal }) };
   }
 
@@ -1408,6 +1411,7 @@ export function createEngine(options: OpenConnectOptions) {
     saveCredentials,
     submitForm,
     access,
+    hasConnectFlow: (connection: string) => hasConnectFlow(connection),
     isSigned: (connection: string) => isSignedProvider(definition(connection).provider),
     signedAccess,
     signedUsable: signed.usable,

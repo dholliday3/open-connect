@@ -248,7 +248,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
           {
             missingScopes: missing,
             // No link for the shared credential: see refusalLink in engine.ts.
-            ...(shared || !links
+            ...(shared || !links || !engine.hasConnectFlow(request.connection)
               ? {}
               : {
                   connectUrl: await engine.connectUrl({

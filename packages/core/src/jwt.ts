@@ -11,7 +11,7 @@ export function loadRsaKey(pem: unknown, where: string): KeyObject {
   try {
     if (typeof pem !== "string" || pem === "") throw new Error("missing");
     // Keys pasted from JSON or an env var often carry literal "\n".
-    key = createPrivateKey(pem.includes("\\n") ? pem.replaceAll("\\n", "\n") : pem);
+    key = createPrivateKey(pem.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n"));
   } catch {
     throw new OpenConnectError(
       "config_error",
