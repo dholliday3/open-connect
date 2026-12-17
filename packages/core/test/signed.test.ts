@@ -1,0 +1,258 @@
+import { generateKeyPairSync } from "node:crypto";
+import { type FakeProvider, snowflakeJwtProblem, startFakeProvider } from "@open-connect/fake-provider";
+import { afterEach, describe, expect, it } from "vitest";
+import { OpenConnectError, Refusal } from "../src/errors.js";
+import { openConnect } from "../src/open-connect.js";
+import { memoryStorage } from "../src/storage.js";
+import type { ConnectionDefinition, OpenConnectOptions, ToolDefinition } from "../src/types.js";
+import { alice, bob, key } from "./helpers.js";
+
+const CALENDAR = "https://www.googleapis.com/auth/calendar.readonly";
+const DRIVE = "https://www.googleapis.com/auth/drive.readonly";
+const DIRECTORY = "https://www.googleapis.com/auth/admin.directory.user.readonly";
+const SERVICE_ACCOUNT = "agent@acme-prod.iam.gserviceaccount.com";
+// The catalog's audience for google-service-account, which Google checks.
+const GOOGLE_AUDIENCE = "https://oauth2.googleapis.com/token";
+
+function rsaPair() {
+  return generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+}
+
+let fake: FakeProvider | undefined;
+afterEach(async () => {
+  await fake?.close();
+  fake = undefined;
+});
+
+function options(
+  connections: Record<string, ConnectionDefinition>,
+  tools: Record<string, ToolDefinition>,
+  extra: Partial<OpenConnectOptions> = {},
+): OpenConnectOptions {
+  return {
+    storage: memoryStorage(),
+    encryptionKeys: { current: "k1", keys: { k1: key() } },
+    baseUrl: "https://app.example.com/connect",
+    connections,
+    tools,
+    grants: {
+      "google:read": ["user:alice", "user:bob"],
+      "google:admin": ["user:alice"],
+      "sf:query": ["user:alice"],
+    },
+    ...extra,
+  };
+}
+
+async function googleSetup() {
+  fake = await startFakeProvider({ google: true });
+  const pair = rsaPair();
+  fake.addServiceAccount(SERVICE_ACCOUNT, pair.publicKey, {
+    audience: GOOGLE_AUDIENCE,
+    delegated: { "alice@acme.com": [CALENDAR], "admin@acme.com": [DIRECTORY] },
+  });
+  const errors: Error[] = [];
+  const storage = memoryStorage();
+  const connect = openConnect(
+    options(
+      {
+        workspace: {
+          provider: "google-service-account",
+          privateKey: pair.privateKey,
+          connectionConfig: {
+            serviceAccountEmailAddress: SERVICE_ACCOUNT,
+            delegatedAccessEmailAddress: "admin@acme.com",
+          },
+          impersonate: (principal) => (principal.id === "alice" ? "alice@acme.com" : null),
+          overrides: { token_url: `${fake.url}/token` },
+        },
+      },
+      {
+        "calendar.read": {
+          connection: "workspace",
+          scopes: [CALENDAR],
+          token: "user",
+          capability: "google:read",
+        },
+        "drive.read": { connection: "workspace", scopes: [DRIVE], token: "user", capability: "google:read" },
+        "directory.read": {
+          connection: "workspace",
+          scopes: [DIRECTORY],
+          token: "app",
+          capability: "google:admin",
+        },
+      },
+      { storage, onError: (error) => errors.push(error) },
+    ),
+  );
+  return { connect, pair, errors, storage };
+}
+
+describe("Google service account with domain-wide delegation", () => {
+  it("refuses a user the app has no Workspace email for, before calling Google", async () => {
+    const { connect } = await googleSetup();
+    const refused = (await connect
+      .token({ connection: "workspace", principal: bob, tool: "calendar.read" })
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused.code).toBe("not_granted");
+    expect(refused.message).toMatch(/no Google Workspace email/);
+    expect(refused.connectUrl).toBeUndefined();
+    expect(fake!.calls.jwt_bearer).toBe(0);
+    expect(await connect.listTools(bob)).toEqual([]);
+    const audit = await connect.audit.list({ limit: 10 });
+    expect(audit[0]).toMatchObject({ decision: "refused", code: "not_granted", tool: "calendar.read" });
+  });
+
+  it("turns Google's refusal of an undelegated scope into provider_error with no secret in it", async () => {
+    const { connect, pair, errors } = await googleSetup();
+    const refused = (await connect
+      .token({ connection: "workspace", principal: alice, tool: "drive.read" })
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("provider_error");
+    expect(refused.providerError).toBe("unauthorized_client");
+    const seen = JSON.stringify([
+      refused,
+      await connect.audit.list({ limit: 10 }),
+      errors.map((e) => e.message),
+    ]);
+    expect(seen).not.toContain(pair.privateKey.split("\n")[1]);
+    expect(seen).not.toMatch(/eyJ/); // no JWT assertion
+  });
+
+  it("refuses a key that isn't a readable private key at startup, without repeating it", () => {
+    const secret = "-----BEGIN PRIVATE KEY-----\nTOTALLY-SECRET-MATERIAL\n-----END PRIVATE KEY-----";
+    const build = () =>
+      openConnect(
+        options(
+          {
+            workspace: {
+              provider: "google-service-account",
+              privateKey: secret,
+              connectionConfig: { serviceAccountEmailAddress: SERVICE_ACCOUNT },
+            },
+          },
+          {},
+        ),
+      );
+    expect(build).toThrow(OpenConnectError);
+    expect(build).toThrow(/isn't a readable PEM private key/);
+    expect(() => build()).not.toThrow(/TOTALLY-SECRET/);
+  });
+
+  it("refuses a service-account tool with no scopes at startup", () => {
+    const { privateKey } = rsaPair();
+    expect(() =>
+      openConnect(
+        options(
+          {
+            workspace: {
+              provider: "google-service-account",
+              privateKey,
+              connectionConfig: { serviceAccountEmailAddress: SERVICE_ACCOUNT },
+            },
+          },
+          { "x.read": { connection: "workspace", token: "user", capability: "google:read" } },
+        ),
+      ),
+    ).toThrow(/must declare them/);
+  });
+
+  it("mints a token as the mapped user with exactly the tool's scopes, cached per principal", async () => {
+    const { connect, storage } = await googleSetup();
+    const first = await connect.token({ connection: "workspace", principal: alice, tool: "calendar.read" });
+    expect(fake!.serviceTokens.get(first.token)).toEqual({
+      sub: "alice@acme.com",
+      scopes: [CALENDAR],
+      lifetime: 3600,
+    });
+    expect(first.headers.authorization).toBe(`Bearer ${first.token}`);
+    expect(first.baseUrl).toBe("https://www.googleapis.com");
+    const again = await connect.token({ connection: "workspace", principal: alice, tool: "calendar.read" });
+    expect(again.token).toBe(first.token);
+    expect(fake!.calls.jwt_bearer).toBe(1);
+    // An app tool acts as the connection's own delegated admin, never as a user.
+    const admin = await connect.token({ connection: "workspace", principal: alice, tool: "directory.read" });
+    expect(fake!.serviceTokens.get(admin.token)).toMatchObject({
+      sub: "admin@acme.com",
+      scopes: [DIRECTORY],
+    });
+    expect(await connect.listTools(alice)).toEqual(["calendar.read", "directory.read", "drive.read"]);
+    // Nothing is stored: the key stays in config and tokens in memory.
+    expect(await storage.listCredentials({})).toEqual([]);
+  });
+});
+
+describe("Snowflake key-pair JWT", () => {
+  const sfConnection = (privateKey: string, accountIdentifier = "myorg-myaccount"): ConnectionDefinition => ({
+    provider: "snowflake-jwt",
+    privateKey,
+    connectionConfig: { subdomain: "myorg-myaccount", accountIdentifier, userName: "svc_agent" },
+  });
+  const query: ToolDefinition = { connection: "snowflake", token: "app", capability: "sf:query" };
+
+  it("refuses a tool that would use the app's key as a user's own credential", () => {
+    const { privateKey } = rsaPair();
+    expect(() =>
+      openConnect(options({ snowflake: sfConnection(privateKey) }, { q: { ...query, token: "user" } })),
+    ).toThrow(/use token "app" or "bot"/);
+  });
+
+  it("refuses an account identifier with a period, which could be org.account or locator.region", () => {
+    const { privateKey } = rsaPair();
+    expect(() =>
+      openConnect(options({ snowflake: sfConnection(privateKey, "xy12345.us-east-2") }, {})),
+    ).toThrow(/has a period/);
+  });
+
+  it("refuses a key that isn't RSA", () => {
+    const ec = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    expect(() => openConnect(options({ snowflake: sfConnection(ec.privateKey) }, {}))).toThrow(
+      /must be an RSA key/,
+    );
+  });
+
+  it("refuses a principal without the capability", async () => {
+    const { privateKey } = rsaPair();
+    const connect = openConnect(
+      options({ snowflake: sfConnection(privateKey) }, { "snowflake.query": query }),
+    );
+    const refused = (await connect
+      .token({ connection: "snowflake", principal: bob, tool: "snowflake.query" })
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("not_granted");
+  });
+
+  it("signs a JWT Snowflake accepts: uppercase account and user, key fingerprint, at most an hour", async () => {
+    const pair = rsaPair();
+    // Keys pasted into an env var often carry literal \n.
+    const fromEnv = pair.privateKey.replaceAll("\n", "\\n");
+    const connect = openConnect(options({ snowflake: sfConnection(fromEnv) }, { "snowflake.query": query }));
+    const result = await connect.token({
+      connection: "snowflake",
+      principal: alice,
+      tool: "snowflake.query",
+    });
+    expect(
+      snowflakeJwtProblem(result.token, {
+        account: "MYORG-MYACCOUNT",
+        user: "SVC_AGENT",
+        publicKeyPem: pair.publicKey,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      }),
+    ).toBeNull();
+    expect(result.headers.authorization).toBe(`Bearer ${result.token}`);
+    expect(result.headers["x-snowflake-authorization-token-type"]).toBe("KEYPAIR_JWT");
+    expect(result.baseUrl).toBe("https://myorg-myaccount.snowflakecomputing.com");
+    expect(result.expiresAt! - Date.now()).toBeLessThanOrEqual(3600 * 1000);
+    expect(JSON.stringify(await connect.audit.list({ limit: 5 }))).not.toContain(result.token);
+  });
+});

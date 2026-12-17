@@ -47,8 +47,17 @@ export interface ConnectionDefinition {
   overrides?: ProviderOverrides;
   /** GitHub App: the numeric app id, the `iss` of the app JWT. */
   appId?: string;
-  /** GitHub App: the app's private key (PEM). Read from config (an env var); never stored or logged. */
+  /**
+   * The private key (PEM) this connection signs JWTs with: a GitHub App, a Google service account
+   * (`google-service-account`) or a Snowflake key pair (`snowflake-jwt`). Load it from your secret
+   * store or an env var; open-connect keeps it in memory and never stores or prints it.
+   */
   privateKey?: string;
+  /**
+   * Google service account with domain-wide delegation: the Google Workspace email to act as for a
+   * user or agent principal (the JWT's `sub`). Return null when there is none; the token is refused.
+   */
+  impersonate?: (principal: Principal) => string | null | undefined | Promise<string | null | undefined>;
   /** Slack: the app id whose manifest `slack.syncManifest` updates. */
   slackAppId?: string;
   /**
@@ -137,6 +146,10 @@ export interface TokenResult {
   expiresAt?: number;
   /** Ready-to-send auth headers. */
   headers: Record<string, string>;
+  /** The provider's API base URL, with this connection's host filled in (self-hosted PostHog, Metabase…). */
+  baseUrl?: string;
+  /** The credential's non-secret metadata, such as HubSpot's `portalId`. */
+  metadata?: Record<string, unknown>;
 }
 
 export function principalKey(principal: Principal): string {

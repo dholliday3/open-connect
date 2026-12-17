@@ -174,7 +174,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 - **API key or basic auth:** the key is entered through a form route (or set by an admin through the API), checked against the catalog's `credentials` pattern if there is one, then stored encrypted.
 - **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop.
-- **JWT** (Snowflake key pair, Google service accounts): open-connect signs the assertion with the stored private key and exchanges it.
+- **JWT** (Snowflake key pair, Google service accounts): open-connect signs the JWT with the private key from config (never stored) and, for Google, exchanges it. See §5.
 
 ## 5. Special providers
 
@@ -240,8 +240,67 @@ tools: {
 - The manual checks in PLAN.md M7 (a real sync and install on a test Slack workspace, a real narrowed GitHub token) are still to do.
 
 **Google**
-- **User OAuth:** each tool asks only for the scopes its methods need. Google's discovery documents list the scopes per method.
-- **Service account:** for app-wide access, with optional domain-wide delegation.
+- **User OAuth** (`google`, `google-drive`, `google-calendar` and the other catalog entries that sign in at `accounts.google.com`):
+  - Each tool declares the scopes its methods need; Google's discovery documents list them per method. Consent asks for the union of the enabled tools' scopes, as for any OAuth provider.
+  - A tool whose scope the credential lacks gets `missing_scope`, with a connect link that asks for the union again.
+  - The authorize URL always carries `include_granted_scopes=true` and `access_type=offline`. Google's "Using OAuth 2.0 for Web Server Applications": with the first, "the new access token will also cover any scopes to which the user previously granted the application access"; with the second, a refresh token comes back only on the first authorization.
+  - So `prompt=consent` goes in only when open-connect holds no refresh token for that principal. With one, the person sees Google's screen for the new scopes only.
+  - If Google answers that incremental consent without a refresh token, open-connect refreshes the one it holds at once. The same page says a refresh token "for the combined authorization" gives access tokens for the whole combined grant. If that new token covers the scopes just asked for, it is the same Google account and both are kept. If not, the person picked another Google account: the old refresh token is dropped, so one credential never mixes two accounts, and the next connect asks with `prompt=consent`.
+  - Not built: narrowing a user token to one tool's scopes on refresh. `narrowTokens` in the connection type is not read yet.
+- **Service account** (`google-service-account`): nothing to connect. The key stays in config; open-connect signs and exchanges an assertion per token request.
+  ```ts
+  workspace: {
+    provider: "google-service-account",
+    privateKey: process.env.GOOGLE_SA_PRIVATE_KEY,             // PEM; literal "\n" is fine
+    connectionConfig: {
+      serviceAccountEmailAddress: "agent@acme-prod.iam.gserviceaccount.com",
+      delegatedAccessEmailAddress: "admin@acme.com",           // optional: who `app` and `bot` tools act as
+    },
+    impersonate: (principal) => emailOf(principal),            // domain-wide delegation for `user` tools; null refuses
+  }
+  ```
+  - The assertion follows Google's "Using OAuth 2.0 for Server to Server Applications": RS256, signed with `node:crypto`; `iss` the service account; `aud`, `grant_type` and the token URL from the catalog entry; `scope` exactly the tool's scopes, never the union; `exp` at most 1 hour after `iat` (the page's maximum, and the catalog's `expires_in_ms`).
+  - `sub` is the impersonated user: for a `user` or `agent` principal, the email `impersonate` returns. No function, or no email, is a `not_granted` refusal before any call to Google. An `app` or `bot` tool acts as `delegatedAccessEmailAddress`, or as the service account itself when that is unset.
+  - Tools on a service-account connection must declare scopes (checked at startup). Google refuses a scope a Workspace admin hasn't delegated with `unauthorized_client`, which becomes `provider_error`.
+  - Tokens are cached in memory per connection, principal, subject and scope set, and reused until half their lifetime is gone (design §4's default). Nothing is written to the database. `listTools` lists a `user` tool only when `impersonate` maps the principal; it calls no provider, so an undelegated scope shows up at `token()`.
+  - An unreadable or non-RSA key, or a bad service-account address, is a `config_error` at startup that never repeats the key.
+
+**Snowflake key pair** (`snowflake-jwt`)
+```ts
+snowflake: {
+  provider: "snowflake-jwt",
+  privateKey: process.env.SNOWFLAKE_PRIVATE_KEY,   // PKCS#8 PEM, RSA
+  connectionConfig: { subdomain: "myorg-myaccount", accountIdentifier: "myorg-myaccount", userName: "svc_agent" },
+}
+```
+- Per Snowflake's "Authenticating to the server" (SQL API): `iss` is `ACCOUNT.USER.SHA256:<fingerprint>`, `sub` is `ACCOUNT.USER`, both uppercase; the fingerprint is the base64 SHA-256 of the DER public key; the JWT "is valid for at most one hour", so open-connect signs it for one hour (also the catalog's `expires_in_ms`).
+- The JWT itself is the token. The catalog's headers add `X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`.
+- Account identifiers: uppercased, `https://` and `.snowflakecomputing.com` stripped. The docs say to turn periods into hyphens and to drop a locator's region, but `a.b` can be either `org.account` or `locator.region`, so an identifier with a period is refused at startup: write `MYORG-MYACCOUNT`, or the locator alone.
+- The key is the app's, so tools on this connection use `token: "app"` or `"bot"` and declare no scopes (checked at startup). Cached like the service-account tokens.
+
+**HubSpot**
+- The catalog points to `hubspotPostConnection`, which records the hub id as `portalId`. After the code exchange open-connect reads `hub_id` from the token response (HubSpot added it on 18 August 2025, and its 2026-03 token docs show it). If it is missing it asks `POST {token_url}/introspect` (HubSpot's token introspection, client id and secret in the form body).
+- No hub id means the connect fails with `provider_error` and nothing is stored, so a tool never runs without one.
+- `portalId` lives in the credential's metadata (not secret). `token()` returns it in `metadata`, and `connections.list` shows it.
+- HubSpot lists granted scopes as a `scopes` array, which open-connect reads when there is no `scope` string.
+
+**API-key providers**
+| Provider | Catalog | Credential | Base URL |
+|---|---|---|---|
+| PostHog | `posthog`, API_KEY, `phx_` pattern | Bearer | `https://{us,us.i,eu,eu.i}.posthog.com`; self-hosted: `overrides: { proxy: { base_url: "https://posthog.acme.com" } }` |
+| Metabase | `metabase`, API_KEY, `mb_` pattern | `x-api-key` | `https://{connectionConfig.hostname}`; no hostname fails closed |
+| ClickHouse Cloud | `clickhouse`, BASIC | key id and secret as Basic | `https://api.clickhouse.cloud` |
+| GrowthBook | not in the catalog: `providers/extra.ts` | Bearer | `https://api.growthbook.io/api`; self-hosted: `connectionConfig.apiHost` |
+| Sybill | not in the catalog: `providers/extra.ts` | Bearer, `sk_live_` pattern | `https://api.sybill.ai` |
+| Ramp | `ramp`, OAUTH2 | OAuth, client in a Basic header | `https://api.ramp.com` |
+
+- Keys come in through the connect form (or `saveCredentials`) and are sealed like any credential. A `user` tool uses the principal's own key; an `app` or `bot` tool uses the one an admin connected for `app:app`.
+- `token()` returns `baseUrl`, the catalog's base URL with this connection's host filled in. A host must be https (plain http only for `localhost`), and a missing one is a `config_error`, so `token()` refuses with `unavailable` and `connectUrl` throws.
+- An override of `proxy.base_url` keeps the catalog's proxy headers.
+- GrowthBook and Sybill specs follow their API docs (docs.growthbook.io/api/introduction; api.sybill.ai/docs/authentication). The pinned catalog's own entry wins once it has one.
+- Sybill keys carry their own scopes (`ingest`, `read`, `ask_sybill`) that open-connect can't see, so tools on API-key connections declare no scopes.
+
+**Never run against the real providers.** Every M9 flow is tested only against `testing/fake-provider`: Google's consent and JWT bearer grant, Snowflake's JWT checks (a verifier written from Snowflake's docs, not Snowflake), HubSpot's token and introspection answers, and each API-key header. The manual checks in PLAN.md M9 are still to do.
 
 ## 6. Library API
 
@@ -259,7 +318,7 @@ const connect = openConnect({
   groups: async (principal) => lookUpGroups(principal),
 });
 
-connect.token({ connection, principal, tool })   // → { token, expiresAt } or throws a Refusal
+connect.token({ connection, principal, tool })   // → { token, expiresAt, headers, baseUrl, metadata } or throws a Refusal
                                                  //   refusalLinks: false leaves the connect link out of refusals
 connect.listTools(principal)                     // → tools that pass both checks
 connect.connectUrl({ connection, principal, returnTo })

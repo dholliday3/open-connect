@@ -157,6 +157,8 @@ Also:
 
 *Done when:* each provider has a test against the fake provider or a recorded response, plus a manual check when we have an account.
 
+*Built (M9):* tests in `packages/core/test/google.test.ts`, `signed.test.ts`, `hubspot.test.ts` and `api-keys.test.ts`, all against the fake provider. GrowthBook and Sybill aren't in the pinned catalog, so their specs live in `packages/core/src/providers/extra.ts`. No manual check yet: no account for any of them.
+
 **Total:** roughly 5 to 6 weeks of focused work. The estimates are guesses, to be replaced with measured times as milestones land.
 
 ## 5. Provider order

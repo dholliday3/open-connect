@@ -1,0 +1,91 @@
+import {
+  CLIENT_ID,
+  CLIENT_SECRET,
+  type FakeProvider,
+  type Quirks,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
+import { afterEach, describe, expect, it } from "vitest";
+import { Refusal } from "../src/errors.js";
+import { type OpenConnect, openConnect } from "../src/open-connect.js";
+import { memoryStorage } from "../src/storage.js";
+import { alice, key } from "./helpers.js";
+
+const CONTACTS = "crm.objects.contacts.read";
+// The hub id in HubSpot's own example token response ("Manage OAuth tokens", API version 2026-03).
+const HUB_ID = 1234567;
+
+let fake: FakeProvider | undefined;
+afterEach(async () => {
+  await fake?.close();
+  fake = undefined;
+});
+
+async function setup(quirks: Partial<Quirks>): Promise<OpenConnect> {
+  fake = await startFakeProvider(quirks);
+  return openConnect({
+    storage: memoryStorage(),
+    encryptionKeys: { current: "k1", keys: { k1: key() } },
+    baseUrl: "https://app.example.com/connect",
+    connections: {
+      hubspot: {
+        provider: "hubspot",
+        clientId: CLIENT_ID,
+        clientSecret: CLIENT_SECRET,
+        overrides: { authorization_url: `${fake.url}/authorize`, token_url: `${fake.url}/token` },
+      },
+    },
+    tools: {
+      "hubspot.contacts.read": {
+        connection: "hubspot",
+        scopes: [CONTACTS],
+        token: "user",
+        capability: "crm:read",
+      },
+    },
+    grants: { "crm:read": ["user:alice"] },
+  });
+}
+
+async function connectAlice(connect: OpenConnect) {
+  const link = await connect.connectUrl({ connection: "hubspot", principal: alice });
+  const begun = await connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+  if (begun.kind !== "redirect") throw new Error("expected a redirect");
+  const callback = new URL(await fake!.approve(begun.url));
+  return connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+}
+
+describe("HubSpot portalId hook", () => {
+  it("refuses the connect when HubSpot doesn't say which hub was connected, and stores nothing", async () => {
+    const connect = await setup({});
+    const error = (await connectAlice(connect).catch((e: unknown) => e)) as Refusal;
+    expect(error).toBeInstanceOf(Refusal);
+    expect(error.code).toBe("provider_error");
+    expect(error.message).toMatch(/hub id/);
+    expect(await connect.connections.list({ principal: alice })).toEqual([]);
+  });
+
+  it("keeps hub_id from the token response as portalId, and the scopes HubSpot listed", async () => {
+    const connect = await setup({ hubId: HUB_ID });
+    await connectAlice(connect);
+    expect(fake!.calls.introspect).toBe(0);
+    const [info] = await connect.connections.list({ principal: alice });
+    expect(info?.metadata.portalId).toBe(HUB_ID);
+    expect(info?.scopes).toEqual([CONTACTS]);
+    const result = await connect.token({
+      connection: "hubspot",
+      principal: alice,
+      tool: "hubspot.contacts.read",
+    });
+    expect(result.metadata?.portalId).toBe(HUB_ID);
+    expect(result.baseUrl).toBe("https://api.hubapi.com");
+  });
+
+  it("asks the token introspection endpoint when the token response has no hub_id", async () => {
+    const connect = await setup({ hubId: HUB_ID, hubIdOnlyByIntrospection: true });
+    await connectAlice(connect);
+    expect(fake!.calls.introspect).toBe(1);
+    const [info] = await connect.connections.list({ principal: alice });
+    expect(info?.metadata).toEqual({ portalId: HUB_ID });
+  });
+});

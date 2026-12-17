@@ -204,7 +204,11 @@ export function parseTokenResponse(
   if (!accessToken) return null;
   const { metadata, secretMetadata } = readMetadata(provider, body);
   const refreshToken = asString(readPath(source, provider.token_response?.refresh_token ?? "refresh_token"));
-  const scopes = splitScopes(source.scope ?? body.scope, provider.scope_separator);
+  // HubSpot reports a `scopes` array instead of a `scope` string.
+  const listed = source.scopes ?? body.scopes;
+  const scopes =
+    splitScopes(source.scope ?? body.scope, provider.scope_separator) ??
+    (Array.isArray(listed) && listed.every((item) => typeof item === "string") ? listed : undefined);
   return {
     accessToken,
     expiresAt: expiryFrom(provider, source, now),
