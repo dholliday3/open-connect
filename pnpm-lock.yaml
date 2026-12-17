@@ -26,6 +26,12 @@ importers:
       '@nangohq/providers':
         specifier: 0.72.10
         version: 0.72.10
+    devDependencies:
+      '@open-connect/fake-provider':
+        specifier: workspace:*
+        version: link:../../testing/fake-provider
+
+  testing/fake-provider: {}
 
 packages:
 

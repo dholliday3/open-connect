@@ -1,0 +1,196 @@
+import { CLIENT_ID, CLIENT_SECRET } from "@open-connect/fake-provider";
+import { afterEach, describe, expect, it } from "vitest";
+import { Keyring } from "../src/crypto.js";
+import { createEngine } from "../src/engine.js";
+import { Refusal } from "../src/errors.js";
+import { memoryStorage } from "../src/storage.js";
+import { APP_PRINCIPAL } from "../src/types.js";
+import { alice, bob, fakeOverrides, type Harness, harness, key } from "./helpers.js";
+
+let h: Harness | undefined;
+afterEach(async () => {
+  await h?.fake.close();
+  h = undefined;
+});
+
+describe("encryption keys", () => {
+  it("decrypts under an old key after a new one becomes current", () => {
+    const k1 = key();
+    const old = new Keyring({ current: "k1", keys: { k1 } });
+    const sealed = old.seal("secret", "row-1");
+    const rotated = new Keyring({ current: "k2", keys: { k1, k2: key() } });
+    expect(rotated.open(sealed, "row-1")).toBe("secret");
+    expect(rotated.seal("secret", "row-1").keyId).toBe("k2");
+    expect(() => new Keyring({ current: "k2", keys: { k2: key() } }).open(sealed, "row-1")).toThrow(
+      /key "k1", which isn't configured/,
+    );
+  });
+});
+
+describe("API keys and basic auth", () => {
+  const engine = () =>
+    createEngine({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: {
+        posthog: { provider: "posthog", connectionConfig: { subdomain: "us" } },
+        bamboohr: { provider: "bamboohr-basic", connectionConfig: { subdomain: "acme" } },
+      },
+    });
+
+  it("checks an API key against the catalog pattern and builds the provider's header", async () => {
+    const e = engine();
+    await expect(
+      e.saveCredentials({ connection: "posthog", principal: alice, credentials: { apiKey: "not-a-key" } }),
+    ).rejects.toThrow(/API Key doesn't look right/);
+    await e.saveCredentials({
+      connection: "posthog",
+      principal: alice,
+      credentials: { apiKey: "phx_abc123" },
+    });
+    const result = await e.access("posthog", alice);
+    expect(result.token).toBe("phx_abc123");
+    expect(result.headers.authorization).toBe("Bearer phx_abc123");
+  });
+
+  it("fills a hidden basic-auth field from the catalog and returns a Basic header", async () => {
+    const e = engine();
+    const key40 = "59d783083fb25565aba21744e6bba90de8634de0";
+    await e.saveCredentials({ connection: "bamboohr", principal: alice, credentials: { username: key40 } });
+    const result = await e.access("bamboohr", alice);
+    expect(result.headers.authorization).toBe(`Basic ${Buffer.from(`${key40}:x`).toString("base64")}`);
+  });
+
+  it("takes credentials through a single-use form session", async () => {
+    const e = engine();
+    const link = await e.connectUrl({ connection: "posthog", principal: alice });
+    const begun = await e.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "form") throw new Error("expected a form");
+    expect(begun.fields.map((f) => f.name)).toEqual(["apiKey"]);
+    await expect(e.submitForm(begun.formToken, { apiKey: "wrong" })).rejects.toThrow(/doesn't look right/);
+    await e.submitForm(begun.formToken, { apiKey: "phx_abc123" });
+    await expect(e.submitForm(begun.formToken, { apiKey: "phx_abc123" })).rejects.toThrow(/already sent/);
+  });
+});
+
+describe("client credentials", () => {
+  it("fetches a token for the app and fetches again when it is about to expire", async () => {
+    h = await harness({}, {});
+    const engine = createEngine({
+      ...h.engine.options,
+      connections: {
+        service: {
+          provider: "linear",
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+          scopes: ["read"],
+          overrides: { ...fakeOverrides(h.fake), auth_mode: "OAUTH2_CC" },
+        },
+      },
+    });
+    const first = await engine.access("service", alice);
+    expect(first.row.principal).toEqual(APP_PRINCIPAL);
+    await engine.access("service", alice);
+    expect(h.fake.calls.client_credentials).toBe(1);
+    h.clock.now = first.expiresAt! - 1;
+    await engine.access("service", alice);
+    expect(h.fake.calls.client_credentials).toBe(2);
+  });
+});
+
+describe("disconnect", () => {
+  it("revokes at the provider, then deletes the credential", async () => {
+    h = await harness();
+    await h.connect();
+    const { token } = await h.engine.access("linear", alice);
+    expect(await h.engine.disconnect("linear", alice)).toEqual({ deleted: true, revokedAtProvider: true });
+    expect(h.fake.refreshTokens.size).toBe(0);
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+    expect(token).toBeTruthy();
+  });
+});
+
+describe("credential locks", () => {
+  it("doesn't let a refresh in flight bring back a disconnected credential", async () => {
+    h = await harness();
+    await h.connect();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = createEngine({
+      ...h.engine.options,
+      fetch: async (url, init) => {
+        if (String(init?.body).includes("grant_type=refresh_token")) await gate;
+        return fetch(url, init);
+      },
+    });
+    const { expiresAt } = await engine.access("linear", alice);
+    h.clock.now = expiresAt! + 1;
+    const refreshing = engine.access("linear", alice);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const disconnecting = engine.disconnect("linear", alice);
+    release();
+    await refreshing;
+    await disconnecting;
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+  });
+});
+
+describe("connect links", () => {
+  it("refuses a link opened by someone other than the principal it names", async () => {
+    h = await harness();
+    const link = await h.engine.connectUrl({ connection: "linear", principal: alice });
+    const session = new URL(link).searchParams.get("session")!;
+    await expect(h.engine.beginConnect(session, { principal: bob })).rejects.toThrow(/made for someone else/);
+  });
+});
+
+describe("redaction", () => {
+  it("never puts secrets from a failed provider call into the refusal or the audit log", async () => {
+    h = await harness({ failRefresh: true, errorBodyEcho: "SECRET-IN-BODY" });
+    await h.connect();
+    const [refreshToken] = [...h.fake.refreshTokens.keys()];
+    const { expiresAt } = await h.engine.access("linear", alice);
+    h.clock.now = expiresAt! + 1;
+    const refused = (await h.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+    expect(refused).toBeInstanceOf(Refusal);
+    const visible = JSON.stringify([
+      refused.message,
+      refused.toJSON(),
+      String(refused.stack),
+      await h.storage.listAudit(),
+    ]);
+    for (const secret of ["SECRET-IN-BODY", CLIENT_SECRET, refreshToken!])
+      expect(visible).not.toContain(secret);
+  });
+
+  it("never puts the code, verifier or client secret from a failed exchange into the refusal", async () => {
+    h = await harness({ errorBodyEcho: "SECRET-IN-BODY" });
+    const engine = createEngine({
+      ...h.engine.options,
+      connections: {
+        linear: {
+          provider: "linear",
+          clientId: CLIENT_ID,
+          clientSecret: "wrong-secret",
+          overrides: fakeOverrides(h.fake),
+        },
+      },
+    });
+    const link = await engine.connectUrl({ connection: "linear", principal: alice });
+    const begun = await engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const callback = new URL(await h.fake.approve(begun.url));
+    const refused = (await engine
+      .finishConnect(callback.searchParams, begun.browserNonce)
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("provider_error");
+    expect(refused.providerStatus).toBe(401);
+    const visible = JSON.stringify([refused.message, refused.toJSON(), await h.storage.listAudit()]);
+    for (const secret of ["SECRET-IN-BODY", "wrong-secret", callback.searchParams.get("code")!]) {
+      expect(visible).not.toContain(secret);
+    }
+  });
+});

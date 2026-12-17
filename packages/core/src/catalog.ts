@@ -87,6 +87,8 @@ export interface ProviderSpec {
   mcp_endpoint?: string;
   mcp_server_url?: string;
   post_connection_script?: string;
+  /** open-connect's own field, set through overrides: an RFC 7009 revocation endpoint. */
+  revoke_url?: string;
 }
 
 export type ProviderOverrides = Partial<ProviderSpec>;
@@ -101,6 +103,7 @@ const URL_FIELDS = [
   "refresh_url",
   "registration_url",
   "mcp_server_url",
+  "revoke_url",
 ] as const;
 
 /** The pinned provider catalog, read as data. */
