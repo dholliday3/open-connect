@@ -1,0 +1,217 @@
+import { OpenConnectError } from "@open-connect/core";
+import type { Pool, PoolClient } from "pg";
+import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
+
+/** Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema. */
+export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
+  {
+    version: 1,
+    name: "initial",
+    sql: `
+      CREATE TABLE $schema.credentials (
+        id text PRIMARY KEY,
+        connection text NOT NULL,
+        principal_type text NOT NULL CHECK (principal_type IN ('user', 'agent', 'app')),
+        principal_id text NOT NULL,
+        provider text NOT NULL,
+        status text NOT NULL CHECK (status IN ('active', 'revoked')),
+        scopes text[] NOT NULL,
+        metadata jsonb NOT NULL,
+        ciphertext text NOT NULL,
+        key_id text NOT NULL,
+        expires_at timestamptz,
+        created_at timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL,
+        refreshed_at timestamptz,
+        UNIQUE (connection, principal_type, principal_id)
+      );
+      CREATE INDEX credentials_principal ON $schema.credentials (principal_type, principal_id);
+      CREATE INDEX credentials_key_id ON $schema.credentials (key_id);
+
+      CREATE TABLE $schema.flows (
+        id text PRIMARY KEY,
+        kind text NOT NULL,
+        connection text NOT NULL,
+        principal_type text NOT NULL,
+        principal_id text NOT NULL,
+        expires_at timestamptz NOT NULL,
+        data jsonb NOT NULL
+      );
+      CREATE INDEX flows_expires_at ON $schema.flows (expires_at);
+
+      CREATE TABLE $schema.client_registrations (
+        connection text NOT NULL,
+        issuer text NOT NULL,
+        client_id text NOT NULL,
+        ciphertext text,
+        key_id text,
+        created_at timestamptz NOT NULL,
+        PRIMARY KEY (connection, issuer)
+      );
+
+      CREATE TABLE $schema.audit_events (
+        id bigserial PRIMARY KEY,
+        at timestamptz NOT NULL,
+        action text NOT NULL,
+        decision text NOT NULL,
+        connection text,
+        principal_type text,
+        principal_id text,
+        tool text,
+        code text,
+        caller text
+      );
+      CREATE INDEX audit_events_at ON $schema.audit_events (at DESC);
+    `,
+  },
+];
+
+/** A fixed key for the migration lock, so two processes never migrate at once. */
+const MIGRATION_LOCK = "open-connect migrate";
+
+/** A role name as SQL: PUBLIC for grantee 0, else the quoted role name. */
+const ROLE_SQL = `CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END`;
+
+/**
+ * Every grant in the schema to a role other than the owner: on the schema itself, and on its
+ * tables, columns and sequences. PUBLIC shows as grantee 0.
+ */
+async function foreignGrants(client: PoolClient, schemaName: string) {
+  const { rows } = await client.query<{
+    kind: "SCHEMA" | "TABLE" | "SEQUENCE";
+    target: string;
+    role: string;
+  }>(
+    `SELECT 'SCHEMA' AS kind, quote_ident(n.nspname) AS target, ${ROLE_SQL} AS role
+       FROM pg_namespace n, aclexplode(n.nspacl) a
+      WHERE n.nspname = $1 AND a.grantee <> n.nspowner
+     UNION
+     SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END,
+            quote_ident(n.nspname) || '.' || quote_ident(c.relname), ${ROLE_SQL}
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') AND a.grantee <> c.relowner
+     UNION
+     -- Column grants: REVOKE ALL on the table also revokes them.
+     SELECT 'TABLE', quote_ident(n.nspname) || '.' || quote_ident(c.relname), ${ROLE_SQL}
+       FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace,
+            aclexplode(t.attacl) a
+      WHERE n.nspname = $1 AND t.attnum > 0 AND a.grantee <> c.relowner`,
+    [schemaName],
+  );
+  return rows;
+}
+
+/**
+ * Closes the schema to every role but its owner. Postgres gives PUBLIC nothing on a new schema or
+ * table, but default privileges (ALTER DEFAULT PRIVILEGES) or an earlier GRANT can, and
+ * CREATE SCHEMA IF NOT EXISTS keeps whatever an existing schema had. So every migrate revokes each
+ * grant it finds, then checks again and fails if any is left.
+ */
+async function closeSchema(client: PoolClient, schemaName: string, schema: string): Promise<void> {
+  const { rows: owners } = await client.query<{ foreign: string | null }>(
+    `SELECT string_agg(DISTINCT pg_get_userbyid(owner), ', ') AS foreign FROM (
+       SELECT nspowner AS owner FROM pg_namespace WHERE nspname = $1
+       UNION ALL SELECT relowner FROM pg_class WHERE relnamespace = to_regnamespace($2)
+       UNION ALL SELECT proowner FROM pg_proc WHERE pronamespace = to_regnamespace($2)
+       UNION ALL SELECT typowner FROM pg_type WHERE typnamespace = to_regnamespace($2)
+       UNION ALL SELECT oprowner FROM pg_operator WHERE oprnamespace = to_regnamespace($2)
+       UNION ALL SELECT collowner FROM pg_collation WHERE collnamespace = to_regnamespace($2)
+       UNION ALL SELECT conowner FROM pg_conversion WHERE connamespace = to_regnamespace($2)
+       UNION ALL SELECT opcowner FROM pg_opclass WHERE opcnamespace = to_regnamespace($2)
+       UNION ALL SELECT opfowner FROM pg_opfamily WHERE opfnamespace = to_regnamespace($2)
+       UNION ALL SELECT stxowner FROM pg_statistic_ext WHERE stxnamespace = to_regnamespace($2)
+       UNION ALL SELECT cfgowner FROM pg_ts_config WHERE cfgnamespace = to_regnamespace($2)
+       UNION ALL SELECT dictowner FROM pg_ts_dict WHERE dictnamespace = to_regnamespace($2)
+     ) o WHERE owner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)`,
+    [schemaName, schema],
+  );
+  if (owners[0]?.foreign) {
+    throw new OpenConnectError(
+      "config_error",
+      `Schema ${schemaName} has objects owned by ${owners[0].foreign}. Run migrate as the role that owns the schema, or use an empty schema.`,
+    );
+  }
+  for (const grant of await foreignGrants(client, schemaName)) {
+    const target = grant.kind === "SCHEMA" ? schema : grant.target;
+    await client.query(`REVOKE ALL ON ${grant.kind} ${target} FROM ${grant.role} CASCADE`);
+  }
+  const left = await foreignGrants(client, schemaName);
+  if (left.length > 0) {
+    const roles = [...new Set(left.map((grant) => grant.role))].join(", ");
+    throw new OpenConnectError(
+      "config_error",
+      `Couldn't revoke access to schema ${schemaName} from ${roles}. A role that granted it must revoke it.`,
+    );
+  }
+}
+
+/**
+ * Creates the schema if needed, applies pending migrations, each in its own transaction, and
+ * closes the schema to every other role. Run it as the role open-connect will use: that role owns
+ * the tables. Superusers, members of that role and roles with pg_read_all_data can still read
+ * them (as ciphertext); Postgres offers no way to stop that.
+ */
+export async function migrate(pool: Pool, options: { schema?: string } = {}): Promise<number[]> {
+  const schemaName = options.schema ?? DEFAULT_SCHEMA;
+  const schema = quoteSchema(schemaName);
+  const client = await pool.connect();
+  const applied: number[] = [];
+  let unlocked = false;
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
+    try {
+      await client.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS ${schema}.schema_migrations (version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`,
+      );
+      const done = new Set(
+        (
+          await client.query<{ version: string }>(
+            `SELECT version::text AS version FROM ${schema}.schema_migrations`,
+          )
+        ).rows.map((row) => Number(row.version)),
+      );
+      for (const migration of MIGRATIONS) {
+        if (done.has(migration.version)) continue;
+        await inTransaction(client, async () => {
+          await client.query(migration.sql.replaceAll("$schema", schema));
+          await client.query(`INSERT INTO ${schema}.schema_migrations (version, name) VALUES ($1, $2)`, [
+            migration.version,
+            migration.name,
+          ]);
+          // Close it before COMMIT, so default privileges never open a new table even for a moment.
+          await closeSchema(client, schemaName, schema);
+        });
+        applied.push(migration.version);
+      }
+      await inTransaction(client, () => closeSchema(client, schemaName, schema));
+    } finally {
+      try {
+        const result = await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))::text AS ok", [
+          MIGRATION_LOCK,
+        ]);
+        unlocked = result.rows[0]?.ok === "true";
+      } catch {
+        // Keep the migration's own error; the client is destroyed below, which drops the lock.
+      }
+    }
+  } finally {
+    client.release(!unlocked);
+  }
+  return applied;
+}
+
+async function inTransaction(client: PoolClient, fn: () => Promise<void>): Promise<void> {
+  await client.query("BEGIN");
+  try {
+    await fn();
+    await client.query("COMMIT");
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // Keep the original error. A client that can't roll back is destroyed by the caller.
+    }
+    throw error;
+  }
+}

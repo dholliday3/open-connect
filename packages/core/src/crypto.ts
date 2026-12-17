@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OpenConnectError } from "./errors.js";
-import type { EncryptionKeys, KeyMaterial } from "./types.js";
+import { type EncryptionKeys, type KeyMaterial, type Principal, principalKey } from "./types.js";
 
 const VERSION = "v1";
 const IV_BYTES = 12;
@@ -92,4 +92,14 @@ export function safeEqual(a: string, b: string): boolean {
 
 export function pkceChallenge(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
+}
+
+/** Associated data that ties a credential's ciphertext to its row, so a copied row fails to decrypt. */
+export function credentialAad(connection: string, principal: Principal): string {
+  return `credential\u0000${connection}\u0000${principalKey(principal)}`;
+}
+
+/** Associated data for an MCP client registration's ciphertext. */
+export function registrationAad(connection: string, issuer: string): string {
+  return `registration\u0000${connection}\u0000${issuer}`;
 }

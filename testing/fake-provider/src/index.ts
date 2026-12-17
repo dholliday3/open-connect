@@ -30,6 +30,8 @@ export interface Quirks {
   grantOnly?: string[];
   /** Leave `scope` out of token responses, as many providers do. */
   omitScope?: boolean;
+  /** Wait this long before answering the token endpoint, so concurrent callers overlap. */
+  tokenDelayMs?: number;
 }
 
 export const CLIENT_ID = "fake-client-id";
@@ -220,7 +222,10 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
         response.writeHead(302, { location: redirect.toString() });
         return response.end();
       }
-      if (request.method === "POST" && url.pathname === "/token") return handleToken(request, response);
+      if (request.method === "POST" && url.pathname === "/token") {
+        if (q.tokenDelayMs) await new Promise((resolve) => setTimeout(resolve, q.tokenDelayMs));
+        return handleToken(request, response);
+      }
       if (request.method === "POST" && url.pathname === "/revoke") {
         calls.revoke++;
         const params = Object.fromEntries(new URLSearchParams(await readBody(request)));
