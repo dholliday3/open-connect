@@ -81,7 +81,7 @@ import { postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import { access } from "../../config/access.js";
 
-const agentUrl = process.env.AGENT_URL!; // for example https://dwight.servicepro.co
+const agentUrl = process.env.AGENT_URL!; // for example https://agent.example.com
 
 // The origin eve builds its sign-in callback on (see step 2).
 const eveOrigin =

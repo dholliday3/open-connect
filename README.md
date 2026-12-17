@@ -100,3 +100,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
 
 Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, pre-registered (`static`) MCP clients, and narrowing a Google user token to one tool's scopes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

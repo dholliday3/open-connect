@@ -2,7 +2,7 @@
 
 What gets built, in what order, and how each step is proven. For how it works and why, read [docs/design.md](docs/design.md).
 
-Started 2026-12-16, from the Connie design note (`eve-internal-agent/docs/design/scopes-in-code.md`) and a survey of Nango, Arcade, Composio, Auth0 Token Vault and Vercel Connect.
+Started 2026-12-16, from an internal design note on scopes in code and a survey of Nango, Arcade, Composio, Auth0 Token Vault and Vercel Connect.
 
 ## 1. Goal
 
@@ -13,7 +13,7 @@ A TypeScript library that any agent or app imports to connect to third-party too
 
 The same engine also runs as a standalone service.
 
-**First adopter:** Dwight (ServicePro `apps/dwight`, an eve agent), which today keeps its tokens in env vars and its access list in `config/access.ts`.
+**First adopter:** Dwight, an eve agent that today keeps its tokens in env vars and its access list in `config/access.ts`.
 
 ## 2. Scope
 
