@@ -1,4 +1,10 @@
-import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  type FakeProvider,
+  type Quirks,
+  startFakeMcpServer,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
@@ -399,6 +405,34 @@ describe("connecting through the routes", () => {
       .catch((e) => e);
     expect(refused).toBeInstanceOf(Refusal);
     expect(refused.code).toBe("not_connected");
+  });
+
+  it("connects an MCP server found by discovery and registration, and hands out its token", async () => {
+    const mcp = await startFakeMcpServer();
+    try {
+      const s = await setup(
+        {},
+        {
+          connections: { mcp: { provider: "linear-mcp", overrides: { mcp_server_url: mcp.serverUrl } } },
+          tools: { "mcp.read": { connection: "mcp", token: "user", capability: "mcp:read" } },
+          grants: { "mcp:read": ["user:alice"] },
+        },
+      );
+      const browser = new Browser();
+      const start = await browser.open(s.oc.handler, await link(s.oc, alice, "mcp"));
+      const authorize = new URL(await providerUrl(start));
+      expect(authorize.origin).toBe(mcp.url);
+      const response = await browser.fetch(s.oc.handler, await mcp.approve(authorize.toString()));
+      expect(response.status).toBe(303);
+      expect(response.headers.get("location")).toBe(`${RETURN}?connected=mcp`);
+
+      const { token, headers } = await s.oc.token({ connection: "mcp", principal: alice, tool: "mcp.read" });
+      expect((await fetch(mcp.serverUrl, { headers })).status).toBe(200);
+      expect(headers.authorization).toBe(`Bearer ${token}`);
+      expect(mcp.calls.register).toBe(1);
+    } finally {
+      await mcp.close();
+    }
   });
 
   it("keeps a connect that worked when the audit write after it fails", async () => {

@@ -14,6 +14,7 @@
     "dist"
   ],
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@nangohq/providers": "0.72.10"
   },
   "devDependencies": {

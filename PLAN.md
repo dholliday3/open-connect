@@ -113,6 +113,7 @@ Also:
 
 ### M5. MCP OAuth (about 3 days)
 - Discovery, dynamic client registration and CIMD through the MCP SDK's client auth, with registrations stored.
+- Connections use the catalog's MCP entries (`linear-mcp`, `notion-mcp`, `mcp-generic`); CIMD needs the app's `clientMetadataUrl`. Pre-registered (`static`) MCP clients wait for a provider that needs them.
 
 *Done when:*
 - A fake MCP authorization server completes discovery, registration and consent.

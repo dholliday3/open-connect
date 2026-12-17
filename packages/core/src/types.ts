@@ -48,6 +48,11 @@ export interface ConnectionDefinition {
   slackAppId?: string;
   /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */
   narrowTokens?: boolean;
+  /**
+   * MCP: the https URL where this app serves its OAuth client ID metadata document. Used as the
+   * client id when the server takes such documents; otherwise open-connect registers a client itself.
+   */
+  clientMetadataUrl?: string;
 }
 
 export type KeyMaterial = string | Uint8Array;

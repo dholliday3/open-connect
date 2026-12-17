@@ -96,7 +96,48 @@ Vendors' MCP servers use OAuth 2.1 with discovery:
 - client registration, either dynamic (DCR) or by a client ID metadata document (CIMD);
 - PKCE.
 
-The MCP SDK's client auth does that discovery and registration. open-connect stores the client registration and the tokens through the same storage, so an MCP connection looks like any other connection to `token()`.
+The MCP SDK's client auth (`@modelcontextprotocol/sdk/client/auth.js`) does that discovery and registration. open-connect stores the client registration and the tokens through the same storage, so an MCP connection looks like any other connection to `token()`.
+
+**Config.** An MCP connection names a catalog entry whose auth mode is `MCP_OAUTH2` or `MCP_OAUTH2_GENERIC`. It needs no client id: open-connect registers one.
+
+```ts
+connections: {
+  linear: { provider: "linear-mcp" },
+  notion: { provider: "notion-mcp" },
+  // A server the catalog doesn't list:
+  internal: { provider: "mcp-generic", connectionConfig: { mcp_server_url: "https://mcp.example.com/mcp" } },
+  // A server that takes client ID metadata documents; the app serves the document at this URL:
+  jira: { provider: "atlassian-mcp", clientMetadataUrl: "https://app.example.com/oauth/client.json" },
+}
+```
+
+**Connect.** When the person presses Continue:
+1. **Server URL:** the catalog's `mcp_server_url`, or else `proxy.base_url` joined with `mcp_endpoint`. `overrides.mcp_server_url` replaces it.
+2. **Protected-resource metadata** (RFC 9728) for that URL. It must exist, its `resource` must cover the server URL, and it must name an authorization server.
+3. **Authorization-server metadata** (RFC 8414, or OpenID discovery). Its `issuer` must match the URL it was found at, it must list PKCE `S256`, and every endpoint must be https (plain http only on localhost).
+4. **The client,** per connection and issuer:
+   - a client ID metadata document, when the connection sets `clientMetadataUrl` and the server says it takes them;
+   - else the stored registration, while it still names this app's callback and its secret hasn't expired;
+   - else a new dynamic registration (`client_secret_basic` when the server allows it), stored in `client_registrations` with the whole client information sealed.
+   - A catalog entry with `client_registration: "static"` needs a client registered ahead of time; open-connect refuses it with a `config_error` for now.
+5. **Authorize** with PKCE S256 and the RFC 8707 `resource` (the metadata's `resource`, verbatim). The scopes are the enabled tools' scopes; when there are none, the ones the protected-resource metadata lists.
+
+Any failure in steps 2 to 4 is a `provider_error` refusal that says which check failed. Nothing is registered, and the connect link stays usable for a retry.
+
+The state row also holds the issuer, the resource, the client id and its sealed secret. The callback is the same route as for OAuth2, and the code exchange sends the same `resource`.
+
+**The credential** keeps the server URL, resource, issuer, client id and client authentication method in its metadata (`metadata.mcp`). The client secret is sealed inside the credential's secret, so a refresh never depends on a registration made later.
+
+**Refresh** fetches the authorization-server metadata again from the issuer, then refreshes with the same `resource`, under the credential's lock like any refresh.
+- `invalid_grant`: the credential is revoked, as for any provider.
+- `invalid_client`, at refresh or at the code exchange: the server no longer knows the client. open-connect deletes that registration, so the next connect registers again, and the person must connect again.
+
+**Why the SDK's lower-level functions, not its `auth()`:** `auth()` expects a client provider that keeps its own state, PKCE verifier and tokens, and redirects by itself. open-connect already has those (single-use state, the browser cookie, the sealed verifier, credential locks). `auth()` also lets through what open-connect refuses: a server with no protected-resource metadata, or one that doesn't list S256.
+
+**Limits:**
+- A server that forgot a client usually rejects it on its own authorize page. It can't redirect back with an error (RFC 6749 §4.1.2.1), so open-connect only learns of it at the token endpoint.
+- Disconnect deletes the credential without revoking it at the authorization server.
+- The app serves its own client ID metadata document; its `redirect_uris` must include `{baseUrl}/callback`.
 
 ### Token request
 
@@ -228,7 +269,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 |---|---|
 | `credentials` | id, connection, principal type and id (unique together), provider, status, granted scopes, metadata (JSON), ciphertext, key id, expires, created, updated and refreshed times |
 | `flows` | id (a hash of the secret), kind (connect session, OAuth state or form session), connection, principal, expires at, data (JSON; the PKCE verifier inside is sealed) |
-| `client_registrations` | MCP dynamic or CIMD client registrations per connection and issuer, secret sealed |
+| `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
 | `schema_migrations` | version, name, applied at |
 

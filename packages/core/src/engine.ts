@@ -8,7 +8,8 @@ import {
   safeEqual,
   sha256,
 } from "./crypto.js";
-import { OpenConnectError, Refusal } from "./errors.js";
+import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { createMcp, MCP_MODES, type McpBinding, mcpBinding } from "./mcp.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -35,6 +36,8 @@ export interface CredentialSecret {
   password?: string;
   /** Other secret fields a provider's credentials schema asks for. */
   fields?: Record<string, string>;
+  /** MCP: the secret of the OAuth client that holds this grant, so refresh doesn't depend on a later registration. */
+  clientSecret?: string;
 }
 
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
@@ -42,6 +45,8 @@ export const FLOW_TTL_MS = 10 * 60 * 1000;
 
 // RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
+// RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
+const DEAD_CLIENT_ERROR = "invalid_client";
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
 const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
@@ -150,14 +155,21 @@ export function createEngine(options: OpenConnectOptions) {
     (options.allowedReturnOrigins ?? [base]).map((origin) => new URL(origin).origin),
   );
 
-  for (const name of Object.keys(options.connections)) {
+  for (const [name, def] of Object.entries(options.connections)) {
     if (!CONNECTION_NAME.test(name) || RESERVED_NAMES.has(name)) {
       throw new OpenConnectError(
         "config_error",
         `Connection name "${name}" must be letters, digits, "-", "_" or "." (at most 64), and not one of ${[...RESERVED_NAMES].join(", ")}: the connect routes use those paths.`,
       );
     }
+    if (def.clientMetadataUrl !== undefined && !/^https:\/\/[^/]+\/./.test(def.clientMetadataUrl)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": clientMetadataUrl must be an https URL with a path, where your client ID metadata document is served.`,
+      );
+    }
   }
+  const mcp = createMcp({ fetch: fetchImpl, keyring, storage, now, callbackUrl });
 
   function definition(connection: string): ConnectionDefinition {
     const def = Object.hasOwn(options.connections, connection) ? options.connections[connection] : undefined;
@@ -362,18 +374,55 @@ export function createEngine(options: OpenConnectOptions) {
       });
       return { kind: "form", formToken, connection: session.connection, fields: formFields(provider) };
     }
-    if (!CONSENT_MODES.has(provider.auth_mode)) {
+    if (!CONSENT_MODES.has(provider.auth_mode) && !MCP_MODES.has(provider.auth_mode)) {
       throw new OpenConnectError(
         "config_error",
         `Connection "${session.connection}" uses ${provider.auth_mode}, which has no connect flow.`,
       );
     }
     const requested = stringList(session.data.scopes);
-    const scopes = consentScopes(session.connection, provider, requested);
+    let scopes = consentScopes(session.connection, provider, requested);
     const state = randomToken();
     const browserNonce = randomToken();
-    const verifier = provider.disable_pkce ? undefined : randomToken(48);
     const stateId = sha256(state);
+    let url: string;
+    let verifier: string | undefined;
+    let mcpData: Record<string, unknown> = {};
+    if (MCP_MODES.has(provider.auth_mode)) {
+      try {
+        const server = await mcp.discover(provider);
+        // With no scope from the tools or the config, ask for what the server lists (MCP scope selection).
+        if (scopes.length === 0 && requested === undefined) scopes = server.scopesSupported ?? [];
+        const client = await mcp.client(
+          session.connection,
+          def,
+          provider,
+          server,
+          scopes.join(" ") || undefined,
+        );
+        ({ url, verifier } = await mcp.authorize(server, client, scopes, state));
+        const binding: McpBinding = {
+          serverUrl: server.serverUrl,
+          resource: server.resource,
+          issuer: server.issuer,
+          clientId: client.clientId,
+          authMethod: client.authMethod,
+        };
+        mcpData = {
+          mcp: binding,
+          ...(client.clientSecret
+            ? { clientSecret: keyring.seal(client.clientSecret, `state-client\u0000${stateId}`) }
+            : {}),
+        };
+      } catch (error) {
+        // Discovery or registration failed before the person left: the link still works for a retry.
+        await storage.saveFlow(session);
+        throw error;
+      }
+    } else {
+      verifier = provider.disable_pkce ? undefined : randomToken(48);
+      url = authorizeUrl(provider, def, scopes, state, verifier ? pkceChallenge(verifier) : undefined);
+    }
     await storage.saveFlow({
       id: stateId,
       kind: "oauth_state",
@@ -385,9 +434,9 @@ export function createEngine(options: OpenConnectOptions) {
         browser: sha256(browserNonce),
         ...(returnTo ? { returnTo } : {}),
         ...(verifier ? { verifier: keyring.seal(verifier, `state\u0000${stateId}`) } : {}),
+        ...mcpData,
       },
     });
-    const url = authorizeUrl(provider, def, scopes, state, verifier ? pkceChallenge(verifier) : undefined);
     return {
       kind: "redirect",
       url,
@@ -412,6 +461,7 @@ export function createEngine(options: OpenConnectOptions) {
     requestedScopes: string[],
     previous: CredentialRow | null,
     keepRefresh?: string,
+    extra: { clientSecret?: string | undefined; metadata?: Record<string, unknown> } = {},
   ): Promise<CredentialRow> {
     const at = now();
     const refreshToken = tokens.refreshToken ?? keepRefresh;
@@ -423,10 +473,11 @@ export function createEngine(options: OpenConnectOptions) {
       status: "active",
       // A code exchange records what was asked for; a refresh passes the row's own scopes.
       scopes: tokens.scopes ?? requestedScopes,
-      metadata: { ...(previous?.metadata ?? {}), ...tokens.metadata },
+      metadata: { ...(previous?.metadata ?? {}), ...tokens.metadata, ...extra.metadata },
       secret: sealSecret(connection, principal, {
         accessToken: tokens.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
+        ...(extra.clientSecret ? { clientSecret: extra.clientSecret } : {}),
       }),
       expiresAt: tokens.expiresAt,
       createdAt: previous?.createdAt ?? at,
@@ -511,33 +562,49 @@ export function createEngine(options: OpenConnectOptions) {
         throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
       const def = definition(flow.connection);
       const provider = providerFor(flow.connection);
-      if (!provider.token_url) {
-        throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
-      }
-      const params: Record<string, string> = {
-        grant_type: "authorization_code",
-        ...fillRecord(
-          provider.token_params,
-          tokenVars(def),
-          `Provider "${provider.name}" field token_params`,
-        ),
-        code,
-        redirect_uri: callbackUrl,
-      };
       const sealedVerifier = sealedValue(flow.data.verifier);
-      if (sealedVerifier) params.code_verifier = keyring.open(sealedVerifier, `state\u0000${flow.id}`);
+      const verifier = sealedVerifier ? keyring.open(sealedVerifier, `state\u0000${flow.id}`) : undefined;
+      const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(flow.data) : undefined;
+      const sealedClient = sealedValue(flow.data.clientSecret);
+      const clientSecret = sealedClient
+        ? keyring.open(sealedClient, `state-client\u0000${flow.id}`)
+        : undefined;
       let body: Record<string, unknown>;
       try {
-        body = await postTokenEndpoint(
-          fetchImpl,
-          provider,
-          provider.token_url,
-          params,
-          client(def),
-          tokenVars(def),
-        );
+        if (MCP_MODES.has(provider.auth_mode)) {
+          if (!binding || !verifier) {
+            throw new OpenConnectError(
+              "flow_error",
+              "This sign-in lost its details. Start the connect flow again.",
+            );
+          }
+          body = await mcp.exchange(provider, binding, clientSecret, code, verifier);
+        } else {
+          if (!provider.token_url) {
+            throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
+          }
+          const params: Record<string, string> = {
+            grant_type: "authorization_code",
+            ...fillRecord(
+              provider.token_params,
+              tokenVars(def),
+              `Provider "${provider.name}" field token_params`,
+            ),
+            code,
+            redirect_uri: callbackUrl,
+          };
+          if (verifier) params.code_verifier = verifier;
+          body = await postTokenEndpoint(
+            fetchImpl,
+            provider,
+            provider.token_url,
+            params,
+            client(def),
+            tokenVars(def),
+          );
+        }
       } catch (error) {
-        if (error instanceof ProviderCallError) {
+        if (error instanceof ProviderCallError || isRefusal(error)) {
           await audit({
             action: "connect",
             decision: "refused",
@@ -545,6 +612,12 @@ export function createEngine(options: OpenConnectOptions) {
             principal: flow.principal,
             code: "provider_error",
           });
+        }
+        // The server no longer knows this client: drop the registration so the next connect registers again.
+        if (binding && error instanceof ProviderCallError && error.errorCode === DEAD_CLIENT_ERROR) {
+          await storage.deleteRegistration(flow.connection, binding.issuer, binding.clientId);
+        }
+        if (error instanceof ProviderCallError) {
           throw new Refusal(
             "provider_error",
             `${provider.display_name} refused the code exchange. ${error.message}`,
@@ -574,6 +647,8 @@ export function createEngine(options: OpenConnectOptions) {
           tokens,
           scopes,
           previous?.status === "active" ? previous : null,
+          undefined,
+          binding ? { clientSecret, metadata: { mcp: binding } } : {},
         );
       });
     } catch (error) {
@@ -774,7 +849,10 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     const def = definition(connection);
     const secret = openSecret(row);
-    const url = provider.refresh_url ?? provider.token_url;
+    const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
+    const url = MCP_MODES.has(provider.auth_mode)
+      ? binding?.issuer
+      : (provider.refresh_url ?? provider.token_url);
     if (provider.auth_mode === "OAUTH2_CC") return clientCredentials(connection, provider, row);
     // Without a refresh token, use the token until it actually expires.
     if ((!secret.refreshToken || !url) && row.expiresAt !== null && row.expiresAt > now()) return row;
@@ -796,10 +874,22 @@ export function createEngine(options: OpenConnectOptions) {
     };
     let body: Record<string, unknown>;
     try {
-      body = await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
+      body = binding
+        ? await mcp.refresh(provider, binding, secret.clientSecret, secret.refreshToken)
+        : await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
     } catch (error) {
+      if (isRefusal(error)) {
+        await audit({ action: "refresh", decision: "refused", connection, principal, code: error.code });
+        throw error;
+      }
       if (!(error instanceof ProviderCallError)) throw error;
-      if (error.errorCode && REVOKED_REFRESH_ERRORS.has(error.errorCode) && error.status < 500) {
+      const deadClient = binding !== undefined && error.errorCode === DEAD_CLIENT_ERROR;
+      if (
+        error.errorCode &&
+        (REVOKED_REFRESH_ERRORS.has(error.errorCode) || deadClient) &&
+        error.status < 500
+      ) {
+        if (deadClient) await storage.deleteRegistration(connection, binding.issuer, binding.clientId);
         await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
         await audit({
           action: "refresh",
@@ -835,6 +925,7 @@ export function createEngine(options: OpenConnectOptions) {
       row.scopes,
       row,
       secret.refreshToken,
+      { clientSecret: secret.clientSecret },
     );
     await audit({ action: "refresh", decision: "allowed", connection, principal });
     return saved;
