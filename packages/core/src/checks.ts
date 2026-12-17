@@ -238,6 +238,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         const signed = await engine.signedAccess(
           request.connection,
           owner(tool, request.principal),
+          tool.token,
           tool.scopes ?? [],
         );
         await engine.audit({ ...event, decision: "allowed" });
@@ -310,7 +311,14 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       if (!granted(tool, keys)) continue;
       // Signed providers have nothing stored: usable when the principal maps to whoever the token acts as.
       if (engine.isSigned(tool.connection)) {
-        if (await engine.signedUsable(tool.connection, owner(tool, principal))) names.push(name);
+        let usable = false;
+        try {
+          usable = await engine.signedUsable(tool.connection, owner(tool, principal), tool.token);
+        } catch (error) {
+          // An impersonate function that throws leaves this tool out; the error goes to onError only.
+          if (error instanceof Error) report(error);
+        }
+        if (usable) names.push(name);
         continue;
       }
       const provider = engine.providerFor(tool.connection);

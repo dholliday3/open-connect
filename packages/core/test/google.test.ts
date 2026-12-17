@@ -1,6 +1,12 @@
-import { CLIENT_ID, CLIENT_SECRET, type FakeProvider, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  CLIENT_SECRET,
+  type FakeProvider,
+  googleSubFor,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
-import { Refusal } from "../src/errors.js";
+import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
 import { memoryStorage } from "../src/storage.js";
 import type { Principal } from "../src/types.js";
@@ -84,11 +90,13 @@ describe("Google user OAuth: scopes per tool and incremental consent", () => {
     expect(refused.code).toBe("missing_scope");
     expect(refused.missingScopes).toEqual([FILE]);
     const again = await authorizeUrlFor(connect, refused.connectUrl!);
-    expect(again.searchParams.get("scope")!.split(" ").sort()).toEqual([READONLY, FILE].sort());
+    expect(again.searchParams.get("scope")!.split(" ").sort()).toEqual([READONLY, FILE, "openid"].sort());
     expect(again.searchParams.get("include_granted_scopes")).toBe("true");
     expect(again.searchParams.get("access_type")).toBe("offline");
-    // We hold a refresh token, so the person isn't asked to consent again to what they granted.
+    // We hold a refresh token, so the person isn't asked to consent again to what they granted,
+    // and Google is told which account is already connected.
     expect(again.searchParams.has("prompt")).toBe(false);
+    expect(again.searchParams.get("login_hint")).toBe(googleSubFor("default"));
   });
 
   it("never gives one principal's Google token to another", async () => {
@@ -103,23 +111,61 @@ describe("Google user OAuth: scopes per tool and incremental consent", () => {
     expect(link.searchParams.get("prompt")).toBe("consent");
   });
 
-  it("drops the old refresh token when the person picks another Google account on incremental consent", async () => {
+  it("refuses a top-up consent signed in with another Google account and keeps the old credential", async () => {
+    const { connect } = await setup();
+    await consent(connect, alice, { scopes: [READONLY] });
+    const before = await connect.engine.storage.getCredential("drive", alice);
+    const refused = (await connect
+      .token({ connection: "drive", principal: alice, tool: "drive.write" })
+      .catch((e: unknown) => e)) as Refusal;
+    const failed = await consent(connect, alice, { link: refused.connectUrl!, account: "work" }).catch(
+      (e: unknown) => e,
+    );
+    expect(failed).toBeInstanceOf(OpenConnectError);
+    expect((failed as OpenConnectError).message).toMatch(/different Google account/);
+    expect(await connect.engine.storage.getCredential("drive", alice)).toEqual(before);
+    const audit = await connect.audit.list({ limit: 5 });
+    expect(audit[0]).toMatchObject({ action: "connect", decision: "refused", code: "other_account" });
+  });
+
+  it("refuses a connect when Google doesn't say which account signed in, storing nothing", async () => {
+    const { connect } = await setup();
+    // Without openid granted there is no ID token.
+    fake!.quirks.grantOnly = [READONLY];
+    const failed = (await consent(connect, alice, { scopes: [READONLY] }).catch(
+      (e: unknown) => e,
+    )) as Refusal;
+    expect(failed).toBeInstanceOf(Refusal);
+    expect(failed.code).toBe("provider_error");
+    expect(await connect.engine.storage.getCredential("drive", alice)).toBeNull();
+  });
+
+  it("records the account on first connect and never returns it from token()", async () => {
+    const { connect } = await setup();
+    await consent(connect, alice, { scopes: [READONLY] });
+    const row = await connect.engine.storage.getCredential("drive", alice);
+    expect(row?.metadata.googleSub).toBe(googleSubFor("default"));
+    const result = await connect.token({ connection: "drive", principal: alice, tool: "drive.read" });
+    expect(result.metadata).toEqual({});
+  });
+
+  it("keeps the refresh token when the same account grants only some of a top-up's scopes", async () => {
     const { connect, clock } = await setup();
-    // Another principal authorized with the "work" account first, so Google won't send it a refresh token again.
-    await consent(connect, bob, { scopes: [FILE], account: "work" });
     await consent(connect, alice, { scopes: [READONLY] });
     const refused = (await connect
       .token({ connection: "drive", principal: alice, tool: "drive.write" })
       .catch((e: unknown) => e)) as Refusal;
-    await consent(connect, alice, { link: refused.connectUrl!, account: "work" });
-    // The new token works now, but alice's old refresh token (another account) was not kept with it.
-    await connect.token({ connection: "drive", principal: alice, tool: "drive.write" });
-    clock.now += 3600 * 1000;
-    const expired = (await connect
-      .token({ connection: "drive", principal: alice, tool: "drive.read" })
+    // The person unticks drive.file on Google's screen; Google sends no new refresh token.
+    fake!.quirks.grantOnly = [READONLY, "openid"];
+    await consent(connect, alice, { link: refused.connectUrl! });
+    const write = (await connect
+      .token({ connection: "drive", principal: alice, tool: "drive.write" })
       .catch((e: unknown) => e)) as Refusal;
-    expect(expired.code).toBe("reconsent_required");
-    expect((await authorizeUrlFor(connect, expired.connectUrl!)).searchParams.get("prompt")).toBe("consent");
+    expect(write.code).toBe("missing_scope");
+    clock.now += 3600 * 1000;
+    const refreshes = fake!.calls.refresh_token;
+    await connect.token({ connection: "drive", principal: alice, tool: "drive.read" });
+    expect(fake!.calls.refresh_token).toBe(refreshes + 1);
   });
 
   it("keeps the refresh token through an incremental consent on the same account and refreshes the combined grant", async () => {
@@ -130,7 +176,7 @@ describe("Google user OAuth: scopes per tool and incremental consent", () => {
       .catch((e: unknown) => e)) as Refusal;
     await consent(connect, alice, { link: refused.connectUrl! });
     const write = await connect.token({ connection: "drive", principal: alice, tool: "drive.write" });
-    expect(fake!.accessTokens.get(write.token)?.scopes.sort()).toEqual([READONLY, FILE].sort());
+    expect(fake!.accessTokens.get(write.token)?.scopes.sort()).toEqual([READONLY, FILE, "openid"].sort());
     clock.now += 3600 * 1000;
     const refreshes = fake!.calls.refresh_token;
     await connect.token({ connection: "drive", principal: alice, tool: "drive.read" });

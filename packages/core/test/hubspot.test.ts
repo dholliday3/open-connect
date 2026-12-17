@@ -21,7 +21,7 @@ afterEach(async () => {
   fake = undefined;
 });
 
-async function setup(quirks: Partial<Quirks>): Promise<OpenConnect> {
+async function setup(quirks: Partial<Quirks>, tokenResponseMetadata?: string[]): Promise<OpenConnect> {
   fake = await startFakeProvider(quirks);
   return openConnect({
     storage: memoryStorage(),
@@ -32,7 +32,11 @@ async function setup(quirks: Partial<Quirks>): Promise<OpenConnect> {
         provider: "hubspot",
         clientId: CLIENT_ID,
         clientSecret: CLIENT_SECRET,
-        overrides: { authorization_url: `${fake.url}/authorize`, token_url: `${fake.url}/token` },
+        overrides: {
+          authorization_url: `${fake.url}/authorize`,
+          token_url: `${fake.url}/token`,
+          ...(tokenResponseMetadata ? { token_response_metadata: tokenResponseMetadata } : {}),
+        },
       },
     },
     tools: {
@@ -87,5 +91,23 @@ describe("HubSpot portalId hook", () => {
     expect(fake!.calls.introspect).toBe(1);
     const [info] = await connect.connections.list({ principal: alice });
     expect(info?.metadata).toEqual({ portalId: HUB_ID });
+  });
+
+  it("returns only allowlisted metadata from token(), never a secret the catalog stored there", async () => {
+    const webhook = "https://hooks.slack.example/services/T1/B1/secret-webhook";
+    // A catalog entry may name secret token-response fields as metadata, like Slack's incoming_webhook.url.
+    const connect = await setup({ hubId: HUB_ID, extraTokenFields: { incoming_webhook: { url: webhook } } }, [
+      "incoming_webhook.url",
+    ]);
+    await connectAlice(connect);
+    const row = await connect.engine.storage.getCredential("hubspot", alice);
+    expect(JSON.stringify(row?.metadata)).toContain(webhook);
+    const result = await connect.token({
+      connection: "hubspot",
+      principal: alice,
+      tool: "hubspot.contacts.read",
+    });
+    expect(result.metadata).toEqual({ portalId: HUB_ID });
+    expect(JSON.stringify(result)).not.toContain(webhook);
   });
 });

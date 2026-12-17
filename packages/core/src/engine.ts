@@ -18,7 +18,13 @@ import {
   postTokenEndpoint,
   SECRET_METADATA,
 } from "./provider-http.js";
-import { coversScopes, googleAuthorizationParams, isGoogleOAuth } from "./providers/google.js";
+import {
+  GOOGLE_ACCOUNT_KEY,
+  GOOGLE_OPENID_SCOPE,
+  googleAccount,
+  googleAuthorizationParams,
+  isGoogleOAuth,
+} from "./providers/google.js";
 import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
 import { createSigned, isSignedProvider } from "./signed.js";
 import {
@@ -36,6 +42,7 @@ import {
   type OpenConnectOptions,
   type Principal,
   principalKey,
+  type TokenOwner,
 } from "./types.js";
 
 /** The secret part of a credential. Stored only as ciphertext. */
@@ -105,7 +112,7 @@ export interface AccessResult {
   headers: Record<string, string>;
   /** The provider's API base URL from the catalog, with this connection's host filled in. */
   baseUrl?: string;
-  /** The credential's non-secret metadata, such as HubSpot's portalId. */
+  /** Only the metadata keys in PUBLIC_METADATA, such as HubSpot's portalId. */
   metadata: Record<string, unknown>;
   row: CredentialRow;
 }
@@ -162,6 +169,21 @@ function flowExpired(row: FlowRow, now: number): boolean {
 }
 
 /** The engine behind every entry point. The library, the service and the adapters call it. */
+/**
+ * The metadata keys token() returns. Catalog token_response_metadata can hold secrets (Slack's
+ * incoming_webhook.url, an id_token), so a key is added here only with a reason.
+ */
+const PUBLIC_METADATA = [
+  // HubSpot's hub id, which every HubSpot API URL for the account needs (hubspotPostConnection).
+  "portalId",
+] as const;
+
+function publicMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of PUBLIC_METADATA) if (Object.hasOwn(metadata, key)) out[key] = metadata[key];
+  return out;
+}
+
 export function createEngine(options: OpenConnectOptions) {
   const keyring = new Keyring(options.encryptionKeys);
   const storage = options.storage;
@@ -455,14 +477,19 @@ export function createEngine(options: OpenConnectOptions) {
       }
     } else {
       verifier = provider.disable_pkce ? undefined : randomToken(48);
-      // Google: incremental consent; prompt=consent only when we hold no refresh token for this principal.
+      // Google: openid names the account; a top-up (we hold a refresh token) hints that account and skips prompt=consent.
       let consentProvider = provider;
       if (isGoogleOAuth(provider)) {
         const existing = await storage.getCredential(session.connection, session.principal);
-        incremental = existing?.status === "active" && !!openSecret(existing).refreshToken;
+        const account =
+          existing?.status === "active" && openSecret(existing).refreshToken
+            ? googleAccountOf(existing)
+            : undefined;
+        incremental = account !== undefined;
+        if (!scopes.includes(GOOGLE_OPENID_SCOPE)) scopes = [...scopes, GOOGLE_OPENID_SCOPE];
         consentProvider = {
           ...provider,
-          authorization_params: googleAuthorizationParams(provider.authorization_params, incremental),
+          authorization_params: googleAuthorizationParams(provider.authorization_params, account),
         };
       }
       url = authorizeUrl(
@@ -503,6 +530,11 @@ export function createEngine(options: OpenConnectOptions) {
       connectionConfig: def.connectionConfig ?? {},
       credentials: { clientId: def.clientId, clientSecret: def.clientSecret },
     };
+  }
+
+  function googleAccountOf(row: CredentialRow): string | undefined {
+    const value = row.metadata[GOOGLE_ACCOUNT_KEY];
+    return typeof value === "string" && value !== "" ? value : undefined;
   }
 
   async function storeTokens(
@@ -546,37 +578,6 @@ export function createEngine(options: OpenConnectOptions) {
     };
     await storage.saveCredential(row);
     return row;
-  }
-
-  /**
-   * Google answered an incremental consent without a refresh token: refresh the one we hold, and keep
-   * it only if its new access token covers what was just asked for (see coversScopes). Else undefined.
-   */
-  async function googleCombined(
-    connection: string,
-    provider: ResolvedProvider,
-    row: CredentialRow,
-    wanted: string[],
-  ): Promise<{ tokens: ParsedTokens; refreshToken: string } | undefined> {
-    const refreshToken = openSecret(row).refreshToken;
-    if (!refreshToken || !provider.token_url) return undefined;
-    const def = definition(connection);
-    let body: Record<string, unknown>;
-    try {
-      body = await postTokenEndpoint(
-        fetchImpl,
-        provider,
-        provider.token_url,
-        { grant_type: "refresh_token", refresh_token: refreshToken },
-        client(def),
-        tokenVars(def),
-      );
-    } catch (error) {
-      if (error instanceof ProviderCallError) return undefined;
-      throw error;
-    }
-    const tokens = parseTokenResponse(provider, body, now());
-    return tokens && coversScopes(tokens.scopes, wanted) ? { tokens, refreshToken } : undefined;
   }
 
   /** HubSpot's post-connection hook: the hub id (portalId) from the token response, else from introspection. */
@@ -792,7 +793,23 @@ export function createEngine(options: OpenConnectOptions) {
           tokens,
         );
       }
-      const scopes = stringList(flow.data.scopes) ?? [];
+      const google = isGoogleOAuth(provider);
+      const account = google ? googleAccount(body, def.clientId, now()) : undefined;
+      if (google && account === undefined) {
+        await audit({
+          action: "connect",
+          decision: "refused",
+          connection: flow.connection,
+          principal: flow.principal,
+          code: "provider_error",
+        });
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} didn't say which Google account was signed in. Try connecting again.`,
+        );
+      }
+      // Google reports the scopes it granted, which may be fewer than asked for: record only those.
+      const scopes = google ? [] : (stringList(flow.data.scopes) ?? []);
       // A reconnect replaces the old tokens whole: the new grant may be another provider account.
       await storage.withCredentialLock(flow.connection, flow.principal, async () => {
         const previous = await storage.getCredential(flow.connection, flow.principal);
@@ -819,21 +836,38 @@ export function createEngine(options: OpenConnectOptions) {
           }
         }
         const active = previous?.status === "active" ? previous : null;
-        let stored = tokens;
         let keepRefresh: string | undefined;
-        if (flow.data.incremental === true && active && !tokens.refreshToken) {
-          const combined = await googleCombined(flow.connection, provider, active, scopes);
-          if (combined) ({ tokens: stored, refreshToken: keepRefresh } = combined);
+        if (google && flow.data.incremental === true && active) {
+          // A top-up must be the same Google account, or the credential would mix two accounts.
+          if (googleAccountOf(active) !== account) {
+            await audit({
+              action: "connect",
+              decision: "refused",
+              connection: flow.connection,
+              principal: flow.principal,
+              code: "other_account",
+            });
+            throw new OpenConnectError(
+              "flow_error",
+              "You signed in with a different Google account than the one already connected, so nothing changed. Connect again with the same account, or disconnect first to switch accounts.",
+            );
+          }
+          // Google returns a refresh token only on the first authorization; the one we hold covers the combined grant.
+          if (!tokens.refreshToken) keepRefresh = openSecret(active).refreshToken;
         }
+        const metadata = {
+          ...(binding ? { mcp: binding } : {}),
+          ...(account !== undefined ? { [GOOGLE_ACCOUNT_KEY]: account } : {}),
+        };
         await storeTokens(
           flow.connection,
           flow.principal,
           provider,
-          stored,
+          tokens,
           scopes,
           active,
           keepRefresh,
-          binding ? { clientSecret, metadata: { mcp: binding } } : {},
+          binding ? { clientSecret, metadata } : { metadata },
         );
       });
     } catch (error) {
@@ -1259,7 +1293,7 @@ export function createEngine(options: OpenConnectOptions) {
       ...(row.expiresAt !== null ? { expiresAt: row.expiresAt } : {}),
       headers,
       ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
-      metadata: row.metadata,
+      metadata: publicMetadata(row.metadata),
       row,
     };
   }
@@ -1268,12 +1302,13 @@ export function createEngine(options: OpenConnectOptions) {
   async function signedAccess(
     connection: string,
     owner: Principal,
+    kind: TokenOwner,
     scopes: string[],
   ): Promise<Omit<AccessResult, "row">> {
     checkPrincipal(owner);
     const def = definition(connection);
     const provider = providerFor(connection);
-    const minted = await signed.token(connection, owner, scopes);
+    const minted = await signed.token(connection, owner, kind, scopes);
     const headers = headersFor(provider, { accessToken: minted.accessToken }, def);
     return {
       token: minted.accessToken,

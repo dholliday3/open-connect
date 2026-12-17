@@ -6,7 +6,13 @@ import { ProviderCallError, parseTokenResponse, postTokenEndpoint } from "./prov
 import { GOOGLE_ASSERTION_MAX_S } from "./providers/google.js";
 import { SNOWFLAKE_JWT_MAX_S, snowflakeAccount, snowflakeUser } from "./providers/snowflake.js";
 import { fillRecord } from "./template.js";
-import { type ConnectionDefinition, type Principal, principalKey } from "./types.js";
+import {
+  APP_PRINCIPAL,
+  type ConnectionDefinition,
+  type Principal,
+  principalKey,
+  type TokenOwner,
+} from "./types.js";
 
 /** Providers whose tokens open-connect signs itself from a private key in config: nothing to connect. */
 export const SIGNED_PROVIDERS: ReadonlySet<string> = new Set(["google-service-account", "snowflake-jwt"]);
@@ -89,12 +95,28 @@ export function createSigned(deps: SignedDeps) {
   }
 
   /**
-   * Who a Google token acts as: the app's own delegated user (connectionConfig), or for a user or
-   * agent the Workspace email `impersonate` maps it to. No email means no token.
+   * Who a Google token acts as. An `app` or `bot` tool (owner is the app) acts as the connection's
+   * delegated user, or the service account itself; a `user` tool acts as the Workspace email
+   * `impersonate` maps the principal to, and never as the app's delegate. No email means no token.
    */
-  async function subject(connection: string, owner: Principal): Promise<string | undefined> {
+  async function subject(
+    connection: string,
+    owner: Principal,
+    kind: TokenOwner,
+  ): Promise<string | undefined> {
     const def = deps.definition(connection);
-    if (owner.type === "app") return def.connectionConfig?.delegatedAccessEmailAddress;
+    if (kind !== "user") {
+      if (principalKey(owner) !== principalKey(APP_PRINCIPAL)) {
+        throw new OpenConnectError("config_error", `A ${kind} tool must use the app's own token.`);
+      }
+      return def.connectionConfig?.delegatedAccessEmailAddress;
+    }
+    if (owner.type === "app") {
+      throw new Refusal(
+        "not_granted",
+        "A user tool on a Google service account acts as a person, and an app principal isn't one. Use an app or bot tool for the app's own access.",
+      );
+    }
     const email = def.impersonate ? await def.impersonate(owner) : undefined;
     if (typeof email !== "string" || !EMAIL.test(email)) {
       throw new Refusal(
@@ -105,11 +127,14 @@ export function createSigned(deps: SignedDeps) {
     return email;
   }
 
-  /** Whether `owner` could get a token now, without calling the provider (for listTools). */
-  async function usable(connection: string, owner: Principal): Promise<boolean> {
+  /**
+   * Whether `owner` could get a token now, without calling the provider (for listTools). A Refusal
+   * means no; anything else (an impersonate function that threw) is the caller's to report.
+   */
+  async function usable(connection: string, owner: Principal, kind: TokenOwner): Promise<boolean> {
     if (deps.definition(connection).provider !== "google-service-account") return true;
     try {
-      await subject(connection, owner);
+      await subject(connection, owner, kind);
       return true;
     } catch (error) {
       if (error instanceof Refusal) return false;
@@ -175,13 +200,24 @@ export function createSigned(deps: SignedDeps) {
     return { accessToken, expiresAt: (iat + lifetime) * 1000, issuedAt };
   }
 
+  function sweep(now: number): void {
+    for (const [k, v] of cache) if (v.expiresAt <= now) cache.delete(k);
+  }
+
   /** A token for `owner` with exactly `scopes`, from the cache while it has half its life left. */
-  async function token(connection: string, owner: Principal, scopes: string[]): Promise<Minted> {
+  async function token(
+    connection: string,
+    owner: Principal,
+    kind: TokenOwner,
+    scopes: string[],
+  ): Promise<Minted> {
     const provider = deps.providerFor(connection);
-    const sub = provider.name === "google-service-account" ? await subject(connection, owner) : undefined;
+    const sub =
+      provider.name === "google-service-account" ? await subject(connection, owner, kind) : undefined;
     const wanted = [...new Set(scopes)].sort();
     const cacheKey = [connection, principalKey(owner), sub ?? "", wanted.join(" ")].join("\u0000");
     const now = deps.now();
+    sweep(now);
     const cached = cache.get(cacheKey);
     if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2) return cached;
     const running = inflight.get(cacheKey);
@@ -191,7 +227,7 @@ export function createSigned(deps: SignedDeps) {
         provider.name === "snowflake-jwt"
           ? snowflakeToken(connection)
           : await googleToken(connection, sub, wanted);
-      for (const [k, v] of cache) if (v.expiresAt <= deps.now()) cache.delete(k);
+      sweep(deps.now());
       cache.set(cacheKey, minted);
       return minted;
     })();

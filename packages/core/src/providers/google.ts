@@ -16,29 +16,58 @@ export function isGoogleOAuth(provider: ResolvedProvider): boolean {
  * - include_granted_scopes=true: "the new access token will also cover any scopes to which the user
  *   previously granted the application access";
  * - access_type=offline returns a refresh token, but "only ... on the first authorization";
- * - so prompt=consent goes in only when we hold no refresh token for this principal and need one.
+ * - so prompt=consent goes in only when we hold no refresh token for this principal and need one;
+ * - login_hint lets an app that "knows which user is trying to authenticate" name it (email or `sub`).
  */
 export function googleAuthorizationParams(
   params: Record<string, string> | undefined,
-  holdsRefreshToken: boolean,
+  connectedAccount: string | undefined,
 ): Record<string, string> {
   const out: Record<string, string> = { ...params, access_type: "offline", include_granted_scopes: "true" };
-  if (holdsRefreshToken) delete out.prompt;
-  else out.prompt = "consent";
+  if (connectedAccount === undefined) {
+    out.prompt = "consent";
+  } else {
+    delete out.prompt;
+    out.login_hint = connectedAccount;
+  }
   return out;
 }
 
+/** OpenID Connect's scope: Google then returns an ID token whose `sub` names the account. */
+export const GOOGLE_OPENID_SCOPE = "openid";
+
+/** The credential metadata key for the Google account id (`sub`). Not secret, and never returned by token(). */
+export const GOOGLE_ACCOUNT_KEY = "googleSub";
+
+// developers.google.com/identity/openid-connect/openid-connect: an ID token's iss is one of these.
+const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+
 /**
- * On an incremental consent Google may answer without a refresh token. The same page: a refresh token
- * "for the combined authorization" gives access tokens covering the whole combined grant. So the old
- * refresh token is refreshed at once; if that token covers the scopes just asked for, it is the same
- * Google account and both are kept. If not, the person picked another account, and the old refresh
- * token is dropped so one credential never mixes two accounts.
+ * The Google account (`sub`) a code exchange signed in, from the response's ID token. The token came
+ * straight from Google's token endpoint over TLS, so per OpenID Connect Core 1.0 §3.1.3.7 (step 6) the
+ * signature check may be skipped; iss, aud and exp are still checked (steps 2, 3 and 9).
  */
-export function coversScopes(granted: string[] | undefined, wanted: string[]): boolean {
-  if (!granted) return false;
-  const have = new Set(granted);
-  return wanted.every((scope) => have.has(scope));
+export function googleAccount(
+  body: Record<string, unknown>,
+  clientId: string | undefined,
+  nowMs: number,
+): string | undefined {
+  const idToken = body.id_token;
+  if (typeof idToken !== "string" || clientId === undefined) return undefined;
+  let claims: Record<string, unknown>;
+  try {
+    const part = idToken.split(".")[1] ?? "";
+    const parsed: unknown = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+    claims = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const { iss, aud, exp, sub } = claims;
+  if (typeof iss !== "string" || !GOOGLE_ISSUERS.has(iss)) return undefined;
+  if (!(aud === clientId || (Array.isArray(aud) && aud.includes(clientId)))) return undefined;
+  if (typeof exp !== "number" || exp * 1000 <= nowMs) return undefined;
+  return typeof sub === "string" && sub !== "" ? sub : undefined;
 }
 
 /** developers.google.com/identity/protocols/oauth2/service-account: `exp` "has a maximum of 1 hour after the issued time". */

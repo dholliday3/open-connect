@@ -17,7 +17,10 @@ export type TokenOwner = "user" | "bot" | "app";
 /** A named action your code performs with a connection. */
 export interface ToolDefinition {
   connection: string;
-  /** Provider scopes the tool needs. */
+  /**
+   * Provider scopes the tool needs. On Google user OAuth the token still carries every scope the
+   * person consented to for this connection's tools, not just these (design §5).
+   */
   scopes?: string[];
   /** Whose token the tool uses: the caller's own (`user`), or the app's shared one (`bot`, `app`). */
   token: TokenOwner;
@@ -71,7 +74,11 @@ export interface ConnectionDefinition {
    * added to the redirect URLs. `slack.syncManifest` starts from the app's live manifest instead.
    */
   slackManifest?: Record<string, unknown>;
-  /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */
+  /**
+   * Google: narrow each token to the tool's scopes with a refresh-token grant.
+   * Not read yet (design §5, Google). Today a Google user token carries every scope the person has
+   * consented to across this connection's tools, not only the calling tool's.
+   */
   narrowTokens?: boolean;
   /**
    * MCP: the https URL where this app serves its OAuth client ID metadata document. Used as the
@@ -148,7 +155,7 @@ export interface TokenResult {
   headers: Record<string, string>;
   /** The provider's API base URL, with this connection's host filled in (self-hosted PostHog, Metabase…). */
   baseUrl?: string;
-  /** The credential's non-secret metadata, such as HubSpot's `portalId`. */
+  /** Non-secret metadata from an explicit allowlist, such as HubSpot's `portalId`. Other stored metadata is never returned. */
   metadata?: Record<string, unknown>;
 }
 

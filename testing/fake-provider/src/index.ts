@@ -53,6 +53,25 @@ export interface Quirks {
 export const CLIENT_ID = "fake-client-id";
 export const CLIENT_SECRET = "fake-client-secret";
 
+/** The `sub` the fake's Google mode gives each account (from approve's `account`, default "default"). */
+export function googleSubFor(account: string): string {
+  return `sub-${account}`;
+}
+
+/** An ID token as Google's token endpoint returns it; unsigned, since open-connect needn't check the signature there. */
+function googleIdToken(account: string): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const iat = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: "https://accounts.google.com",
+    aud: CLIENT_ID,
+    sub: googleSubFor(account),
+    iat,
+    exp: iat + 3600,
+  };
+  return `${part({ alg: "RS256", typ: "JWT" })}.${part(claims)}.c2ln`;
+}
+
 interface Grant {
   scopes: string[];
   redirectUri: string;
@@ -215,7 +234,9 @@ export async function startFakeProvider(
       account.refreshIssued = true;
       for (const scope of grant.scopes) account.scopes.add(scope);
       accounts.set(grant.account, account);
-      return send(response, 200, issue(grant.scopes, withRefresh, grant.account));
+      const body = issue(grant.scopes, withRefresh, grant.account);
+      if (grant.scopes.includes("openid")) body.id_token = googleIdToken(grant.account);
+      return send(response, 200, body);
     }
     if (params.grant_type === "refresh_token") {
       calls.refresh_token++;

@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { openConnect } from "../src/open-connect.js";
 import { memoryStorage } from "../src/storage.js";
-import type { ConnectionDefinition, OpenConnectOptions, ToolDefinition } from "../src/types.js";
+import {
+  APP_PRINCIPAL,
+  type ConnectionDefinition,
+  type OpenConnectOptions,
+  type ToolDefinition,
+} from "../src/types.js";
 import { alice, bob, key } from "./helpers.js";
 
 const CALENDAR = "https://www.googleapis.com/auth/calendar.readonly";
@@ -48,12 +53,19 @@ function options(
   };
 }
 
-async function googleSetup() {
+async function googleSetup(
+  impersonate: ConnectionDefinition["impersonate"] = (principal) =>
+    principal.id === "alice" ? "alice@acme.com" : null,
+) {
   fake = await startFakeProvider({ google: true });
   const pair = rsaPair();
   fake.addServiceAccount(SERVICE_ACCOUNT, pair.publicKey, {
     audience: GOOGLE_AUDIENCE,
-    delegated: { "alice@acme.com": [CALENDAR], "admin@acme.com": [DIRECTORY] },
+    delegated: {
+      "alice@acme.com": [CALENDAR],
+      "team@acme.com": [CALENDAR],
+      "admin@acme.com": [DIRECTORY],
+    },
   });
   const errors: Error[] = [];
   const storage = memoryStorage();
@@ -67,7 +79,7 @@ async function googleSetup() {
             serviceAccountEmailAddress: SERVICE_ACCOUNT,
             delegatedAccessEmailAddress: "admin@acme.com",
           },
-          impersonate: (principal) => (principal.id === "alice" ? "alice@acme.com" : null),
+          impersonate,
           overrides: { token_url: `${fake.url}/token` },
         },
       },
@@ -86,7 +98,14 @@ async function googleSetup() {
           capability: "google:admin",
         },
       },
-      { storage, onError: (error) => errors.push(error) },
+      {
+        storage,
+        onError: (error) => errors.push(error),
+        grants: {
+          "google:read": ["user:alice", "user:bob", "app:app"],
+          "google:admin": ["user:alice", "app:app"],
+        },
+      },
     ),
   );
   return { connect, pair, errors, storage };
@@ -106,6 +125,43 @@ describe("Google service account with domain-wide delegation", () => {
     expect(await connect.listTools(bob)).toEqual([]);
     const audit = await connect.audit.list({ limit: 10 });
     expect(audit[0]).toMatchObject({ decision: "refused", code: "not_granted", tool: "calendar.read" });
+  });
+
+  it("refuses an app principal on a user tool instead of acting as the delegated admin", async () => {
+    const { connect } = await googleSetup();
+    const refused = (await connect
+      .token({ connection: "workspace", principal: APP_PRINCIPAL, tool: "calendar.read" })
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused.code).toBe("not_granted");
+    expect(fake!.calls.jwt_bearer).toBe(0);
+    expect(await connect.listTools(APP_PRINCIPAL)).toEqual(["directory.read"]);
+  });
+
+  it("leaves a user tool out of listTools when impersonate throws, and never repeats its message", async () => {
+    const { connect, errors } = await googleSetup(() => {
+      throw new Error("directory lookup failed: secret-detail");
+    });
+    expect(await connect.listTools(alice)).toEqual(["directory.read"]);
+    expect(errors.map((e) => e.message)).toContain("directory lookup failed: secret-detail");
+    const refused = (await connect
+      .token({ connection: "workspace", principal: alice, tool: "calendar.read" })
+      .catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("unavailable");
+    expect(JSON.stringify([refused, refused.message])).not.toContain("secret-detail");
+  });
+
+  it("never gives bob a token cached for alice, even when both act as the same Workspace user", async () => {
+    const { connect } = await googleSetup(() => "team@acme.com");
+    const forAlice = await connect.token({
+      connection: "workspace",
+      principal: alice,
+      tool: "calendar.read",
+    });
+    const forBob = await connect.token({ connection: "workspace", principal: bob, tool: "calendar.read" });
+    expect(forBob.token).not.toBe(forAlice.token);
+    expect(fake!.calls.jwt_bearer).toBe(2);
+    expect(fake!.serviceTokens.get(forBob.token)).toMatchObject({ sub: "team@acme.com" });
   });
 
   it("turns Google's refusal of an undelegated scope into provider_error with no secret in it", async () => {
