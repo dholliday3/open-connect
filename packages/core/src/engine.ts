@@ -757,7 +757,11 @@ export function createEngine(options: OpenConnectOptions) {
    * Loads (connection, principal)'s credential and refreshes it if it is about to expire.
    * Callers must run the grant and scope checks first; this only fetches.
    */
-  async function access(connection: string, principal: Principal): Promise<AccessResult> {
+  async function access(
+    connection: string,
+    principal: Principal,
+    beforeUse?: (row: CredentialRow) => void | Promise<void>,
+  ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
     const provider = providerFor(connection);
@@ -779,6 +783,8 @@ export function createEngine(options: OpenConnectOptions) {
         `The ${provider.display_name} connection was revoked.`,
       );
     }
+    if (row && beforeUse) await beforeUse(row);
+    const checked = row !== null;
     if (!row || needsRefresh(provider, row, now())) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
@@ -794,6 +800,7 @@ export function createEngine(options: OpenConnectOptions) {
         return refresh(connection, owner, provider, current);
       });
     }
+    if (!checked && beforeUse) await beforeUse(row);
     const secret = openSecret(row);
     const headers = headersFor(provider, secret, def);
     return {

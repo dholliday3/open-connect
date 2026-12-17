@@ -26,6 +26,8 @@ export interface Quirks {
   clientSecret: string;
   /** Give a new refresh token on each refresh. Default true. */
   rotateRefreshTokens: boolean;
+  /** Grant only these of the requested scopes, as when a user unticks some on the consent screen. */
+  grantOnly?: string[];
 }
 
 export const CLIENT_ID = "fake-client-id";
@@ -204,7 +206,9 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
           const code = token("code");
           const challenge = p.get("code_challenge");
           codes.set(code, {
-            scopes: (p.get("scope") ?? "").split(q.scopeSeparator).filter(Boolean),
+            scopes: (p.get("scope") ?? "")
+              .split(q.scopeSeparator)
+              .filter((scope) => scope !== "" && (!q.grantOnly || q.grantOnly.includes(scope))),
             redirectUri: p.get("redirect_uri") ?? "",
             used: false,
             ...(challenge ? { challenge } : {}),
