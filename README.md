@@ -2,39 +2,101 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** planning. Nothing is built yet.
+**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built. Every flow is tested end to end against a local fake provider (`testing/fake-provider`), in CI, with real Postgres and a real browser. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet.
 
+- [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
+- [docs/eve.md](docs/eve.md): wire it into an eve agent, end to end.
 - [docs/design.md](docs/design.md): what it is, how it works, and why.
 - [PLAN.md](PLAN.md): milestones, each with how it's proven.
 - [AGENTS.md](AGENTS.md): guiding principles and rules for anyone, person or agent, working on it.
 
-Siblings: [open-inbox](https://github.com/dholliday3/open-inbox) (an always-on inbox and outbox) and [open-memory](https://github.com/dholliday3/open-memory) (agent memory as sourced notes) reads the same groups resolver and grants format, so one access config covers what an agent may do and what it may remember.
+Siblings: [open-inbox](https://github.com/dholliday3/open-inbox) (an always-on inbox and outbox) and [open-memory](https://github.com/dholliday3/open-memory) (agent memory as sourced notes). open-memory reads the same groups resolver and grants format, so one access config covers what an agent may do and what it may remember.
 
 ## The idea in one example
 
 ```ts
 import { openConnect } from "@open-connect/core";
-import { openConnectAuth } from "@open-connect/eve";
+import { groupsFromAccess, openConnectAuth } from "@open-connect/eve";
 import { postgresStorage } from "@open-connect/postgres";
 import { defineMcpClientConnection } from "eve/connections";
+import pg from "pg";
 
 export const connect = openConnect({
-  storage: postgresStorage(pool),             // your app's Postgres, in its own schema
-  encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } }, // kept outside the database
-  baseUrl: "https://agent.example.com/eve/v1/open-connect", // where the connect routes are mounted
-  connections: { linear: { provider: "linear", clientId, clientSecret } },
-  tools: {
-    "linear.issue.create": { connection: "linear", scopes: ["write"], token: "user", capability: "linear.write" },
+  // Your app's Postgres, in its own schema, through a role only open-connect uses.
+  storage: postgresStorage(new pg.Pool({ connectionString: process.env.OPEN_CONNECT_DATABASE_URL })),
+  // A base64 32-byte key, kept outside the database.
+  encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } },
+  // Where the connect routes are mounted. The provider's callback is `${baseUrl}/callback`.
+  baseUrl: "https://agent.example.com/eve/v1/open-connect",
+  allowBearerLinks: true, // eve's Slack channel sends sign-in links privately; see docs/eve.md
+  connections: {
+    linear: {
+      provider: "linear",
+      clientId: process.env.LINEAR_CLIENT_ID!,
+      clientSecret: process.env.LINEAR_CLIENT_SECRET!,
+    },
   },
-  grants: { "linear.write": ["group:engineering"] },
+  // Scopes in code...
+  tools: {
+    "linear.read": { connection: "linear", scopes: ["read"], token: "user", capability: "linear.read" },
+  },
+  // ...permission in config.
+  grants: { "linear.read": ["group:engineering"] },
+  groups: groupsFromAccess({ engineering: ["slack:T0123:U0456"] }),
 });
 
-// An eve connection: every token eve asks for passes the grant and scope checks. See packages/eve/README.md.
+// An eve connection: every token eve asks for passes the grant check and the scope check.
 export default defineMcpClientConnection({
   url: "https://mcp.linear.app/mcp",
   description: "Linear: issues, projects, cycles and comments.",
-  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.issue.create" }),
+  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.read" }),
 });
 ```
 
-The same engine also runs as a standalone service with its own Postgres, for callers that can't import TypeScript. `open-connect/client` exposes the same `token()` over HTTP, so switching is one import.
+Outside eve, a tool calls `connect.token({ connection, principal, tool })` and gets `{ token, headers, expiresAt? }`, or a `Refusal` that says why and what to do.
+
+## Install
+
+| Package | What it is |
+|---|---|
+| `@open-connect/core` | the engine: `openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage |
+| `@open-connect/postgres` | Postgres storage, `migrate()`, and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`) |
+| `@open-connect/eve` | `openConnectAuth()` for eve connections, and `groupsFromAccess()` |
+| `@open-connect/server` | the standalone service: HTTP API, service tokens, Docker image, Bun binary |
+| `@open-connect/client` | the service's HTTP client, with the same `token()` |
+
+```sh
+pnpm add @open-connect/core @open-connect/postgres pg   # the library
+pnpm add @open-connect/eve                              # for an eve agent
+pnpm add @open-connect/client                           # to call the service
+```
+
+None of these are published yet. Until they are, build them from this repository: [setup.md, step 1](docs/setup.md#1-install).
+
+## Pick a shape
+
+- **Library in your app** (the default). Import `@open-connect/core` and `@open-connect/postgres`, mount the connect routes in your web framework, and call `connect.token()` in your tools. Tables live in your app's Postgres. With an `authenticate` hook, a connect link only works for the signed-in person it was made for. [docs/setup.md](docs/setup.md).
+- **Standalone service plus client.** Run `@open-connect/server` (Node, Docker or one Bun binary) with its own Postgres, and call it from any backend with `@open-connect/client` and a service token scoped to named connections. Use it when the caller can't import TypeScript, or several apps share one set of connections. Its connect links are bearer links. [docs/setup.md, the service](docs/setup.md#13-run-it-as-a-service).
+- **An eve agent.** The library, plus `@open-connect/eve`. [docs/eve.md](docs/eve.md).
+
+## Providers
+
+Every row is tested only against `testing/fake-provider`, which follows each provider's docs. None has been run against the real API. See [what to check first](docs/setup.md#not-yet-run-against-real-providers).
+
+| Provider (catalog name) | Auth | What open-connect does | Tested against | Real API |
+|---|---|---|---|---|
+| Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange, refresh, revoke, all from catalog fields | fake provider, with a switch per catalog quirk | not run |
+| Linear MCP (`linear-mcp`), Notion MCP (`notion-mcp`), any MCP server (`mcp-generic`) | MCP OAuth 2.1 | discovery, dynamic client registration or a client ID metadata document, PKCE S256, `resource` | fake MCP server | not run |
+| Slack (`slack`) | OAuth v2 and the app manifest | manifest from the enabled tools, manifest sync, the admin's bot install, each person's consent, token rotation | fake Slack | not run |
+| GitHub App (`github-app`) | app JWT and installation tokens | installation tokens narrowed to each tool's permissions and the repositories named | fake GitHub | not run |
+| Google (`google`, `google-drive`, `google-calendar` and other Google OAuth entries) | OAuth2 | incremental consent, same-account check on a top-up | fake provider | not run |
+| Google service account (`google-service-account`) | signed JWT | domain-wide delegation, one token per tool's scopes | fake provider | not run |
+| Snowflake (`snowflake-jwt`) | key-pair JWT | signs the JWT; no exchange | a verifier written from Snowflake's docs | not run |
+| HubSpot (`hubspot`) | OAuth2 | `portalId` from the token response, or from token introspection | fake provider | not run |
+| Ramp (`ramp`) | OAuth2, client in a Basic header | as OAuth2 | fake provider | not run |
+| PostHog (`posthog`), Metabase (`metabase`) | API key | connect form, pattern check, `baseUrl` with the host filled in | fake provider | not run |
+| ClickHouse Cloud (`clickhouse`) | basic auth | key id and secret as Basic | fake provider | not run |
+| GrowthBook (`growthbook`), Sybill (`sybill`) | API key | specs in `packages/core/src/providers/extra.ts`, since the pinned catalog lacks them | fake provider | not run |
+| Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
+
+Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt` (connecting one fails with a `config_error`), GitHub user-to-server tokens, pre-registered (`static`) MCP clients, and narrowing a Google user token to one tool's scopes.
