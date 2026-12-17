@@ -140,10 +140,12 @@ Also:
 ### M8. Service and client (about 4 days)
 - `packages/server` on Hono: endpoints, service tokens scoped to connections, its own Postgres, a Docker image, a Bun single binary.
 - `packages/client`.
+- Connect links from the service are bearer links; groups come from the service's config (design §7).
 
 *Done when:*
-- The M2 refusal table and the M4 browser run pass through the client against the service.
+- The M2 refusal table and the M4 browser run pass through the client against the service. (`packages/server/test/service.test.ts`, and the `service` project in `testing/e2e`.)
 - A service token refuses connections it isn't scoped to.
+- CI builds the Docker image and the Bun binary and sends each a token request.
 
 ### M9. Remaining first providers (about 1 day each)
 - Google: OAuth scopes per method; service account with domain-wide delegation.
@@ -187,7 +189,7 @@ Also:
 ## 7. Open questions
 
 1. **License:** MIT, Apache-2.0 or ELv2, given the catalog dependency.
-2. **Groups in service mode:** an identity-provider sync, or a signed claim from the caller.
+2. **Groups in service mode:** M8 reads them from the service's config (a resolver or a map). An identity-provider sync or a signed claim from the caller is still open.
 3. **Proxy mode,** where tokens never leave the service: only if a caller needs it, after M8.
 4. **Publishing:** an npm scope, and when.
 5. **Shared access config with open-memory:** both read the same `groups(principal)` resolver and grants format. Decide after open-memory's M3 whether that becomes a tiny shared package; until then, a shared fixture keeps the formats in step.

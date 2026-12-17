@@ -1,0 +1,81 @@
+# @open-connect/server
+
+The open-connect engine as a standalone service: the same token checks, refresh and connect routes as the library, behind HTTP, with its own Postgres. Backends call it with `@open-connect/client` and a service token. The endpoints, status codes and the auth model are in [docs/design.md §7](../../docs/design.md#7-service-api).
+
+## Run it
+
+1. **A config file.** Start from [`open-connect.example.json`](open-connect.example.json): connections, tools, grants, groups, the origins a connect link may return to, and the callers. `{ "$env": "NAME" }` reads a value from the environment, so the file holds no secrets. A JS or TS module whose default export is the config works too, and can give `groups` as a function.
+2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers`, with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }`.
+3. **The environment:**
+
+   | Variable | |
+   |---|---|
+   | `OPEN_CONNECT_CONFIG` | the config file (or `--config <file>`) |
+   | `DATABASE_URL` | the service's own Postgres. Use a role only open-connect uses: it owns the schema (design §8) |
+   | `OPEN_CONNECT_KEY` | a base64 32-byte key: `openssl rand -base64 32`. Keep it outside the database |
+   | `OPEN_CONNECT_ENCRYPTION_KEYS` | instead of `OPEN_CONNECT_KEY` while rotating: `{"current":"k2","keys":{"k1":"…","k2":"…"}}` |
+   | `PUBLIC_URL` | the origin people and providers reach the service at, with no path |
+   | `PORT` | default 3000 |
+   | `OPEN_CONNECT_SCHEMA` | default `open_connect` |
+
+4. **The provider's callback URL** is `${PUBLIC_URL}/connect/callback`. Register it in each OAuth app.
+
+`serve` (the default command) checks the config and every connection's provider, applies pending migrations, then listens. It stops cleanly on SIGTERM.
+
+### With Node (22.18 or later)
+
+```sh
+pnpm install && pnpm build
+OPEN_CONNECT_CONFIG=./open-connect.json node packages/server/dist/main.js
+```
+
+`node packages/server/src/main.ts` runs the source directly once the workspace is built.
+
+### With Docker
+
+```sh
+docker build -f packages/server/Dockerfile -t open-connect-server .   # from the repository root
+docker run -p 3000:3000 \
+  -v "$PWD/open-connect.json:/config/open-connect.json:ro" -e OPEN_CONNECT_CONFIG=/config/open-connect.json \
+  -e DATABASE_URL -e OPEN_CONNECT_KEY -e PUBLIC_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e DWIGHT_SERVICE_TOKEN \
+  open-connect-server
+```
+
+The image runs as the `node` user, has a health check on `/healthz`, and its entrypoint takes the same commands: `docker run … open-connect-server rotate-key`.
+
+### As one binary, with Bun
+
+```sh
+pnpm --filter @open-connect/server build:binary   # needs Bun; writes packages/server/bin/open-connect-server
+OPEN_CONNECT_CONFIG=./open-connect.json packages/server/bin/open-connect-server
+```
+
+The binary embeds the provider catalog.
+
+## Call it
+
+```ts
+import { createClient } from "@open-connect/client";
+
+const connect = createClient({ url: "https://connect.internal.example.com", token: process.env.OPEN_CONNECT_SERVICE_TOKEN! });
+
+const { headers } = await connect.token({ connection: "linear", principal: { type: "user", id: "alice" }, tool: "linear.read" });
+// Throws a Refusal, the same class as the library's: not_connected comes with a connectUrl.
+```
+
+A connect link from `connect.connectUrl(...)` or a refusal is a bearer link: whoever opens it within 10 minutes connects their account to the principal it names. Send it only to that person, in a private message.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `serve` | the default: migrate, then serve |
+| `migrate` | apply pending migrations and exit |
+| `rotate-key` | re-encrypt every credential with the current key from `OPEN_CONNECT_ENCRYPTION_KEYS`; exits 1 while a row still uses an old key (design §9) |
+| `new-token` | print a new service token and its sha256 |
+
+## What it doesn't do
+
+- **Sign-in for people.** The connect routes run without `authenticate`, so the library's `/connect/connections` routes are off; use `/v1/connections` from a backend.
+- **Rate limits or request-size limits.** Only callers with a service token reach `/v1`; put the service behind your own gateway if it faces the internet.
+- **TLS.** Terminate it in front of the service; `PUBLIC_URL` should be `https://` in production, which also gives the browser cookie its `__Host-` prefix.

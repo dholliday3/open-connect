@@ -1,0 +1,117 @@
+import { readFile } from "node:fs/promises";
+import { extname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  type ConnectionDefinition,
+  type Grants,
+  type GroupResolver,
+  OpenConnectError,
+  type ToolDefinition,
+} from "@open-connect/core";
+
+/** One service caller: a backend with its own service token. */
+export interface CallerConfig {
+  /** The connections this caller may ask for tokens, links and lists on. */
+  connections: string[];
+  /** The sha256 of the caller's token, as hex. Safe to commit. */
+  tokenSha256?: string;
+  /** The token itself. In JSON, read it from the environment with `{ "$env": "NAME" }`. */
+  token?: string;
+}
+
+/** What the service's config file holds. Secrets come from the environment through `{ "$env": "NAME" }`. */
+export interface ServiceConfig {
+  connections: Record<string, ConnectionDefinition>;
+  tools?: Record<string, ToolDefinition>;
+  grants?: Grants;
+  /** A resolver (in a JS or TS config), or principal → group names (`{ "user:alice": ["support"] }`). */
+  groups?: GroupResolver | Record<string, string[]>;
+  /** Origins a connect link's `returnTo` may point at. */
+  allowedReturnOrigins?: string[];
+  /** Caller name → its service token and connections. The name is recorded in every audit event. */
+  callers: Record<string, CallerConfig>;
+}
+
+function configError(message: string): OpenConnectError {
+  return new OpenConnectError("config_error", message);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+/** Replaces every `{ "$env": "NAME" }` with that variable's value. A missing variable is an error. */
+export function resolveEnv(value: unknown, env: NodeJS.ProcessEnv, path = "config"): unknown {
+  if (Array.isArray(value)) return value.map((item, i) => resolveEnv(item, env, `${path}[${i}]`));
+  if (!isPlainObject(value)) return value;
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0] === "$env") {
+    const name = value.$env;
+    if (typeof name !== "string" || name === "") throw configError(`${path}: "$env" needs a variable name.`);
+    const found = env[name];
+    if (found === undefined || found === "")
+      throw configError(`${path} needs the environment variable ${name}.`);
+    return found;
+  }
+  return Object.fromEntries(keys.map((key) => [key, resolveEnv(value[key], env, `${path}.${key}`)]));
+}
+
+/** Checks the parts of a config the engine doesn't. The engine checks tools and grants at startup. */
+export function checkConfig(value: unknown): ServiceConfig {
+  if (!isPlainObject(value)) throw configError("The config must be an object.");
+  const { connections, callers, groups, allowedReturnOrigins } = value;
+  if (!isPlainObject(connections)) throw configError('The config needs "connections", an object.');
+  if (!isPlainObject(callers) || Object.keys(callers).length === 0) {
+    throw configError(
+      'The config needs "callers": at least one caller with a service token and its connections.',
+    );
+  }
+  for (const [name, caller] of Object.entries(callers)) {
+    if (!isPlainObject(caller) || !isStringList(caller.connections) || caller.connections.length === 0) {
+      throw configError(`Caller "${name}" needs "connections", a list of connection names.`);
+    }
+  }
+  if (
+    groups !== undefined &&
+    typeof groups !== "function" &&
+    !(isPlainObject(groups) && Object.values(groups).every(isStringList))
+  ) {
+    throw configError('"groups" must be a function, or an object of principal → list of group names.');
+  }
+  if (allowedReturnOrigins !== undefined && !isStringList(allowedReturnOrigins)) {
+    throw configError('"allowedReturnOrigins" must be a list of origins.');
+  }
+  return value as unknown as ServiceConfig;
+}
+
+/**
+ * Reads the config file: JSON, or a JS or TS module whose default export is the config (Node 22.18+
+ * strips TypeScript types). `{ "$env": "NAME" }` anywhere is replaced from the environment.
+ */
+export async function loadConfig(file: string, env: NodeJS.ProcessEnv = process.env): Promise<ServiceConfig> {
+  const path = resolve(file);
+  let raw: unknown;
+  if (extname(path) === ".json") {
+    let text: string;
+    try {
+      text = await readFile(path, "utf8");
+    } catch {
+      throw configError(`Couldn't read the config file ${path}.`);
+    }
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw configError(`The config file ${path} isn't valid JSON.`);
+    }
+  } else {
+    const module = (await import(pathToFileURL(path).href)) as { default?: unknown };
+    raw = module.default;
+  }
+  return checkConfig(resolveEnv(raw, env));
+}

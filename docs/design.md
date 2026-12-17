@@ -258,19 +258,54 @@ export default defineConnection({
 
 ## 7. Service API
 
-The same engine, behind HTTP with its own Postgres:
+The same engine, behind HTTP with its own Postgres. `packages/server` serves it on Hono; `packages/client` calls it.
 
-| Endpoint | Does |
+| Endpoint | Body or query | Answer |
+|---|---|---|
+| `POST /v1/token` | `{ connection, principal, tool, repositories? }` | `{ token, expiresAt?, headers }` or a refusal |
+| `POST /v1/tools/list` | `{ principal }` | `{ tools }`: the tools that pass both checks, on the caller's connections |
+| `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }`: a single-use connect link |
+| `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }`, without secrets, on the caller's connections |
+| `DELETE /v1/connections/:connection` | `?principal=user:alice` | `{ deleted, revokedAtProvider }` |
+| `/connect/...` | | the library's connect routes (section 6), as bearer links |
+| `GET /healthz` | | `{ ok: true }`; liveness, no database call |
+
+**Service tokens.**
+- Every `/v1` request sends `Authorization: Bearer <token>`. Each caller in the config has one token and a list of connections it may use.
+- The config holds the token's sha256 (`tokenSha256`), or the token itself read from the environment. Only hashes stay in memory, and a lookup compares against every caller in constant time.
+- A missing or unknown token gets `401 { error: "unauthenticated" }`.
+- A request for a connection outside the caller's list gets `403` refusal `not_granted`, and is audited with the caller (actions `token`, `connect_url`, `list_connections`, `revoke`). Lists leave out what the caller can't reach.
+- Every token request is audited with the caller's name in the `caller` column, through `token({ caller })`. Connect links and revokes are audited with the caller too.
+
+**Refusals** come back as the Refusal's JSON (`code`, `message`, and `connectUrl`, `missingScopes`, `providerStatus`, `providerError` where they apply), with a fixed status:
+
+| Code | Status |
 |---|---|
-| `POST /v1/token` | `{ connection, principal, tool }` → `{ token, expiresAt }` or a refusal |
-| `POST /v1/tools/list` | `{ principal }` → the tools that pass both checks |
-| `GET /connect/...` | the same connect routes as the library |
-| `GET /v1/connections`, `DELETE /v1/connections/:id` | list and revoke |
-| `GET /healthz` | liveness |
+| `not_granted`, `missing_scope` | 403 |
+| `not_connected`, `reconsent_required` | 409 |
+| `provider_error` | 502 |
+| `unavailable` | 503 |
 
-- **Service tokens:** each caller has one, and it limits which connections that caller may request.
-- **Client:** `open-connect/client` implements `token()` and `listTools()` over this API.
-- **Groups:** in service mode they come from a configured resolver, either an identity-provider sync or a signed claim from the caller.
+A malformed request is `400 { error: "bad_request", message }`. Anything unexpected is `unavailable`, and the error goes to the operator's log, never into the answer.
+
+**Connect links are bearer links.** The service has no session for the person, so it can't run `authenticate`. A trusted caller makes the link for a principal and sends it to that person privately; whoever opens it within 10 minutes connects their account to that principal. The routes keep everything else: Continue before the link is used, the browser cookie, the cross-site checks and the CSP. The library's `/connect/connections` routes need `authenticate`, so the service doesn't serve them; callers use `/v1/connections` instead.
+
+**Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
+
+**Client.** `createClient({ url, token })` has the library's `token()`, `listTools()`, `connectUrl()` and `connections.list()` / `.revoke()`. It throws the library's `Refusal`, rebuilt from the JSON, and `OpenConnectError("bad_request")` for a 400. A network failure, a 401, an unknown code or a body it can't read is `unavailable`. It never retries.
+
+**Running it.** One config file (JSON, or a JS or TS module whose default export is the config) plus the environment:
+
+| Variable | |
+|---|---|
+| `OPEN_CONNECT_CONFIG` | the config file, or `--config <file>` |
+| `DATABASE_URL` | the service's own Postgres (`OPEN_CONNECT_DATABASE_URL` wins if set) |
+| `OPEN_CONNECT_KEY` or `OPEN_CONNECT_ENCRYPTION_KEYS` | one base64 key (id `k1`), or the JSON key set that `rotate-key` reads |
+| `PUBLIC_URL` | the origin people and providers reach the service at, with no path; the callback is `${PUBLIC_URL}/connect/callback` |
+| `PORT` | default 3000 |
+| `OPEN_CONNECT_SCHEMA` | default `open_connect` |
+
+In JSON, `{ "$env": "NAME" }` anywhere is replaced by that variable, so secrets stay out of the file; a missing variable stops startup. `serve` checks the config and every connection's provider, applies pending migrations, then listens. It runs three ways: `node dist/main.js` (or `node src/main.ts` on Node 22.18+), the Docker image (`packages/server/Dockerfile`, non-root), and a Bun single binary (`build:binary`). `packages/server/README.md` has the commands.
 
 ## 8. Data model
 

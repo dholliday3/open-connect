@@ -1,0 +1,174 @@
+import { parseArgs } from "node:util";
+import { serve } from "@hono/node-server";
+import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@open-connect/core";
+import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@open-connect/postgres";
+import pg from "pg";
+import { hashToken, newToken } from "./callers.ts";
+import { loadConfig } from "./config.ts";
+import { createService } from "./service.ts";
+
+const USAGE = `Usage: open-connect-server [command] [--config <file>]
+
+Commands:
+  serve        Apply pending migrations, then serve the API (the default).
+  migrate      Apply pending migrations and exit.
+  rotate-key   Re-encrypt every credential with the current key; exits 1 while any row uses an old key.
+  new-token    Print a new service token and the sha256 to put in the config.
+
+Environment:
+  OPEN_CONNECT_CONFIG            The config file (JSON, or a JS/TS module), unless --config is given.
+  DATABASE_URL                   The service's own Postgres (OPEN_CONNECT_DATABASE_URL wins if set).
+  OPEN_CONNECT_ENCRYPTION_KEYS   {"current": "k2", "keys": {"k1": "<base64>", "k2": "<base64>"}}
+  OPEN_CONNECT_KEY               Or one base64 32-byte key, used as key id "k1".
+  PUBLIC_URL                     The origin people and providers reach the service at.
+  PORT                           Default 3000.
+  OPEN_CONNECT_SCHEMA            Default ${DEFAULT_SCHEMA}.
+`;
+
+function need(env: NodeJS.ProcessEnv, name: string, why: string): string {
+  const value = env[name];
+  if (!value) throw new OpenConnectError("config_error", `Set ${name}: ${why}.`);
+  return value;
+}
+
+function databaseUrl(env: NodeJS.ProcessEnv): string {
+  return (
+    env.OPEN_CONNECT_DATABASE_URL ||
+    need(env, "DATABASE_URL", "the service keeps credentials in its own Postgres")
+  );
+}
+
+export function encryptionKeys(env: NodeJS.ProcessEnv): EncryptionKeys {
+  const json = env.OPEN_CONNECT_ENCRYPTION_KEYS;
+  const single = env.OPEN_CONNECT_KEY;
+  if (json && single) {
+    throw new OpenConnectError(
+      "config_error",
+      "Set OPEN_CONNECT_ENCRYPTION_KEYS or OPEN_CONNECT_KEY, not both.",
+    );
+  }
+  if (single) return { current: "k1", keys: { k1: single } };
+  if (!json) {
+    throw new OpenConnectError(
+      "config_error",
+      "Set OPEN_CONNECT_KEY to a base64 32-byte key (`openssl rand -base64 32`), or OPEN_CONNECT_ENCRYPTION_KEYS.",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new OpenConnectError("config_error", "OPEN_CONNECT_ENCRYPTION_KEYS isn't valid JSON.");
+  }
+  const keys = parsed as EncryptionKeys;
+  if (typeof keys?.current !== "string" || typeof keys.keys !== "object" || keys.keys === null) {
+    throw new OpenConnectError("config_error", 'OPEN_CONNECT_ENCRYPTION_KEYS needs "current" and "keys".');
+  }
+  return keys;
+}
+
+function port(env: NodeJS.ProcessEnv): number {
+  const value = Number(env.PORT ?? 3000);
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    throw new OpenConnectError("config_error", `PORT "${env.PORT}" isn't a port number.`);
+  }
+  return value;
+}
+
+/**
+ * Runs one command. `serve` resolves once the server listens and keeps the process alive; it closes
+ * the server and the pool on SIGTERM or SIGINT. Other commands resolve with an exit code.
+ */
+export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<number | undefined> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: { config: { type: "string" }, help: { type: "boolean" } },
+  });
+  const command = positionals[0] ?? "serve";
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (command === "new-token") {
+    const token = newToken();
+    process.stdout.write(
+      `token:       ${token}\ntokenSha256: ${hashToken(token)}\n\nGive the token to the caller as a secret. Put tokenSha256 in its entry under "callers".\n`,
+    );
+    return 0;
+  }
+  if (command !== "serve" && command !== "migrate" && command !== "rotate-key") {
+    process.stderr.write(`Unknown command "${command}".\n\n${USAGE}`);
+    return 1;
+  }
+
+  const schema = env.OPEN_CONNECT_SCHEMA || DEFAULT_SCHEMA;
+  if (command === "serve") {
+    // Check everything, the catalog included, before touching the database, so a bad config fails fast.
+    const config = await loadConfig(
+      values.config ?? need(env, "OPEN_CONNECT_CONFIG", "the path of the service's config file"),
+      env,
+    );
+    const publicUrl = need(env, "PUBLIC_URL", "the origin people and providers reach the service at");
+    const keys = encryptionKeys(env);
+    const listenPort = port(env);
+    const pool = new pg.Pool({ connectionString: databaseUrl(env) });
+    try {
+      const service = createService({
+        ...config,
+        storage: postgresStorage(pool, { schema }),
+        encryptionKeys: keys,
+        publicUrl,
+        onError: (error) => process.stderr.write(`open-connect: ${error.message}\n`),
+      });
+      await migrate(pool, { schema });
+      const server = serve({ fetch: service.fetch, port: listenPort }, (info) =>
+        process.stdout.write(
+          `open-connect service listening on port ${info.port}, public URL ${publicUrl}\n`,
+        ),
+      );
+      server.on("error", (error) => {
+        process.stderr.write(`open-connect: couldn't listen on port ${listenPort}: ${error.message}\n`);
+        process.exitCode = 1;
+        void pool.end();
+      });
+      const stop = () => {
+        server.close();
+        void pool.end();
+      };
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+    } catch (error) {
+      await pool.end();
+      throw error;
+    }
+    return undefined;
+  }
+
+  const keys = command === "rotate-key" ? encryptionKeys(env) : undefined;
+  const pool = new pg.Pool({ connectionString: databaseUrl(env), max: 2 });
+  try {
+    if (command === "migrate") {
+      const applied = await migrate(pool, { schema });
+      process.stdout.write(
+        applied.length
+          ? `Applied migrations ${applied.join(", ")} to ${schema}.\n`
+          : `${schema} is up to date.\n`,
+      );
+      return 0;
+    }
+    const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });
+    process.stdout.write(
+      `Re-encrypted ${result.credentials} credentials and ${result.registrations} registrations with key "${keys!.current}".\n`,
+    );
+    if (result.remaining > 0) {
+      process.stderr.write(
+        `${result.remaining} rows still use an old key. Check every process uses "${keys!.current}" as current, then run rotate-key again.\n`,
+      );
+      return 1;
+    }
+    return 0;
+  } finally {
+    await pool.end();
+  }
+}

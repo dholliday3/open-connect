@@ -1,0 +1,317 @@
+import {
+  type AuditEvent,
+  type GroupResolver,
+  isRefusal,
+  type OpenConnect,
+  OpenConnectError,
+  type OpenConnectOptions,
+  openConnect,
+  type Principal,
+  parsePrincipal,
+  principalKey,
+  Refusal,
+  type RefusalCode,
+  type TokenRequest,
+} from "@open-connect/core";
+import { type Context, Hono } from "hono";
+import { type Caller, callerTable } from "./callers.ts";
+import type { ServiceConfig } from "./config.ts";
+
+/** The service's options: its config file, plus what the process supplies (storage, keys, URL). */
+export interface ServiceOptions
+  extends ServiceConfig,
+    Pick<OpenConnectOptions, "storage" | "encryptionKeys" | "fetch" | "now" | "onError"> {
+  /** The origin the service is reachable at, for example `https://connect.example.com`. */
+  publicUrl: string;
+}
+
+/** How each refusal code maps to an HTTP status. Stable: clients may rely on it. */
+export const REFUSAL_STATUS: Readonly<Record<RefusalCode, 403 | 409 | 502 | 503>> = Object.freeze({
+  not_granted: 403,
+  missing_scope: 403,
+  not_connected: 409,
+  reconsent_required: 409,
+  provider_error: 502,
+  unavailable: 503,
+});
+
+function validPrincipal(value: unknown): value is Principal {
+  if (typeof value !== "object" || value === null) return false;
+  const { type, id } = value as Record<string, unknown>;
+  return (type === "user" || type === "agent" || type === "app") && typeof id === "string" && id !== "";
+}
+
+function groupResolver(groups: ServiceConfig["groups"]): GroupResolver | undefined {
+  if (groups === undefined || typeof groups === "function") return groups;
+  return (principal) => {
+    const key = principalKey(principal);
+    return Object.hasOwn(groups, key) ? (groups[key] ?? []) : [];
+  };
+}
+
+/** The public URL must be a bare origin: the connect routes are mounted at `/connect` under it. */
+function originOf(publicUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(publicUrl);
+  } catch {
+    throw new OpenConnectError("config_error", `PUBLIC_URL "${publicUrl}" isn't a URL.`);
+  }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    throw new OpenConnectError(
+      "config_error",
+      `PUBLIC_URL must be an http(s) origin with no path, like https://connect.example.com; got "${publicUrl}".`,
+    );
+  }
+  return url.origin;
+}
+
+type Env = { Variables: { caller: Caller } };
+
+export interface Service {
+  /** The whole service as a Web `Request → Response` handler. */
+  fetch(request: Request): Promise<Response>;
+  /** The engine behind the service, for tests and operators (audit, rotation). */
+  connect: OpenConnect;
+}
+
+/**
+ * The open-connect service: the same engine as the library, behind HTTP (design §7). Callers
+ * authenticate with a service token scoped to named connections; every token request is audited
+ * with the caller's name. Connect links are bearer links: a trusted caller makes one for a
+ * principal and sends it to that person privately.
+ */
+export function createService(options: ServiceOptions): Service {
+  const origin = originOf(options.publicUrl);
+  const { callers, groups, publicUrl: _publicUrl, ...engineOptions } = options;
+  const resolver = groupResolver(groups);
+  const connect = openConnect({
+    ...engineOptions,
+    ...(resolver ? { groups: resolver } : {}),
+    baseUrl: `${origin}/connect`,
+    allowBearerLinks: true,
+  });
+  // Configs come from files, so check every provider now rather than on the first request.
+  for (const name of Object.keys(options.connections)) connect.engine.providerFor(name);
+  const identify = callerTable(callers, options.connections);
+  const tools = options.tools ?? {};
+  const handler = connect.handler;
+
+  function report(error: unknown): void {
+    if (!(error instanceof Error)) return;
+    try {
+      options.onError?.(error);
+    } catch {
+      // A failing error hook must not change the answer.
+    }
+  }
+
+  function refuse(c: Context<Env>, refusal: Refusal): Response {
+    return c.json(refusal.toJSON(), REFUSAL_STATUS[refusal.code]);
+  }
+
+  function badRequest(c: Context<Env>, message: string): Response {
+    return c.json({ error: "bad_request", message }, 400);
+  }
+
+  /** Anything but a Refusal or a bad request is `unavailable`; the error goes to onError only. */
+  function failed(c: Context<Env>, error: unknown): Response {
+    if (isRefusal(error)) return refuse(c, error);
+    if (error instanceof OpenConnectError && error.code === "bad_request")
+      return badRequest(c, error.message);
+    report(error);
+    return refuse(c, new Refusal("unavailable", "The open-connect service couldn't do that. Try again."));
+  }
+
+  async function audit(event: Omit<AuditEvent, "at">): Promise<void> {
+    try {
+      await connect.engine.audit(event);
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  /** Refuses, and audits, a request for a connection outside the caller's service token. */
+  async function outOfScope(
+    c: Context<Env>,
+    action: string,
+    connection: unknown,
+    principal: unknown,
+    tool?: unknown,
+  ): Promise<Response> {
+    const caller = c.get("caller");
+    await audit({
+      action,
+      decision: "refused",
+      code: "not_granted",
+      connection: String(connection),
+      ...(validPrincipal(principal) ? { principal } : {}),
+      ...(tool !== undefined ? { tool: String(tool) } : {}),
+      caller: caller.name,
+    });
+    return refuse(
+      c,
+      new Refusal(
+        "not_granted",
+        `This service token isn't allowed connection "${String(connection)}". Add it to caller "${caller.name}"'s connections in the service config.`,
+      ),
+    );
+  }
+
+  async function jsonBody(c: Context<Env>): Promise<Record<string, unknown> | Response> {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return badRequest(c, "Send a JSON object.");
+    }
+    if (typeof body !== "object" || body === null || Array.isArray(body))
+      return badRequest(c, "Send a JSON object.");
+    return body as Record<string, unknown>;
+  }
+
+  const inScope = (c: Context<Env>, connection: unknown): connection is string =>
+    typeof connection === "string" && c.get("caller").connections.has(connection);
+
+  const app = new Hono<Env>();
+
+  app.get("/healthz", (c) => c.json({ ok: true }));
+
+  // The same connect routes as the library. The link names the principal; whoever opens it connects.
+  app.all("/connect/*", (c) => handler(c.req.raw));
+
+  app.use("/v1/*", async (c, next) => {
+    c.header("cache-control", "no-store");
+    const caller = identify(c.req.header("authorization"));
+    if (!caller) {
+      c.header("www-authenticate", "Bearer");
+      return c.json(
+        { error: "unauthenticated", message: "Send a valid service token as a Bearer token." },
+        401,
+      );
+    }
+    c.set("caller", caller);
+    await next();
+  });
+
+  app.post("/v1/token", async (c) => {
+    const body = await jsonBody(c);
+    if (body instanceof Response) return body;
+    if (!inScope(c, body.connection))
+      return outOfScope(c, "token", body.connection, body.principal, body.tool);
+    const request = {
+      connection: body.connection,
+      principal: body.principal,
+      tool: body.tool,
+      ...(body.repositories !== undefined ? { repositories: body.repositories } : {}),
+      caller: c.get("caller").name,
+    } as TokenRequest;
+    try {
+      return c.json(await connect.token(request));
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.post("/v1/tools/list", async (c) => {
+    const body = await jsonBody(c);
+    if (body instanceof Response) return body;
+    try {
+      const names = await connect.listTools(body.principal as Principal);
+      return c.json({ tools: names.filter((name) => inScope(c, tools[name]?.connection)) });
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.post("/v1/connect-url", async (c) => {
+    const body = await jsonBody(c);
+    if (body instanceof Response) return body;
+    if (!inScope(c, body.connection)) return outOfScope(c, "connect_url", body.connection, body.principal);
+    if (!validPrincipal(body.principal)) {
+      return badRequest(c, "A principal needs a type (user, agent or app) and an id.");
+    }
+    const { returnTo, scopes } = body;
+    if (returnTo !== undefined && typeof returnTo !== "string")
+      return badRequest(c, "returnTo must be a URL.");
+    if (scopes !== undefined && !(Array.isArray(scopes) && scopes.every((s) => typeof s === "string"))) {
+      return badRequest(c, "scopes must be a list of scope names.");
+    }
+    try {
+      const url = await connect.connectUrl({
+        connection: body.connection,
+        principal: body.principal,
+        ...(returnTo !== undefined ? { returnTo } : {}),
+        ...(scopes !== undefined ? { scopes: scopes as string[] } : {}),
+      });
+      await audit({
+        action: "connect_url",
+        decision: "allowed",
+        connection: body.connection,
+        principal: body.principal,
+        caller: c.get("caller").name,
+      });
+      return c.json({ url });
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  function principalParam(c: Context<Env>): Principal | null | undefined {
+    const raw = c.req.query("principal");
+    return raw === undefined ? undefined : parsePrincipal(raw);
+  }
+
+  app.get("/v1/connections", async (c) => {
+    const principal = principalParam(c);
+    if (principal === null) return badRequest(c, 'principal must look like "user:alice".');
+    const connection = c.req.query("connection");
+    if (connection !== undefined && !inScope(c, connection)) {
+      return outOfScope(c, "list_connections", connection, principal);
+    }
+    try {
+      const rows = await connect.connections.list({
+        ...(principal ? { principal } : {}),
+        ...(connection !== undefined ? { connection } : {}),
+      });
+      return c.json({ connections: rows.filter((row) => inScope(c, row.connection)) });
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.delete("/v1/connections/:connection", async (c) => {
+    const connection = c.req.param("connection");
+    const principal = principalParam(c);
+    if (!principal) return badRequest(c, "Name whose connection to revoke with ?principal=user:alice.");
+    if (!inScope(c, connection)) return outOfScope(c, "revoke", connection, principal);
+    try {
+      const result = await connect.connections.revoke(connection, principal);
+      await audit({
+        action: "revoke",
+        decision: "allowed",
+        connection,
+        principal,
+        caller: c.get("caller").name,
+      });
+      return c.json(result);
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.notFound((c) =>
+    c.json({ error: "not_found", message: "No such endpoint. See docs/design.md §7." }, 404),
+  );
+  app.onError((error, c) => failed(c as Context<Env>, error));
+
+  return {
+    fetch: async (request) => app.fetch(request),
+    connect,
+  };
+}
