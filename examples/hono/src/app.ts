@@ -15,7 +15,8 @@ function layout(body: string): string {
 const SCRIPT = `for (const button of document.querySelectorAll("[data-disconnect]")) {
   button.addEventListener("click", async () => {
     const response = await fetch("/connect/connections/" + encodeURIComponent(button.dataset.disconnect), { method: "DELETE" });
-    location.href = "/?" + (response.ok ? "disconnected=" + encodeURIComponent(button.dataset.disconnect) : "failed=1");
+    const result = response.ok ? await response.json() : undefined;
+    location.href = "/?" + (result ? "disconnected=" + encodeURIComponent(button.dataset.disconnect) + (result.revokedAtProvider ? "&revoked=1" : "") : "failed=1");
   });
 }`;
 
@@ -53,7 +54,7 @@ export function createApp(connect: OpenConnect, tools: string[], publicUrl: stri
     const notes = [
       query.connected && `<p class="note" role="status">Connected ${escapeHtml(query.connected)}.</p>`,
       query.disconnected &&
-        `<p class="note" role="status">Disconnected ${escapeHtml(query.disconnected)}.</p>`,
+        `<p class="note" role="status">Disconnected ${escapeHtml(query.disconnected)}${query.revoked ? " (revoked at provider)" : ""}.</p>`,
       query.connect_error &&
         `<p class="note error" role="status">Couldn't connect ${escapeHtml(query.connection ?? "")}: ${escapeHtml(query.connect_error)}.</p>`,
     ]

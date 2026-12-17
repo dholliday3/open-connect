@@ -1,12 +1,12 @@
 import type { createEngine } from "./engine.js";
-import { FLOW_TARGET, type FlowTarget, type FormField, stateCookieKey } from "./engine.js";
+import { FLOW_TARGET, FLOW_TTL_MS, type FlowTarget, type FormField, stateCookieKey } from "./engine.js";
 import { isRefusal, OpenConnectError } from "./errors.js";
 import type { Principal } from "./types.js";
 
 type Engine = ReturnType<typeof createEngine>;
 
 // The cookie lives as long as the OAuth state it belongs to.
-const COOKIE_MAX_AGE_S = 10 * 60;
+const COOKIE_MAX_AGE_S = FLOW_TTL_MS / 1000;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "cache-control": "no-store",
@@ -51,6 +51,12 @@ function withParams(url: string, params: Record<string, string>): string {
  */
 export function createHandler(engine: Engine) {
   const { options } = engine;
+  if (!options.authenticate && options.allowBearerLinks !== true) {
+    throw new OpenConnectError(
+      "config_error",
+      "The connect routes need an authenticate option, so a link only works for the person it was made for. To serve bearer links instead, set allowBearerLinks: true.",
+    );
+  }
   const base = new URL(options.baseUrl.replace(/\/+$/, ""));
   const basePath = base.pathname === "/" ? "" : base.pathname;
   const secure = base.protocol === "https:";
@@ -89,8 +95,13 @@ export function createHandler(engine: Engine) {
     return new Response(null, { status: 303, headers });
   }
 
+  // Over https the cookie takes the __Host- prefix: browsers then refuse it from a sibling
+  // subdomain or plain http, so nobody can plant their own flow's cookie in someone's browser.
+  // The prefix requires Path=/. Plain http (local development) gets no prefix and the callback path.
+  const cookieName = (key: string) => (secure ? `__Host-oc_${key}` : `oc_${key}`);
   function cookie(name: string, value: string, maxAge: number): string {
-    return `${name}=${value}; Path=${basePath}/callback; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+    const path = secure ? "/" : `${basePath}/callback`;
+    return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
   }
 
   /** A page for a failed flow. Only messages written for people are shown; anything else is generic. */
@@ -139,40 +150,69 @@ export function createHandler(engine: Engine) {
     return response;
   }
 
-  async function startConnect(request: Request, url: URL, connection: string): Promise<Response> {
+  /**
+   * A GET of a connect link only shows a Continue button. Link previews, mail scanners and
+   * frameworks that fetch a redirect target on the server all send GETs, and must not use the link up.
+   */
+  function continuePage(url: URL, connection: string): Response {
     const session = url.searchParams.get("session");
-    if (!session)
+    if (!session) {
       return page(
         400,
         "Couldn't connect",
         "<p>This link is missing its session. Ask the app for a new link.</p>",
       );
+    }
+    return page(
+      200,
+      `Connect ${connection}`,
+      `<form method="post" action="${escapeHtml(`${base.origin}${basePath}/${encodeURIComponent(connection)}`)}"><input type="hidden" name="session" value="${escapeHtml(session)}"><button type="submit">Continue</button></form>`,
+    );
+  }
+
+  async function startConnect(request: Request, connection: string): Promise<Response> {
+    const form = await readForm(request);
+    if (form instanceof Response) return form;
+    const session = form.get("session");
+    if (typeof session !== "string" || session === "") {
+      return page(
+        400,
+        "Couldn't connect",
+        "<p>This link is missing its session. Ask the app for a new link.</p>",
+      );
+    }
     try {
-      const begun = await engine.beginConnect(session, await signedIn(request));
-      if (begun.connection !== connection) {
-        return page(
-          400,
-          "Couldn't connect",
-          "<p>This link doesn't match its connection. Ask the app for a new link.</p>",
-        );
-      }
+      const begun = await engine.beginConnect(session, await signedIn(request), connection);
       if (begun.kind === "form") {
         return formPage(begun.connection, begun.formToken, begun.fields);
       }
-      return redirect(begun.url, [cookie(`oc_${begun.cookieKey}`, begun.browserNonce, COOKIE_MAX_AGE_S)]);
+      return redirect(begun.url, [cookie(cookieName(begun.cookieKey), begun.browserNonce, COOKIE_MAX_AGE_S)]);
     } catch (error) {
       return failure(error);
     }
   }
 
+  async function readForm(request: Request): Promise<FormData | Response> {
+    const type = request.headers.get("content-type") ?? "";
+    if (!type.startsWith("application/x-www-form-urlencoded") && !type.startsWith("multipart/form-data")) {
+      return page(415, "Couldn't connect", "<p>Send the connect form as a form.</p>");
+    }
+    try {
+      return await request.formData();
+    } catch {
+      return page(400, "Couldn't connect", "<p>The form couldn't be read. Start the connect flow again.</p>");
+    }
+  }
+
   async function callback(request: Request, url: URL): Promise<Response> {
     const state = url.searchParams.get("state");
-    const name = state ? `oc_${stateCookieKey(state)}` : undefined;
+    const name = state ? cookieName(stateCookieKey(state)) : undefined;
     const clear = name ? [cookie(name, "", 0)] : [];
     try {
       const result = await engine.finishConnect(
         url.searchParams,
         name ? readCookie(request, name) : undefined,
+        await signedIn(request),
       );
       return finished(result.connection, result.returnTo, clear);
     } catch (error) {
@@ -195,16 +235,8 @@ export function createHandler(engine: Engine) {
   }
 
   async function submit(request: Request): Promise<Response> {
-    const type = request.headers.get("content-type") ?? "";
-    if (!type.startsWith("application/x-www-form-urlencoded") && !type.startsWith("multipart/form-data")) {
-      return page(415, "Couldn't connect", "<p>Send the connect form as a form.</p>");
-    }
-    let form: FormData;
-    try {
-      form = await request.formData();
-    } catch {
-      return page(400, "Couldn't connect", "<p>The form couldn't be read. Start the connect flow again.</p>");
-    }
+    const form = await readForm(request);
+    if (form instanceof Response) return form;
     const formToken = form.get("form");
     if (typeof formToken !== "string" || formToken === "") {
       return page(
@@ -309,8 +341,9 @@ export function createHandler(engine: Engine) {
     if (first === "callback" && rest.length === 0 && request.method === "GET") return callback(request, url);
     if (first === "form" && rest.length === 0 && request.method === "POST") return submit(request);
     if (first === "connections") return connections(request, rest);
-    if (first && rest.length === 0 && request.method === "GET" && Object.hasOwn(options.connections, first)) {
-      return startConnect(request, url, first);
+    if (first && rest.length === 0 && Object.hasOwn(options.connections, first)) {
+      if (request.method === "GET") return continuePage(url, first);
+      if (request.method === "POST") return startConnect(request, first);
     }
     return json(404, { error: "not_found", message: "Not a connect route." });
   };

@@ -38,6 +38,7 @@ function info(row: CredentialRow): ConnectionInfo {
 export function openConnect(options: OpenConnectOptions) {
   const engine = createEngine(options);
   const checks = createChecks(engine);
+  let handler: ((request: Request) => Promise<Response>) | undefined;
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
     token: (request: TokenRequest): Promise<TokenResult> => checks.token(request),
@@ -55,8 +56,14 @@ export function openConnect(options: OpenConnectOptions) {
     audit: {
       list: (query: { limit: number }) => engine.storage.listAudit(query),
     },
-    /** The connect routes, as `(Request) => Promise<Response>`; mount it at `baseUrl`. */
-    handler: createHandler(engine),
+    /**
+     * The connect routes, as `(Request) => Promise<Response>`; mount it at `baseUrl`. Reading it
+     * throws a config_error unless the options set `authenticate` or `allowBearerLinks`.
+     */
+    get handler() {
+      handler ??= createHandler(engine);
+      return handler;
+    },
     /** Lower-level engine for routes, the service and adapters. */
     engine,
   };

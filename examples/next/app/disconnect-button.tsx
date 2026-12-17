@@ -6,7 +6,12 @@ export function DisconnectButton({ connection }: { connection: string }) {
     const response = await fetch(`/api/connect/connections/${encodeURIComponent(connection)}`, {
       method: "DELETE",
     });
-    window.location.href = response.ok ? `/?disconnected=${encodeURIComponent(connection)}` : "/?failed=1";
+    if (!response.ok) {
+      window.location.href = "/?failed=1";
+      return;
+    }
+    const { revokedAtProvider } = (await response.json()) as { revokedAtProvider: boolean };
+    window.location.href = `/?disconnected=${encodeURIComponent(connection)}${revokedAtProvider ? "&revoked=1" : ""}`;
   }
   return (
     <button type="button" onClick={disconnect}>

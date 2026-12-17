@@ -52,6 +52,7 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
     grants: { "linear:read": ["user:alice", "user:bob"], "posthog:read": ["user:alice"] },
     now: () => new Date(clock.now),
     onError: (error) => errors.push(error),
+    allowBearerLinks: true,
     ...rest,
   });
   return { oc, storage, clock, provider, errors };
@@ -65,7 +66,7 @@ class Browser {
   async fetch(handler: (r: Request) => Promise<Response>, url: string, init: RequestInit = {}) {
     const path = new URL(url).pathname;
     const sent = [...this.cookies]
-      .filter(([, c]) => path === c.path || path.startsWith(`${c.path}/`))
+      .filter(([, c]) => c.path === "/" || path === c.path || path.startsWith(`${c.path}/`))
       .map(([name, c]) => `${name}=${c.value}`)
       .join("; ");
     const headers = new Headers(init.headers);
@@ -81,6 +82,25 @@ class Browser {
     }
     return response;
   }
+
+  /** Opens a connect link the way a person does: the link shows a Continue button, and they press it. */
+  async open(handler: (r: Request) => Promise<Response>, url: string) {
+    const shown = await this.fetch(handler, url);
+    if (shown.status !== 200) return shown;
+    const html = await shown.text();
+    const action = /<form method="post" action="([^"]+)"/.exec(html)?.[1];
+    const session = /name="session" value="([^"]+)"/.exec(html)?.[1];
+    if (!action || !session) throw new Error(`expected a Continue page, got: ${html}`);
+    return this.fetch(handler, unescapeHtml(action), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ session: unescapeHtml(session) }).toString(),
+    });
+  }
+}
+
+function unescapeHtml(value: string): string {
+  return value.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
 }
 
 function link(
@@ -94,7 +114,7 @@ function link(
 
 /** Opens a connect link in a browser and clicks Allow (or Deny). Returns the callback response. */
 async function consent(s: Setup, browser: Browser, url: string, deny = false) {
-  const start = await browser.fetch(s.oc.handler, url);
+  const start = await browser.open(s.oc.handler, url);
   expect(start.status).toBe(303);
   const callback = await s.provider.approve(start.headers.get("location")!, { deny });
   return { start, callback, response: await browser.fetch(s.oc.handler, callback) };
@@ -112,7 +132,7 @@ describe("connect routes refuse what they must", () => {
     const s = await setup();
     // Alice starts; the callback URL is replayed in another browser (a login-CSRF or a stolen link).
     const alices = new Browser();
-    const start = await alices.fetch(s.oc.handler, await link(s.oc));
+    const start = await alices.open(s.oc.handler, await link(s.oc));
     const callback = await s.provider.approve(start.headers.get("location")!);
     const other = await new Browser().fetch(s.oc.handler, callback);
     expect(other.status).toBe(400);
@@ -128,8 +148,8 @@ describe("connect routes refuse what they must", () => {
   it("won't take a browser cookie from another connect flow", async () => {
     const s = await setup();
     const browser = new Browser();
-    const first = await browser.fetch(s.oc.handler, await link(s.oc));
-    const second = await browser.fetch(s.oc.handler, await link(s.oc));
+    const first = await browser.open(s.oc.handler, await link(s.oc));
+    const second = await browser.open(s.oc.handler, await link(s.oc));
     // Swap the two cookies' values: each callback now finds the other flow's nonce.
     const [a, b] = [...browser.cookies.values()];
     [a!.value, b!.value] = [b!.value, a!.value];
@@ -142,8 +162,8 @@ describe("connect routes refuse what they must", () => {
   it("opens a link only once", async () => {
     const s = await setup();
     const url = await link(s.oc);
-    expect((await new Browser().fetch(s.oc.handler, url)).status).toBe(303);
-    const again = await new Browser().fetch(s.oc.handler, url);
+    expect((await new Browser().open(s.oc.handler, url)).status).toBe(303);
+    const again = await new Browser().open(s.oc.handler, url);
     expect(again.status).toBe(400);
     expect(await again.text()).toContain("expired or was already used");
   });
@@ -152,29 +172,78 @@ describe("connect routes refuse what they must", () => {
     const s = await setup();
     const url = await link(s.oc);
     s.clock.now += 10 * 60 * 1000;
-    expect((await new Browser().fetch(s.oc.handler, url)).status).toBe(400);
+    expect((await new Browser().open(s.oc.handler, url)).status).toBe(400);
   });
 
-  it("won't open a link under another connection's path", async () => {
+  it("won't open a link under another connection's path, and keeps the link", async () => {
     const s = await setup();
-    const url = (await link(s.oc)).replace("/connect/linear?", "/connect/posthog?");
-    const response = await new Browser().fetch(s.oc.handler, url);
+    const url = await link(s.oc);
+    const response = await new Browser().open(
+      s.oc.handler,
+      url.replace("/connect/linear?", "/connect/posthog?"),
+    );
     expect(response.status).toBe(400);
-    expect(await response.text()).toContain("doesn't match");
+    expect(await response.text()).toContain("doesn&#39;t match its connection");
+    expect((await new Browser().open(s.oc.handler, url)).status).toBe(303);
   });
 
-  it("with authenticate, opens a link only for the person it was made for", async () => {
+  it("with authenticate, opens a link only for the person it was made for, and keeps it for them", async () => {
     let signedIn: Principal | null = bob;
-    const s = await setup({}, { authenticate: () => signedIn });
-    const asBob = await new Browser().fetch(s.oc.handler, await link(s.oc, alice));
+    const s = await setup({}, { authenticate: () => signedIn, allowBearerLinks: false });
+    const url = await link(s.oc, alice);
+    const asBob = await new Browser().open(s.oc.handler, url);
     expect(asBob.status).toBe(400);
     expect(await asBob.text()).toContain("made for someone else");
     signedIn = null;
-    expect((await new Browser().fetch(s.oc.handler, await link(s.oc, alice))).status).toBe(400);
+    const signedOut = await new Browser().open(s.oc.handler, url);
+    expect(signedOut.status).toBe(400);
+    expect(await signedOut.text()).toContain("Sign in");
+    // Neither refusal used the link up: Alice opens the same link and connects.
     signedIn = alice;
-    const { response } = await consent(s, new Browser(), await link(s.oc, alice));
+    const { response } = await consent(s, new Browser(), url);
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe(`${RETURN}?connected=linear`);
+  });
+
+  it("won't finish a connect for someone other than who started it", async () => {
+    // A cookie planted in Bob's browser, or Bob following Alice's callback: the callback checks who's signed in.
+    let signedIn: Principal | null = alice;
+    const s = await setup({}, { authenticate: () => signedIn, allowBearerLinks: false });
+    const browser = new Browser();
+    const start = await browser.open(s.oc.handler, await link(s.oc, alice));
+    const callback = await s.provider.approve(start.headers.get("location")!);
+    signedIn = bob;
+    const response = await browser.fetch(s.oc.handler, callback);
+    expect(response.status).toBe(400);
+    expect(response.headers.get("location")).toBeNull();
+    expect(await response.text()).toContain("someone other than who started");
+    expect(await s.oc.connections.list({ principal: alice })).toEqual([]);
+    expect(await s.oc.connections.list({ principal: bob })).toEqual([]);
+  });
+
+  it("doesn't use a link up when it's only fetched, as a link preview or a server-side redirect would", async () => {
+    const s = await setup();
+    const url = await link(s.oc);
+    for (let i = 0; i < 3; i++) {
+      const shown = await new Browser().fetch(s.oc.handler, url);
+      expect(shown.status).toBe(200);
+      expect(await shown.text()).toContain("Continue");
+    }
+    const { response } = await consent(s, new Browser(), url);
+    expect(response.headers.get("location")).toBe(`${RETURN}?connected=linear`);
+  });
+
+  it("won't serve the connect routes without authenticate unless bearer links are allowed", async () => {
+    const s = await setup({}, { allowBearerLinks: undefined });
+    let error: unknown;
+    try {
+      void s.oc.handler;
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toMatchObject({ code: "config_error" });
+    // Apps that never mount the routes still work: tokens and connect URLs don't need either option.
+    expect(await link(s.oc)).toContain("/connect/linear?session=");
   });
 
   it("refuses connection names that clash with its routes or aren't path-safe", async () => {
@@ -235,7 +304,7 @@ describe("connect routes refuse what they must", () => {
     const s = await setup({}, { storage });
     const url = await link(s.oc);
     vi.spyOn(storage, "takeFlow").mockRejectedValueOnce(new Error("connection to db-internal:5432 refused"));
-    const response = await new Browser().fetch(s.oc.handler, url);
+    const response = await new Browser().open(s.oc.handler, url);
     expect(response.status).toBe(500);
     const body = await response.text();
     expect(body).not.toContain("db-internal");
@@ -250,8 +319,9 @@ describe("connecting through the routes", () => {
     const { start, response } = await consent(s, browser, await link(s.oc));
 
     const cookie = start.headers.getSetCookie()[0]!;
+    // Over https the cookie is __Host- prefixed, so a sibling subdomain or plain http can't plant one.
     expect(cookie).toMatch(
-      /^oc_[A-Za-z0-9_-]{16}=[^;]+; Path=\/connect\/callback; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/,
+      /^__Host-oc_[A-Za-z0-9_-]{16}=[^;]+; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/,
     );
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe(`${RETURN}?connected=linear`);
@@ -272,6 +342,17 @@ describe("connecting through the routes", () => {
     expect(refused.code).toBe("not_connected");
   });
 
+  it("keeps a connect that worked when the audit write after it fails", async () => {
+    const storage = memoryStorage();
+    const s = await setup({}, { storage });
+    const url = await link(s.oc);
+    vi.spyOn(storage, "appendAudit").mockRejectedValueOnce(new Error("audit table full"));
+    const { response } = await consent(s, new Browser(), url);
+    expect(response.headers.get("location")).toBe(`${RETURN}?connected=linear`);
+    expect(await s.oc.connections.list({ principal: alice })).toHaveLength(1);
+    expect(s.errors.map((e) => e.message)).toEqual(["audit table full"]);
+  });
+
   it("shows a page when there is no return_to", async () => {
     const s = await setup();
     const { response } = await consent(s, new Browser(), await link(s.oc, alice, "linear", null));
@@ -281,7 +362,7 @@ describe("connecting through the routes", () => {
 
   it("drops Secure from the cookie only when baseUrl is http", async () => {
     const s = await setup({}, { baseUrl: "http://localhost:3000/api/connect" });
-    const start = await new Browser().fetch(
+    const start = await new Browser().open(
       s.oc.handler,
       await s.oc.connectUrl({ connection: "linear", principal: alice }),
     );
@@ -292,8 +373,8 @@ describe("connecting through the routes", () => {
 
   it("puts safety headers on every page", async () => {
     const s = await setup();
-    const start = await new Browser().fetch(s.oc.handler, await link(s.oc));
-    const form = await new Browser().fetch(s.oc.handler, await link(s.oc, alice, "posthog"));
+    const start = await new Browser().open(s.oc.handler, await link(s.oc));
+    const form = await new Browser().open(s.oc.handler, await link(s.oc, alice, "posthog"));
     for (const response of [start, form]) {
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(response.headers.get("referrer-policy")).toBe("no-referrer");
@@ -307,7 +388,7 @@ describe("connecting through the routes", () => {
 
 describe("the API-key form", () => {
   async function openForm(s: Setup, browser = new Browser()) {
-    const response = await browser.fetch(s.oc.handler, await link(s.oc, alice, "posthog"));
+    const response = await browser.open(s.oc.handler, await link(s.oc, alice, "posthog"));
     expect(response.status).toBe(200);
     const html = await response.text();
     const token = /name="form" value="([^"]+)"/.exec(html)![1]!;

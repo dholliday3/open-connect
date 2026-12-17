@@ -16,6 +16,7 @@ test("connects, refreshes and disconnects through the fake provider's consent sc
   await expect(row(page, "linear").locator(".state")).toHaveText("Not connected");
 
   await page.getByRole("button", { name: "Connect linear" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("heading", { name: "Allow access?" })).toBeVisible();
   await page.getByRole("button", { name: "Allow" }).click();
 
@@ -32,7 +33,7 @@ test("connects, refreshes and disconnects through the fake provider's consent sc
 
   await page.goto("/");
   await page.getByRole("button", { name: "Disconnect linear" }).click();
-  await expect(page.getByRole("status")).toHaveText("Disconnected linear.");
+  await expect(page.getByRole("status")).toHaveText("Disconnected linear (revoked at provider).");
   await expect(row(page, "linear").locator(".state")).toHaveText("Not connected");
 
   await page.getByRole("button", { name: "Use linear.search" }).click();
@@ -42,6 +43,7 @@ test("connects, refreshes and disconnects through the fake provider's consent sc
 test("sends the person back with an error when they click Deny", async ({ page }) => {
   await signIn(page, "bob");
   await page.getByRole("button", { name: "Connect linear" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
   await page.getByRole("button", { name: "Deny" }).click();
   await expect(page.getByRole("status")).toHaveText("Couldn't connect linear: access_denied.");
   await expect(row(page, "linear").locator(".state")).toHaveText("Not connected");
@@ -50,6 +52,7 @@ test("sends the person back with an error when they click Deny", async ({ page }
 test("connects an API-key provider through the form", async ({ page }) => {
   await signIn(page, "carol");
   await page.getByRole("button", { name: "Connect posthog" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
   await page.getByLabel("API Key").fill("phx_e2e");
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByRole("status")).toHaveText("Connected posthog.");

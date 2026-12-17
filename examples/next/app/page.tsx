@@ -25,7 +25,8 @@ export default async function Home({ searchParams }: { searchParams: Promise<Sea
   const rows = await connect.connections.list({ principal: who });
   const note =
     (one("connected") && `Connected ${one("connected")}.`) ||
-    (one("disconnected") && `Disconnected ${one("disconnected")}.`) ||
+    (one("disconnected") &&
+      `Disconnected ${one("disconnected")}${one("revoked") ? " (revoked at provider)" : ""}.`) ||
     (one("connect_error") && `Couldn't connect ${one("connection") ?? ""}: ${one("connect_error")}.`) ||
     (one("used") && `Got a token for ${one("used")}. It expires ${one("expires")}.`) ||
     (one("refused") && `Refused (${one("refused")}) for ${one("tool")}.`);

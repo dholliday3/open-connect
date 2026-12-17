@@ -50,6 +50,16 @@ function browser() {
   };
 }
 
+/** Opens a connect link and presses Continue, as a person does. */
+async function open(go: ReturnType<typeof browser>, link: string) {
+  const html = await (await go(link)).text();
+  const action = /<form method="post" action="([^"]+)"/
+    .exec(html)![1]!
+    .replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+  const session = /name="session" value="([^"]+)"/.exec(html)![1]!;
+  return go(action, form({ session }));
+}
+
 const form = (body: Record<string, string>): RequestInit => ({
   method: "POST",
   headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -65,7 +75,7 @@ it("signs in, connects Linear, refreshes the token, disconnects, and is refused 
 
   const link = (await go(`${url}/start/linear`, { method: "POST" })).headers.get("location")!;
   expect(link).toMatch(new RegExp(`^${url}/connect/linear\\?session=`));
-  const authorize = (await go(link)).headers.get("location")!;
+  const authorize = (await open(go, link)).headers.get("location")!;
   expect(authorize.startsWith(fake!.url)).toBe(true);
   const back = await go(await fake!.approve(authorize));
   expect(back.headers.get("location")).toBe(`${url}/?connected=linear`);
@@ -82,6 +92,9 @@ it("signs in, connects Linear, refreshes the token, disconnects, and is refused 
   const gone = await go(`${url}/connect/connections/linear`, { method: "DELETE", headers: { origin: url } });
   expect(await gone.json()).toEqual({ deleted: true, revokedAtProvider: true });
   expect(fake!.calls.revoke).toBe(1);
+  expect(await (await go(`${url}/?disconnected=linear&revoked=1`)).text()).toContain(
+    "Disconnected linear (revoked at provider).",
+  );
   expect(await (await go(`${url}/`)).text()).toMatch(/data-connection="linear".*Not connected/);
 
   const refused = await go(`${url}/use/linear.search`, { method: "POST" });
@@ -96,7 +109,7 @@ it("connects PostHog through the API-key form", async () => {
   const go = browser();
   await go(`${url}/login`, form({ name: "alice" }));
   const link = (await go(`${url}/start/posthog`, { method: "POST" })).headers.get("location")!;
-  const page = await (await go(link)).text();
+  const page = await (await open(go, link)).text();
   const token = /name="form" value="([^"]+)"/.exec(page)![1]!;
   const done = await go(`${url}/connect/form`, form({ form: token, "field.apiKey": "phx_example" }));
   expect(done.headers.get("location")).toBe(`${url}/?connected=posthog`);

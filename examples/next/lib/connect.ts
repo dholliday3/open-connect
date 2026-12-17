@@ -104,6 +104,10 @@ const shared = globalThis as typeof globalThis & { __openConnect?: Promise<Built
  * and pages are bundled apart, and dev reloads), so the instance lives on globalThis.
  */
 export function getConnect(): Promise<Built> {
-  shared.__openConnect ??= buildConnect();
+  // A failed start (database down, say) isn't cached, so the next request tries again.
+  shared.__openConnect ??= buildConnect().catch((error: unknown) => {
+    shared.__openConnect = undefined;
+    throw error;
+  });
   return shared.__openConnect;
 }

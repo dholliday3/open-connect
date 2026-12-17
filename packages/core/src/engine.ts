@@ -311,10 +311,16 @@ export function createEngine(options: OpenConnectOptions) {
       }));
   }
 
-  /** Starts a connect flow from the single-use session in a connect URL. */
+  /**
+   * Starts a connect flow from the single-use session in a connect URL. With `signedIn` (the
+   * routes pass it when there is an authenticate hook) only the principal the link names may use
+   * it; with `connection`, only under that connection's path. A link that fails either check is
+   * put back unused, so the right person can still open it.
+   */
   async function beginConnect(
     sessionToken: string,
     signedIn?: { principal: Principal | null },
+    connection?: string,
   ): Promise<BeginConnectResult> {
     const session = await storage.takeFlow(sha256(sessionToken), "connect_session");
     if (!session || flowExpired(session, now())) {
@@ -323,11 +329,19 @@ export function createEngine(options: OpenConnectOptions) {
         "This connect link has expired or was already used. Go back to the app and start again.",
       );
     }
-    // With an authenticate hook, only the principal the link was made for may open it.
-    if (
-      signedIn &&
-      (!signedIn.principal || principalKey(signedIn.principal) !== principalKey(session.principal))
-    ) {
+    if (connection !== undefined && connection !== session.connection) {
+      await storage.saveFlow(session);
+      throw new OpenConnectError(
+        "flow_error",
+        "This link doesn't match its connection. Open the link exactly as the app gave it.",
+      );
+    }
+    if (signedIn && !signedIn.principal) {
+      await storage.saveFlow(session);
+      throw new OpenConnectError("flow_error", "Sign in to the app first, then open this link again.");
+    }
+    if (signedIn?.principal && principalKey(signedIn.principal) !== principalKey(session.principal)) {
+      await storage.saveFlow(session);
       throw new OpenConnectError(
         "flow_error",
         "This connect link was made for someone else. Sign in as that person, or ask the app for a new link.",
@@ -427,6 +441,7 @@ export function createEngine(options: OpenConnectOptions) {
   async function finishConnect(
     query: URLSearchParams,
     browserNonce: string | undefined,
+    signedIn?: { principal: Principal | null },
   ): Promise<FinishConnectResult> {
     const state = query.get("state");
     if (!state)
@@ -452,6 +467,17 @@ export function createEngine(options: OpenConnectOptions) {
       throw new OpenConnectError(
         "flow_error",
         "This sign-in was started in a different browser. Start the connect flow again from this browser.",
+      );
+    }
+    // With an authenticate hook, the person finishing must still be the one who started: a browser
+    // cookie planted from another subdomain or over plain http must not bind their account to someone else.
+    if (
+      signedIn &&
+      (!signedIn.principal || principalKey(signedIn.principal) !== principalKey(flow.principal))
+    ) {
+      throw new OpenConnectError(
+        "flow_error",
+        "You're signed in to the app as someone other than who started this connect. Sign in as that person and start again.",
       );
     }
     const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
@@ -547,12 +573,6 @@ export function createEngine(options: OpenConnectOptions) {
           previous?.status === "active" ? previous : null,
         );
       });
-      await audit({
-        action: "connect",
-        decision: "allowed",
-        connection: flow.connection,
-        principal: flow.principal,
-      });
     } catch (error) {
       throw withTarget(error, {
         connection: flow.connection,
@@ -560,6 +580,15 @@ export function createEngine(options: OpenConnectOptions) {
         ...(denial ? { reason: denial } : {}),
       });
     }
+    // The credential is stored; a failed audit write is reported, not turned into a failed connect.
+    await audit({
+      action: "connect",
+      decision: "allowed",
+      connection: flow.connection,
+      principal: flow.principal,
+    }).catch((error: unknown) => {
+      if (error instanceof Error) options.onError?.(error);
+    });
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
   }
 
