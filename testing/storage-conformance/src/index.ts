@@ -238,5 +238,18 @@ export function storageConformance(
       });
       expect(scopes).toEqual(["read"]);
     });
+
+    it("lets locked work lock a different credential, and refuses to re-lock its own", async () => {
+      const nested = await s.withCredentialLock("linear", alice, () =>
+        s.withCredentialLock("linear", bob, async () => "inner"),
+      );
+      expect(nested).toBe("inner");
+      const again = await s
+        .withCredentialLock("linear", alice, () => s.withCredentialLock("linear", alice, async () => "never"))
+        .catch((e: unknown) => e);
+      expect(again).toMatchObject({ name: "OpenConnectError", code: "config_error" });
+      // The lock was released after the refusal.
+      expect(await s.withCredentialLock("linear", alice, async () => "after")).toBe("after");
+    });
   });
 }

@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Sealed } from "./crypto.js";
+import { OpenConnectError } from "./errors.js";
 import { type Principal, principalKey } from "./types.js";
 
 export type CredentialStatus = "active" | "revoked";
@@ -65,7 +67,11 @@ export interface Storage {
   saveCredential(row: CredentialRow): Promise<void>;
   deleteCredential(connection: string, principal: Principal): Promise<boolean>;
   listCredentials(filter: { principal?: Principal; connection?: string }): Promise<CredentialRow[]>;
-  /** Runs fn while holding a lock on (connection, principal), across processes where the storage allows. */
+  /**
+   * Runs fn while holding a lock on (connection, principal), across processes where the storage
+   * allows. fn may lock a different credential. Locking the same one again inside fn would wait
+   * forever, so it throws a config_error instead.
+   */
   withCredentialLock<T>(connection: string, principal: Principal, fn: () => Promise<T>): Promise<T>;
   saveFlow(row: FlowRow): Promise<void>;
   deleteExpiredFlows(now: number): Promise<void>;
@@ -79,6 +85,14 @@ export interface Storage {
   listRegistrations(): Promise<RegistrationRow[]>;
 }
 
+/** The error for locking a credential inside its own lock. Exported for storage adapters. */
+export function nestedLockError(): OpenConnectError {
+  return new OpenConnectError(
+    "config_error",
+    "withCredentialLock was called for a credential whose lock this call already holds.",
+  );
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -90,6 +104,8 @@ export function memoryStorage(): Storage {
   const audit: AuditEvent[] = [];
   const registrations = new Map<string, RegistrationRow>();
   const locks = new Map<string, Promise<unknown>>();
+  // The credentials locked by the current async call chain, to catch a nested lock on one of them.
+  const held = new AsyncLocalStorage<Set<string>>();
   const key = (connection: string, principal: Principal) => `${connection}\u0000${principalKey(principal)}`;
 
   return {
@@ -111,8 +127,10 @@ export function memoryStorage(): Storage {
     },
     async withCredentialLock(connection, principal, fn) {
       const id = key(connection, principal);
+      if (held.getStore()?.has(id)) throw nestedLockError();
+      const inner = () => held.run(new Set([...(held.getStore() ?? []), id]), fn);
       const previous = locks.get(id) ?? Promise.resolve();
-      const run = previous.then(fn, fn);
+      const run = previous.then(inner, inner);
       const settled = run.then(
         () => undefined,
         () => undefined,

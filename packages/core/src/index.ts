@@ -17,7 +17,7 @@ export type {
   RegistrationRow,
   Storage,
 } from "./storage.js";
-export { memoryStorage } from "./storage.js";
+export { memoryStorage, nestedLockError } from "./storage.js";
 export type {
   ConnectionDefinition,
   EncryptionKeys,

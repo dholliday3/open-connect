@@ -18,10 +18,13 @@ Commands:
 
 Options:
   --database-url <url>   Postgres URL. Default: $OPEN_CONNECT_DATABASE_URL, then $DATABASE_URL.
+                         Prefer the variable: other users on the machine can see command lines.
   --schema <name>        Default: ${DEFAULT_SCHEMA}.
 
 rotate-key reads keys from $OPEN_CONNECT_ENCRYPTION_KEYS as JSON:
   {"current": "k2", "keys": {"k1": "<base64>", "k2": "<base64>"}}
+Set k2 as current in every process first, then run rotate-key. It exits 1 while any row still
+uses an old key.
 `;
 
 function databaseUrl(flag: string | undefined): string {
@@ -80,6 +83,16 @@ export async function main(argv: string[]): Promise<number> {
       const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });
       process.stdout.write(
         `Re-encrypted ${result.credentials} credentials and ${result.registrations} registrations with key "${keys!.current}".\n`,
+      );
+      if (result.remaining > 0) {
+        process.stderr.write(
+          `${result.remaining} rows still use an old key${result.failed ? ` (${result.failed} couldn't be re-encrypted)` : ""}. ` +
+            `Check that every process has "current" set to "${keys!.current}" and every old key is in OPEN_CONNECT_ENCRYPTION_KEYS, then run rotate-key again. Keep the old keys until it reports 0.\n`,
+        );
+        return 1;
+      }
+      process.stdout.write(
+        "No rows use an old key. Drop old keys once 10 minutes have passed since the switch, so connects already in progress can finish.\n",
       );
     }
     return 0;

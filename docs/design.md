@@ -212,7 +212,9 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
 
-**Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the tables, and the migration revokes the schema from `PUBLIC`, so no other role can read it unless someone grants it. A superuser and members of `pg_read_all_data` can still read the rows; they see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
+**Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
+
+**Connections and poolers.** Credential locks are Postgres session advisory locks, so each pool client needs its own server session: a direct connection or a pooler in session mode. A transaction-mode pooler (PgBouncer in transaction mode, and many hosted "pooled" URLs) can send the lock and the unlock to different server connections. open-connect checks that every unlock succeeds and closes the connection when one doesn't, but it can't make transaction mode safe.
 
 Grants and tools live in config, so they are reviewed like code.
 
@@ -230,7 +232,7 @@ Grants and tools live in config, so they are reviewed like code.
 | Refresh races corrupting tokens | An advisory lock per credential |
 | A stolen service token | It is scoped to named connections, revocable, and audited |
 
-- **Keys:** AES-256-GCM. Each row stores its key id. A rotation adds a key, re-encrypts in the background, then drops the old key.
+- **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential and registration, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
 - **Logs:** never contain tokens, codes or secrets. Tests check redaction on the error paths.
 
 ## 10. The catalog

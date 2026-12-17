@@ -9,6 +9,7 @@ import { migrate, postgresStorage } from "../src/index.js";
 
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
 const alice: Principal = { type: "user", id: "alice" };
+const bob: Principal = { type: "user", id: "bob" };
 const key = () => randomBytes(32).toString("base64");
 
 const pools: pg.Pool[] = [];
@@ -117,6 +118,43 @@ describe.skipIf(!url)("postgres", () => {
     expect(fake.calls.refresh_token).toBe(1);
   });
 
+  const TABLES = ["credentials", "flows", "audit_events", "client_registrations", "schema_migrations"];
+
+  /** Runs fn with a fresh login role that can connect and read the public schema, then drops it. */
+  async function withReader(fn: (role: string, reader: pg.Client, admin: pg.Pool) => Promise<void>) {
+    const role = `oc_reader_${randomBytes(4).toString("hex")}`;
+    const password = randomBytes(12).toString("hex");
+    const admin = pool(1);
+    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
+    try {
+      const db = (await admin.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
+      await admin.query(`GRANT CONNECT ON DATABASE "${db}" TO ${role}`);
+      await admin.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
+      await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role}`);
+      const as = new URL(url!);
+      as.username = role;
+      as.password = password;
+      const reader = new pg.Client({ connectionString: as.toString() });
+      await reader.connect();
+      try {
+        await fn(role, reader, admin);
+      } finally {
+        await reader.end();
+      }
+    } finally {
+      await admin.query(`DROP OWNED BY ${role}`);
+      await admin.query(`DROP ROLE ${role}`);
+    }
+  }
+
+  async function expectClosed(reader: pg.Client, schema: string) {
+    for (const table of TABLES) {
+      await expect(reader.query(`SELECT * FROM "${schema}".${table}`)).rejects.toMatchObject({
+        code: "42501",
+      });
+    }
+  }
+
   it("is closed to a role without a grant, even one that can read the public schema", async () => {
     const schema = await freshSchema();
     await postgresStorage(pool(), { schema }).saveCredential({
@@ -133,38 +171,154 @@ describe.skipIf(!url)("postgres", () => {
       updatedAt: 0,
       refreshedAt: null,
     });
-    const role = `oc_reader_${randomBytes(4).toString("hex")}`;
-    const password = randomBytes(12).toString("hex");
-    const admin = pool(1);
-    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
+    await withReader(async (_role, reader) => expectClosed(reader, schema));
+  });
+
+  it("closes the schema even when default privileges or earlier grants open it", async () => {
+    await withReader(async (role, reader, admin) => {
+      // An existing schema someone already opened, with default privileges that would open every
+      // table and sequence created in it, to the reader and to PUBLIC.
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      schemas.push(schema);
+      await admin.query(`CREATE SCHEMA "${schema}"`);
+      await admin.query(`GRANT USAGE, CREATE ON SCHEMA "${schema}" TO ${role}, PUBLIC`);
+      await admin.query(
+        `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT SELECT ON TABLES TO ${role}, PUBLIC`,
+      );
+      await admin.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT USAGE ON SEQUENCES TO ${role}`);
+
+      expect(await migrate(pool(2), { schema })).toEqual([1]);
+      await expectClosed(reader, schema);
+      const usage = await admin.query<{ ok: boolean }>("SELECT has_schema_privilege($1, $2, 'USAGE') AS ok", [
+        role,
+        schema,
+      ]);
+      expect(usage.rows[0]!.ok).toBe(false);
+
+      // A grant made after migrating is revoked by the next migrate.
+      await admin.query(`GRANT USAGE ON SCHEMA "${schema}" TO ${role}`);
+      await admin.query(`GRANT SELECT ON "${schema}".credentials TO ${role}`);
+      await expect(reader.query(`SELECT * FROM "${schema}".credentials`)).resolves.toBeDefined();
+      expect(await migrate(pool(2), { schema })).toEqual([]);
+      await expectClosed(reader, schema);
+    });
+  });
+
+  it("refuses to migrate into a schema another role owns", async () => {
+    await withReader(async (role, _reader, admin) => {
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      schemas.push(schema);
+      await admin.query(`CREATE SCHEMA "${schema}" AUTHORIZATION ${role}`);
+      await expect(migrate(pool(2), { schema })).rejects.toMatchObject({
+        code: "config_error",
+        message: expect.stringContaining(role),
+      });
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    });
+  });
+
+  it("doesn't leak a lock when taking it times out on the client", async () => {
+    const schema = await freshSchema();
+    const holder = pool(1);
+    const storage = postgresStorage(holder, { schema });
+    let release: () => void = () => {};
+    const blocker = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered: () => void = () => {};
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const held = storage.withCredentialLock("linear", alice, async () => {
+      entered();
+      await blocker;
+    });
+    await inside;
+    // pg's query_timeout gives up on the client side; the server keeps waiting for the lock and
+    // would take it as soon as it is free, on a connection the pool still holds.
+    const impatient = new pg.Pool({ connectionString: url, max: 1, query_timeout: 200 });
+    pools.push(impatient);
+    await expect(
+      postgresStorage(impatient, { schema }).withCredentialLock("linear", alice, async () => "x"),
+    ).rejects.toThrow();
+    release();
+    await held;
+    // If the timed-out connection had gone back to the pool, it would now hold the lock and this
+    // would wait forever.
+    const next = postgresStorage(pool(1), { schema }).withCredentialLock("linear", alice, async () => "next");
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("lock leaked")), 3_000));
+    expect(await Promise.race([next, timeout])).toBe("next");
+  });
+
+  it("sends work that outlives the lock to the pool, not to the released connection", async () => {
+    const schema = await freshSchema();
+    const p = pool(2);
+    const storage = postgresStorage(p, { schema });
+    let acquired = 0;
+    p.on("acquire", () => {
+      acquired += 1;
+    });
+    let late: Promise<unknown> = Promise.resolve();
+    await storage.withCredentialLock("linear", alice, async () => {
+      late = new Promise((resolve) => setTimeout(resolve, 50)).then(() =>
+        storage.getCredential("linear", bob),
+      );
+    });
+    const before = acquired;
+    await late;
+    expect(acquired).toBe(before + 1);
+  });
+
+  it("doesn't let callers waiting on one credential take every pool connection", async () => {
+    const schema = await freshSchema();
+    const storage = postgresStorage(pool(2), { schema });
+    let release: () => void = () => {};
+    const blocker = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const order: string[] = [];
+    const first = storage.withCredentialLock("linear", alice, async () => {
+      await blocker;
+      order.push("alice");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const waiters = [1, 2, 3].map(() => storage.withCredentialLock("linear", alice, async () => undefined));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await storage.withCredentialLock("linear", bob, async () => {
+      order.push("bob");
+    });
+    release();
+    await Promise.all([first, ...waiters]);
+    expect(order).toEqual(["bob", "alice"]);
+  });
+
+  it("reads rows correctly when the app sets its own pg type parsers", async () => {
+    const schema = await freshSchema();
+    const storage = postgresStorage(pool(), { schema });
+    const row = {
+      id: "x",
+      connection: "linear",
+      principal: alice,
+      provider: "linear",
+      status: "active" as const,
+      scopes: ["read", "a,b"],
+      metadata: { team: "eng" },
+      secret: { ciphertext: "v1.x", keyId: "k1" },
+      expiresAt: Date.parse("2026-12-17T01:02:03.456Z"),
+      createdAt: Date.parse("2026-12-17T00:00:00.001Z"),
+      updatedAt: Date.parse("2026-12-17T00:00:00.002Z"),
+      refreshedAt: null,
+    };
+    await storage.saveCredential(row);
+    const types = pg.types;
+    const saved = [1184, 3802, 1009, 20].map((oid) => [oid, types.getTypeParser(oid)] as const);
+    for (const [oid] of saved) types.setTypeParser(oid, () => "overridden");
     try {
-      const db = (await admin.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
-      await admin.query(`GRANT CONNECT ON DATABASE "${db}" TO ${role}`);
-      await admin.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
-      await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role}`);
-      const as = new URL(url!);
-      as.username = role;
-      as.password = password;
-      const reader = new pg.Client({ connectionString: as.toString() });
-      await reader.connect();
-      try {
-        for (const table of [
-          "credentials",
-          "flows",
-          "audit_events",
-          "client_registrations",
-          "schema_migrations",
-        ]) {
-          await expect(reader.query(`SELECT * FROM "${schema}".${table}`)).rejects.toMatchObject({
-            code: "42501",
-          });
-        }
-      } finally {
-        await reader.end();
-      }
+      expect(await storage.getCredential("linear", alice)).toEqual(row);
+      await storage.appendAudit({ at: row.createdAt, action: "token", decision: "allowed" });
+      expect((await storage.listAudit())[0]!.at).toBe(row.createdAt);
     } finally {
-      await admin.query(`DROP OWNED BY ${role}`);
-      await admin.query(`DROP ROLE ${role}`);
+      for (const [oid, parser] of saved) types.setTypeParser(oid, parser);
     }
   });
 
@@ -212,6 +366,42 @@ describe.skipIf(!url)("postgres", () => {
     const refused = await oldOnly.token(request).catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(Refusal);
     expect((refused as Refusal).code).toBe("unavailable");
+  });
+
+  it("rotate-key exits 1 and keeps counting while a row still uses an old key", async () => {
+    const schema = await freshSchema();
+    const storage = postgresStorage(pool(), { schema });
+    // A row sealed with a key the run doesn't have: it can't be re-encrypted.
+    await storage.saveCredential({
+      id: "x",
+      connection: "linear",
+      principal: bob,
+      provider: "linear",
+      status: "active",
+      scopes: [],
+      metadata: {},
+      secret: { ciphertext: "v1.x", keyId: "k0" },
+      expiresAt: null,
+      createdAt: 0,
+      updatedAt: 0,
+      refreshedAt: null,
+    });
+    process.env.OPEN_CONNECT_ENCRYPTION_KEYS = JSON.stringify({ current: "k2", keys: { k2: key() } });
+    process.env.OPEN_CONNECT_DATABASE_URL = url;
+    let err = "";
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string) => {
+      err += chunk;
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      expect(await main(["rotate-key", "--schema", schema])).toBe(1);
+    } finally {
+      process.stderr.write = write;
+      delete process.env.OPEN_CONNECT_ENCRYPTION_KEYS;
+      delete process.env.OPEN_CONNECT_DATABASE_URL;
+    }
+    expect(err).toContain("1 rows still use an old key (1 couldn't be re-encrypted)");
   });
 
   it("refuses with unavailable, naming nothing secret, when Postgres is unreachable", async () => {
