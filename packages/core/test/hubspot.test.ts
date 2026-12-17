@@ -95,13 +95,16 @@ describe("HubSpot portalId hook", () => {
 
   it("returns only allowlisted metadata from token(), never a secret the catalog stored there", async () => {
     const webhook = "https://hooks.slack.example/services/T1/B1/secret-webhook";
-    // A catalog entry may name secret token-response fields as metadata, like Slack's incoming_webhook.url.
-    const connect = await setup({ hubId: HUB_ID, extraTokenFields: { incoming_webhook: { url: webhook } } }, [
-      "incoming_webhook.url",
-    ]);
+    // A catalog entry may name token-response fields as metadata: some secret, like Slack's
+    // incoming_webhook.url (sealed with the credential), some plain but not meant for token().
+    const connect = await setup(
+      { hubId: HUB_ID, extraTokenFields: { incoming_webhook: { url: webhook }, account: { name: "Acme" } } },
+      ["incoming_webhook.url", "account.name"],
+    );
     await connectAlice(connect);
     const row = await connect.engine.storage.getCredential("hubspot", alice);
-    expect(JSON.stringify(row?.metadata)).toContain(webhook);
+    expect(JSON.stringify(row?.metadata)).toContain("Acme");
+    expect(JSON.stringify(row?.metadata)).not.toContain(webhook);
     const result = await connect.token({
       connection: "hubspot",
       principal: alice,
