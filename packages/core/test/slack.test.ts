@@ -48,19 +48,35 @@ interface Setup {
   clock: { now: number };
   errors: Error[];
   /** Runs Slack's OAuth v2 install for a principal; `app` installs the bot. */
-  install(principal: Principal, slackUser?: string): Promise<void>;
-  /** The same config with other tools, on the same storage, as after a deploy. */
-  redeploy(tools: Record<string, ToolDefinition>): OpenConnect;
+  install(principal: Principal, slackUser?: string, oc?: OpenConnect): Promise<void>;
+  /** The same config with other tools or a slackTeamId, on the same storage, as after a deploy. */
+  redeploy(tools: Record<string, ToolDefinition>, slackTeamId?: string): OpenConnect;
 }
 
-async function setup(options: { tokenRotation?: boolean; errorEcho?: string } = {}): Promise<Setup> {
+const LIVE_MANIFEST = {
+  display_information: { name: "Dwight (live)" },
+  features: {
+    bot_user: { display_name: "dwight" },
+    slash_commands: [{ command: "/dwight", description: "Ask Dwight", should_escape: false }],
+  },
+  oauth_config: { redirect_urls: ["https://old.example.com/cb"], scopes: { bot: ["admin"] } },
+  settings: {
+    event_subscriptions: { request_url: "https://app.example.com/slack/events", bot_events: ["app_mention"] },
+    token_rotation_enabled: true,
+  },
+};
+
+async function setup(
+  options: { tokenRotation?: boolean; errorEcho?: string; slackTeamId?: string } = {},
+): Promise<Setup> {
   const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
-  const slack = await startFakeSlack({ ...options, now: () => clock.now });
+  const { slackTeamId, ...fakeOptions } = options;
+  const slack = await startFakeSlack({ ...fakeOptions, manifest: LIVE_MANIFEST, now: () => clock.now });
   fake = slack;
   const storage = memoryStorage();
   const errors: Error[] = [];
   const keys = { current: "k1", keys: { k1: key() } };
-  const make = (tools: Record<string, ToolDefinition>) =>
+  const make = (tools: Record<string, ToolDefinition>, teamId = slackTeamId) =>
     openConnect({
       storage,
       encryptionKeys: keys,
@@ -71,6 +87,7 @@ async function setup(options: { tokenRotation?: boolean; errorEcho?: string } = 
           clientId: SLACK_CLIENT_ID,
           clientSecret: SLACK_CLIENT_SECRET,
           slackAppId: SLACK_APP_ID,
+          ...(teamId ? { slackTeamId: teamId } : {}),
           slackManifest: {
             display_information: { name: "Dwight" },
             features: { bot_user: { display_name: "dwight" } },
@@ -95,12 +112,12 @@ async function setup(options: { tokenRotation?: boolean; errorEcho?: string } = 
     clock,
     errors,
     redeploy: make,
-    async install(principal, slackUser) {
-      const link = await oc.connectUrl({ connection: "slack", principal });
-      const begun = await oc.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    async install(principal, slackUser, using = oc) {
+      const link = await using.connectUrl({ connection: "slack", principal });
+      const begun = await using.engine.beginConnect(new URL(link).searchParams.get("session")!);
       if (begun.kind !== "redirect") throw new Error("expected a redirect");
       const callback = new URL(slack.approve(begun.url, slackUser));
-      await oc.engine.finishConnect(callback.searchParams, begun.browserNonce);
+      await using.engine.finishConnect(callback.searchParams, begun.browserNonce);
     },
   };
 }
@@ -143,6 +160,7 @@ describe("Slack refusals", () => {
 
   it("refuses another person's Slack user token", async () => {
     const s = await setup();
+    await s.install(APP_PRINCIPAL);
     await s.install(alice, "U0ALICE");
     const refused = await refusal(s.oc.token({ connection: "slack", principal: bob, tool: "slack.search" }));
     expect(refused.code).toBe("not_connected");
@@ -169,11 +187,54 @@ describe("Slack refusals", () => {
     expect(fake!.tokens.get(own.token)?.kind).toBe("user");
   });
 
+  it("refuses a person's consent before the bot is installed, unless slackTeamId names the workspace", async () => {
+    const s = await setup();
+    const refused = await refusal(s.install(alice, "U0ALICE"));
+    expect(refused.code).toBe("not_connected");
+    expect(refused.message).toContain("slackTeamId");
+    expect(await s.storage.getCredential("slack", alice)).toBeNull();
+    expect((await s.oc.audit.list({ limit: 1 }))[0]).toMatchObject({
+      action: "connect",
+      decision: "refused",
+      code: "not_connected",
+    });
+
+    const pinned = s.redeploy(TOOLS, "T0FAKETEAM");
+    await s.install(alice, "U0ALICE", pinned);
+    expect((await s.storage.getCredential("slack", alice))?.status).toBe("active");
+  });
+
+  it("refuses an install from another workspace than the bot's or slackTeamId's", async () => {
+    const s = await setup();
+    fake!.enterpriseId = "E0FAKEORG";
+    await s.install(APP_PRINCIPAL);
+    const bot = await s.storage.getCredential("slack", APP_PRINCIPAL);
+    fake!.teamId = "T0OTHER";
+    expect((await refusal(s.install(alice, "U0ALICE"))).code).toBe("not_granted");
+    // An admin's reinstall into another workspace would move every tool there.
+    expect((await refusal(s.install(APP_PRINCIPAL))).code).toBe("not_granted");
+    // Same team id but another enterprise org.
+    fake!.teamId = "T0FAKETEAM";
+    fake!.enterpriseId = "E0OTHERORG";
+    expect((await refusal(s.install(alice, "U0ALICE"))).code).toBe("not_granted");
+    expect(await s.storage.getCredential("slack", alice)).toBeNull();
+    expect(await s.storage.getCredential("slack", APP_PRINCIPAL)).toEqual(bot);
+
+    // slackTeamId moves the connection on purpose; consents from the old workspace are then refused.
+    fake!.teamId = "T0OTHER";
+    fake!.enterpriseId = null;
+    const moved = s.redeploy(TOOLS, "T0OTHER");
+    await s.install(APP_PRINCIPAL, undefined, moved);
+    expect((await s.storage.getCredential("slack", APP_PRINCIPAL))?.metadata["team.id"]).toBe("T0OTHER");
+    fake!.teamId = "T0FAKETEAM";
+    expect((await refusal(s.install(alice, "U0ALICE", moved))).code).toBe("not_granted");
+  });
+
   it("refuses a sync without a saved configuration token", async () => {
     const s = await setup();
     const refused = await refusal(s.oc.slack.syncManifest("slack"));
     expect(refused.code).toBe("not_connected");
-    expect(fake!.calls.manifestUpdate).toBe(0);
+    expect(fake!.calls.manifestUpdate + fake!.calls.manifestExport).toBe(0);
   });
 
   it("refuses with reconsent_required when Slack won't rotate the configuration token, and leaks no secret", async () => {
@@ -206,6 +267,7 @@ describe("Slack refusals", () => {
     expect(row.metadata["team.id"]).toBeDefined();
     await saveConfig(s);
     const listed = JSON.stringify([
+      await s.oc.token({ connection: "slack", principal: alice, tool: "slack.post" }),
       await s.oc.connections.list(),
       await s.oc.connections.list({ principal: APP_PRINCIPAL }),
       await s.oc.audit.list({ limit: 50 }),
@@ -233,18 +295,35 @@ describe("Slack manifest", () => {
     expect(manifest.features).toEqual({ bot_user: { display_name: "dwight" } });
   });
 
+  it("syncs only the scopes and the callback into the live manifest, keeping fields made by hand", async () => {
+    const s = await setup();
+    await saveConfig(s);
+    const result = await s.oc.slack.syncManifest("slack");
+    const wanted = {
+      bot: ["channels:history", "channels:read", "chat:write", "incoming-webhook"],
+      user: ["search:read"],
+    };
+    expect(fake!.manifest).toEqual({
+      ...LIVE_MANIFEST,
+      oauth_config: {
+        redirect_urls: ["https://old.example.com/cb", "https://app.example.com/connect/callback"],
+        scopes: wanted,
+      },
+    });
+    expect(result).toEqual({ appId: SLACK_APP_ID, permissionsUpdated: true, scopes: wanted });
+  });
+
   it("syncs with apps.manifest.update, rotating an expired configuration token first or when Slack says it lapsed", async () => {
     const s = await setup();
     await saveConfig(s, s.clock.now - 1);
     const result = await s.oc.slack.syncManifest("slack");
-    expect(fake!.manifest).toEqual(s.oc.slack.manifest("slack"));
     expect(result).toMatchObject({ appId: SLACK_APP_ID, scopes: { user: ["search:read"] } });
-    expect(fake!.calls.rotate).toBe(1);
+    expect(fake!.calls).toMatchObject({ rotate: 1, manifestExport: 1, manifestUpdate: 1 });
 
     // Slack's clock says it lapsed while ours says it has hours left: rotate once and try again.
     fake!.expireConfigToken();
     await s.oc.slack.syncManifest("slack");
-    expect(fake!.calls).toMatchObject({ rotate: 2, manifestUpdate: 3 });
+    expect(fake!.calls).toMatchObject({ rotate: 2, manifestExport: 3, manifestUpdate: 2 });
     const row = (await s.storage.getCredential(slackConfigConnection("slack"), APP_PRINCIPAL))!;
     expect(row.expiresAt).toBe(fake!.config.exp * 1000);
   });

@@ -23,6 +23,7 @@ const TOOLS: Record<string, ToolDefinition> = {
     connection: "github",
     token: "app",
     permissions: { contents: "read" },
+    allRepositories: true,
     capability: "gh.read",
   },
   "gh.admin": {
@@ -30,12 +31,6 @@ const TOOLS: Record<string, ToolDefinition> = {
     token: "app",
     permissions: { administration: "write" },
     capability: "gh.write",
-  },
-  "gh.my.code": {
-    connection: "github",
-    token: "user",
-    permissions: { contents: "write" },
-    capability: "gh.read",
   },
 };
 
@@ -69,6 +64,7 @@ async function setup(
     errorEcho?: string;
     tools?: Record<string, ToolDefinition>;
     connection?: Partial<ConnectionDefinition>;
+    fetch?: typeof fetch;
   } = {},
 ): Promise<Setup> {
   const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
@@ -93,6 +89,13 @@ async function setup(
         repositories: [{ id: 3, name: "dotfiles" }],
         repository_selection: "all",
       },
+      {
+        id: 3003,
+        account: { login: "acme", type: "Organization" },
+        permissions: { issues: "write", metadata: "read" },
+        repositories: [{ id: 1, name: "web" }],
+        repository_selection: "selected",
+      },
     ],
   });
   fake = github;
@@ -108,6 +111,7 @@ async function setup(
     grants: { "gh.write": ["user:alice"], "gh.read": ["user:alice", "user:bob"] },
     now: () => new Date(clock.now),
     onError: (error) => errors.push(error),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   return {
     oc,
@@ -170,39 +174,71 @@ describe("GitHub App refusals", () => {
     expect(refused).toMatchObject({ code: "provider_error", providerStatus: 422 });
   });
 
-  it("refuses another principal's installation", async () => {
-    const s = await setup();
-    await s.oc.github.linkInstallation({
-      connection: "github",
-      principal: alice,
-      installation: { user: "alice-gh" },
-    });
-    expect((await refusal(s.token({ principal: bob, tool: "gh.my.code" }))).code).toBe("not_connected");
-    const own = await s.token({ principal: alice, tool: "gh.my.code" });
-    expect(fake!.tokens.get(own.token)?.installationId).toBe(2002);
+  it("refuses a token request that names no repositories unless the tool declares allRepositories", async () => {
+    const s = await linked();
+    const refused = await refusal(s.token({ principal: alice, tool: "gh.issues.write" }));
+    expect(refused.code).toBe("not_granted");
+    expect(refused.message).toContain("allRepositories");
+    expect(fake!.calls.accessTokens).toBe(0);
+    const all = await s.token({ principal: bob, tool: "gh.code.read" });
+    expect(fake!.tokens.get(all.token)?.repositories).toEqual(["web", "api"]);
   });
 
-  it("refuses at startup a GitHub App tool that declares no permissions", async () => {
+  it("refuses a token whose repositories GitHub widened, and takes names in any case", async () => {
+    const s = await linked();
+    for (const mode of ["extra", "all"] as const) {
+      fake!.repositoryOverGrant = mode;
+      const broad = await refusal(
+        s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] }),
+      );
+      expect(broad.code).toBe("provider_error");
+      expect(JSON.stringify(broad)).not.toContain("ghs_");
+    }
+    fake!.repositoryOverGrant = undefined;
+    const ok = await s.token({ principal: alice, tool: "gh.issues.write", repositories: ["ACME/Web"] });
+    expect(fake!.tokens.get(ok.token)?.repositories).toEqual(["web"]);
+  });
+
+  it("refuses at startup a GitHub App tool that declares no permissions, or uses a person's token", async () => {
     await expect(
       setup({ tools: { bare: { connection: "github", token: "app", capability: "gh.read" } } }),
     ).rejects.toThrow(OpenConnectError);
+    const user: ToolDefinition = {
+      connection: "github",
+      token: "user",
+      permissions: { contents: "read" },
+      capability: "gh.read",
+    };
+    await expect(setup({ tools: { user } })).rejects.toThrow(/acts? as the app/);
+  });
+
+  it("refuses to link an installation to anyone but the app principal", async () => {
+    const s = await setup();
+    const linkFor = (principal: typeof alice) =>
+      s.oc.github.linkInstallation({ connection: "github", principal, installation: { user: "alice-gh" } });
+    await expect(linkFor(alice)).rejects.toMatchObject({ code: "bad_request" });
+    await expect(linkFor({ type: "app", id: "other" })).rejects.toMatchObject({ code: "bad_request" });
+    expect(fake!.calls.requests).toBe(0);
+    expect(await s.oc.connections.list()).toEqual([]);
   });
 
   it("refuses a token GitHub made broader than asked, and an installation GitHub dropped", async () => {
     const s = await linked();
+    const ask = () => s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] });
     fake!.overGrant = true;
-    const broad = await refusal(s.token({ principal: alice, tool: "gh.issues.write" }));
+    const broad = await refusal(ask());
     expect(broad.code).toBe("provider_error");
     fake!.overGrant = false;
     fake!.installations.delete(1001);
-    expect((await refusal(s.token({ principal: alice, tool: "gh.issues.write" }))).code).toBe(
+    expect((await refusal(ask())).code).toBe("reconsent_required");
+    expect((await s.oc.audit.list({ limit: 5 })).map((e) => [e.action, e.decision, e.code])).toContainEqual([
+      "github_installation_gone",
+      "allowed",
       "reconsent_required",
-    );
+    ]);
     const requests = fake!.calls.requests;
     // Once GitHub said the installation is gone, later requests refuse without asking it again.
-    expect((await refusal(s.token({ principal: alice, tool: "gh.issues.write" }))).code).toBe(
-      "reconsent_required",
-    );
+    expect((await refusal(ask())).code).toBe("reconsent_required");
     expect(await s.oc.listTools(alice)).toEqual([]);
     expect(fake!.calls.requests).toBe(requests);
   });
@@ -214,7 +250,9 @@ describe("GitHub App refusals", () => {
     });
     const s = await linked({ errorEcho: "ECHOED-BODY" });
     fake!.overGrant = true;
-    const broad = await refusal(s.token({ principal: alice, tool: "gh.issues.write" }));
+    const broad = await refusal(
+      s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] }),
+    );
     const leaked = [...fake!.tokens.keys()];
     expect(leaked).toHaveLength(1);
 
@@ -274,6 +312,7 @@ describe("GitHub App tokens", () => {
       principal: alice,
       tool: "gh.issues.write",
       permissions: { issues: "read" },
+      repositories: ["web"],
     });
     expect(fake!.tokens.get(narrower.token)?.permissions).toEqual({ issues: "read", metadata: "read" });
     // Not cached: every call asks GitHub for a token of its own.
@@ -293,11 +332,40 @@ describe("GitHub App tokens", () => {
       account: { login: "acme" },
       repositorySelection: "selected",
     });
+    expect(await s.oc.listTools(alice)).toEqual(["gh.code.read", "gh.issues.write"]);
+    // Linking again replaces the link: alice-gh's install grants contents but not issues.
     await s.oc.github.linkInstallation({
       connection: "github",
-      principal: alice,
+      principal: APP_PRINCIPAL,
       installation: { user: "alice-gh" },
     });
-    expect(await s.oc.listTools(alice)).toEqual(["gh.code.read", "gh.issues.write", "gh.my.code"]);
+    expect(await s.oc.listTools(alice)).toEqual(["gh.code.read"]);
+  });
+
+  it("leaves a link made while GitHub answered 404 for the old installation", async () => {
+    let relink: (() => Promise<unknown>) | undefined;
+    const s = await linked({
+      fetch: async (input, init) => {
+        const pending = relink;
+        if (pending && String(input).endsWith("/app/installations/1001/access_tokens")) {
+          relink = undefined;
+          await pending();
+        }
+        return fetch(input, init);
+      },
+    });
+    fake!.installations.delete(1001);
+    relink = () =>
+      s.oc.github.linkInstallation({
+        connection: "github",
+        principal: APP_PRINCIPAL,
+        installation: { installationId: 3003 },
+      });
+    const ask = () => s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] });
+    expect((await refusal(ask())).code).toBe("unavailable");
+    const row = await s.storage.getCredential("github", APP_PRINCIPAL);
+    expect(row).toMatchObject({ status: "active", metadata: { installation_id: "3003" } });
+    const ok = await ask();
+    expect(fake!.tokens.get(ok.token)?.installationId).toBe(3003);
   });
 });

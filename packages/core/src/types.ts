@@ -25,6 +25,11 @@ export interface ToolDefinition {
   capability: string;
   /** GitHub App only: installation permissions the tool needs, for example `{ issues: "write" }`. */
   permissions?: Record<string, "read" | "write" | "admin">;
+  /**
+   * GitHub App only: a token request may name no repositories and get every repository the
+   * installation reaches. Without it, each request must name its `repositories`.
+   */
+  allRepositories?: boolean;
 }
 
 /** Capability name → principals (`user:alice`, `agent:dwight`, `app:app`) or groups (`group:engineering`). */
@@ -47,8 +52,14 @@ export interface ConnectionDefinition {
   /** Slack: the app id whose manifest `slack.syncManifest` updates. */
   slackAppId?: string;
   /**
-   * Slack: the rest of the app manifest (`display_information.name` at least). `oauth_config.scopes`
-   * is always replaced by the enabled tools' scopes, and the connect callback is added to the redirect URLs.
+   * Slack: the workspace (team id) every install must come from. Without it, installs are pinned to
+   * the workspace of the stored bot install, and a person can't consent until the bot is installed.
+   */
+  slackTeamId?: string;
+  /**
+   * Slack: the app manifest to create the app from (`display_information.name` at least), returned
+   * by `slack.manifest` with `oauth_config.scopes` set from the enabled tools and the connect callback
+   * added to the redirect URLs. `slack.syncManifest` starts from the app's live manifest instead.
    */
   slackManifest?: Record<string, unknown>;
   /** Google: narrow each token to the tool's scopes with a refresh-token grant. Default true for Google. */

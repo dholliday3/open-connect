@@ -5,7 +5,13 @@ import type { Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { CredentialRow } from "./storage.js";
-import type { Principal, TokenRequest, TokenResult, ToolDefinition } from "./types.js";
+import {
+  APP_PRINCIPAL,
+  type Principal,
+  type TokenRequest,
+  type TokenResult,
+  type ToolDefinition,
+} from "./types.js";
 
 // GitHub: set iat "60 seconds in the past" for clock drift; exp "no more than 10 minutes into the future"
 // (docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app).
@@ -63,6 +69,11 @@ export interface InstallationInfo {
 /** Where to find an installation: its id, or the organization or user account it is installed on. */
 export type InstallationLookup = { installationId: string | number } | { org: string } | { user: string };
 
+/** GitHub App connections are the catalog's `github-app` provider, in its APP auth mode. */
+export function isGitHubApp(provider: ResolvedProvider): boolean {
+  return provider.name === "github-app" && provider.auth_mode === "APP";
+}
+
 function grantedPermissions(row: CredentialRow): Record<string, PermissionLevel> {
   return permissionsOf(row.metadata.permissions) ?? {};
 }
@@ -79,7 +90,7 @@ export function createGitHub(engine: Engine) {
   } {
     const def = engine.definition(connection);
     const provider = engine.providerFor(connection);
-    if (provider.auth_mode !== "APP") {
+    if (!isGitHubApp(provider)) {
       throw new OpenConnectError("config_error", `Connection "${connection}" isn't a GitHub App connection.`);
     }
     if (!def.appId || !/^\d+$/.test(def.appId)) {
@@ -170,14 +181,22 @@ export function createGitHub(engine: Engine) {
   }
 
   /**
-   * Finds the app's installation on an account and links it to a principal: `app` for tools with
-   * token "bot" or "app", or a person for their own account's install. Stores no secret.
+   * Admin only: finds the app's installation on an account and links it to the app principal, whose
+   * tools (token "bot" or "app") then get tokens narrowed from it. Installation tokens act as the app,
+   * never as a person, so no other principal can hold a link. Stores no secret. Expose it only to admins:
+   * whoever calls it chooses which account's repositories the app's tools reach.
    */
   async function linkInstallation(input: {
     connection: string;
     principal: Principal;
     installation: InstallationLookup;
   }): Promise<InstallationInfo> {
+    if (input.principal?.type !== APP_PRINCIPAL.type || input.principal.id !== APP_PRINCIPAL.id) {
+      throw new OpenConnectError(
+        "bad_request",
+        "Link a GitHub App installation to the app principal: installation tokens act as the app, not as a person.",
+      );
+    }
     const { apiBase, appId, key } = app(input.connection);
     const path = lookupPath(input.installation);
     let body: Record<string, unknown>;
@@ -277,8 +296,18 @@ export function createGitHub(engine: Engine) {
     return asked;
   }
 
-  function repositoryNames(request: TokenRequest, account: string): string[] | undefined {
-    if (request.repositories === undefined) return undefined;
+  function repositoryNames(
+    request: TokenRequest,
+    tool: ToolDefinition,
+    account: string,
+  ): string[] | undefined {
+    if (request.repositories === undefined) {
+      if (tool.allRepositories === true) return undefined;
+      throw new Refusal(
+        "not_granted",
+        `Tool "${request.tool}" must name the repositories its token may reach; it doesn't declare allRepositories.`,
+      );
+    }
     const list = request.repositories;
     if (!Array.isArray(list) || list.length === 0 || !list.every((item) => typeof item === "string")) {
       throw new Refusal("not_granted", "repositories must be a non-empty list of repository names.");
@@ -341,7 +370,7 @@ export function createGitHub(engine: Engine) {
       );
     }
     const account = (row.metadata.account as { login?: unknown } | undefined)?.login;
-    const repositories = repositoryNames(request, typeof account === "string" ? account : "");
+    const repositories = repositoryNames(request, tool, typeof account === "string" ? account : "");
     const installationId = row.metadata.installation_id;
     if (typeof installationId !== "string" || !/^\d+$/.test(installationId)) {
       throw new OpenConnectError("config_error", "A linked GitHub installation has no installation id.");
@@ -362,7 +391,27 @@ export function createGitHub(engine: Engine) {
     } catch (error) {
       if (!(error instanceof ProviderCallError)) throw error;
       if (error.status === 404) {
-        await storage.saveCredential({ ...row, status: "revoked", updatedAt: engine.now() });
+        const revoked = await storage.withCredentialLock(request.connection, owner, async () => {
+          const current = await storage.getCredential(request.connection, owner);
+          // An admin may have linked another installation while GitHub answered: leave that one be.
+          if (current?.status !== "active" || current.metadata.installation_id !== installationId)
+            return false;
+          await storage.saveCredential({ ...current, status: "revoked", updatedAt: engine.now() });
+          await engine.audit({
+            action: "github_installation_gone",
+            decision: "allowed",
+            connection: request.connection,
+            principal: owner,
+            code: "reconsent_required",
+          });
+          return true;
+        });
+        if (!revoked) {
+          throw new Refusal(
+            "unavailable",
+            "The GitHub installation was linked again while this token was asked for. Try again.",
+          );
+        }
         throw new Refusal(
           "reconsent_required",
           "GitHub no longer has this installation. Ask an admin to install the app again and link it.",
@@ -382,11 +431,16 @@ export function createGitHub(engine: Engine) {
     if (typeof token !== "string" || token === "" || !Number.isFinite(expiresAt) || !granted) {
       throw new Refusal("provider_error", "GitHub answered without a token, an expiry or its permissions.");
     }
-    // Fail closed if GitHub handed back more than was asked for.
+    // Fail closed if GitHub handed back more than was asked for. Repository names are case-insensitive on GitHub.
+    const asked = new Set(repositories?.map((name) => name.toLowerCase()));
     const extraRepos =
       repositories !== undefined &&
-      Array.isArray(body.repositories) &&
-      body.repositories.some((repo) => !repositories.includes(String((repo as { name?: unknown })?.name)));
+      (body.repository_selection !== "selected" ||
+        !Array.isArray(body.repositories) ||
+        body.repositories.some((repo) => {
+          const name = (repo as { name?: unknown } | null)?.name;
+          return typeof name !== "string" || !asked.has(name.toLowerCase());
+        }));
     // Every GitHub App holds read-only metadata, so a narrowed token may carry it unasked.
     const { metadata, ...beyondMetadata } = granted;
     const extraPermissions = uncovered(metadata === "read" ? beyondMetadata : granted, permissions);

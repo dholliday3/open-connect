@@ -14,7 +14,7 @@ const MAX_MANIFEST_SCOPES = 255;
 const EXPIRED_TOKEN_ERRORS = new Set(["token_expired", "invalid_auth"]);
 
 // tooling.tokens.rotate answers invalid_refresh_token for a refresh token it won't take (docs.slack.dev/reference/methods/tooling.tokens.rotate).
-const DEAD_REFRESH_ERRORS = new Set(["invalid_refresh_token", "token_revoked", "invalid_auth"]);
+const DEAD_REFRESH_ERRORS = new Set(["invalid_refresh_token", "token_revoked"]);
 
 /**
  * Where a Slack connection's app configuration token is kept: a credential of the app principal
@@ -89,20 +89,9 @@ export function createSlack(engine: Engine) {
     return { bot, user };
   }
 
-  /**
-   * The app manifest: the connection's `slackManifest`, with `oauth_config.scopes` replaced by the
-   * enabled tools' scopes (bot tools → bot, user tools → user) and the callback added to the redirect URLs.
-   */
-  function manifest(connection: string): Record<string, unknown> {
-    const def = engine.definition(connection);
-    const result = structuredClone(def.slackManifest ?? {}) as Record<string, unknown>;
-    const display = result.display_information;
-    if (!isRecord(display) || typeof display.name !== "string" || display.name === "") {
-      throw new OpenConnectError(
-        "config_error",
-        `Connection "${connection}" needs slackManifest.display_information.name: Slack requires an app name in the manifest.`,
-      );
-    }
+  /** A copy of `base` with only `oauth_config.scopes` replaced and the callback added to `oauth_config.redirect_urls`. */
+  function withOAuth(base: Record<string, unknown>, wanted: SlackManifestScopes): Record<string, unknown> {
+    const result = structuredClone(base);
     const oauth = isRecord(result.oauth_config) ? result.oauth_config : {};
     const redirects = Array.isArray(oauth.redirect_urls)
       ? oauth.redirect_urls.filter((url): url is string => typeof url === "string")
@@ -110,9 +99,27 @@ export function createSlack(engine: Engine) {
     result.oauth_config = {
       ...oauth,
       redirect_urls: [...new Set([...redirects, engine.callbackUrl])],
-      scopes: scopes(connection),
+      scopes: wanted,
     };
     return result;
+  }
+
+  /**
+   * The manifest to create the app from: the connection's `slackManifest`, with `oauth_config.scopes`
+   * replaced by the enabled tools' scopes (bot tools → bot, user tools → user) and the callback added
+   * to the redirect URLs.
+   */
+  function manifest(connection: string): Record<string, unknown> {
+    const def = engine.definition(connection);
+    const base = (def.slackManifest ?? {}) as Record<string, unknown>;
+    const display = base.display_information;
+    if (!isRecord(display) || typeof display.name !== "string" || display.name === "") {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${connection}" needs slackManifest.display_information.name: Slack requires an app name in the manifest.`,
+      );
+    }
+    return withOAuth(base, scopes(connection));
   }
 
   /** Stores the app configuration token and its refresh token, made once by hand at api.slack.com/apps. */
@@ -266,27 +273,31 @@ export function createSlack(engine: Engine) {
     });
   }
 
-  async function update(
-    connection: string,
+  /** Calls a Slack app-configuration method with the configuration token. */
+  function configCall(
     provider: ResolvedProvider,
     apiBase: string,
+    method: "apps.manifest.export" | "apps.manifest.update",
     row: CredentialRow,
-    body: Record<string, unknown>,
+    params: Record<string, string>,
   ): Promise<Record<string, unknown>> {
-    const appId = engine.definition(connection).slackAppId!;
     return postTokenEndpoint(
       engine.fetch,
       provider,
-      `${apiBase}/apps.manifest.update`,
-      { token: engine.openSecret(row).accessToken ?? "", app_id: appId, manifest: JSON.stringify(body) },
+      `${apiBase}/${method}`,
+      { token: engine.openSecret(row).accessToken ?? "", ...params },
       {},
       {},
     );
   }
 
   /**
-   * Pushes the manifest with apps.manifest.update. Rotates the configuration token first when it is
-   * past half its life, and once more if Slack says it has expired. Removing a tool removes its scope here.
+   * Reads the app's live manifest with apps.manifest.export, sets only `oauth_config.scopes` and the
+   * callback redirect URL, and pushes it with apps.manifest.update. Slack: update "entirely replaces any
+   * previous configuration", so the rest (events, slash commands, settings made by hand) must be sent
+   * back unchanged (docs.slack.dev/reference/methods/apps.manifest.update). Rotates the configuration
+   * token first when it is past half its life, and once more if Slack says it has expired. Removing a
+   * tool removes its scope here.
    */
   async function syncManifest(connection: string): Promise<SlackSyncResult> {
     const { provider, apiBase } = slackConnection(connection);
@@ -297,7 +308,7 @@ export function createSlack(engine: Engine) {
         `Connection "${connection}" needs slackAppId to sync its manifest.`,
       );
     }
-    const body = manifest(connection);
+    const wanted = scopes(connection);
     const audit = (decision: "allowed" | "refused", code?: string) =>
       engine.audit({
         action: "slack_manifest_sync",
@@ -309,21 +320,30 @@ export function createSlack(engine: Engine) {
     try {
       let row = await loadConfig(connection);
       if (stale(row)) row = await rotate(connection, provider, apiBase, row, false);
-      let answer: Record<string, unknown>;
-      try {
-        answer = await update(connection, provider, apiBase, row, body);
-      } catch (error) {
-        if (!(error instanceof ProviderCallError) || !EXPIRED_TOKEN_ERRORS.has(error.errorCode ?? ""))
-          throw error;
-        row = await rotate(connection, provider, apiBase, row, true);
-        answer = await update(connection, provider, apiBase, row, body);
-      }
-      await audit("allowed");
-      return {
-        appId,
-        permissionsUpdated: answer.permissions_updated === true,
-        scopes: (body.oauth_config as { scopes: SlackManifestScopes }).scopes,
+      let rotated = false;
+      const call = async (
+        method: "apps.manifest.export" | "apps.manifest.update",
+        params: Record<string, string>,
+      ) => {
+        try {
+          return await configCall(provider, apiBase, method, row, params);
+        } catch (error) {
+          const expired =
+            error instanceof ProviderCallError && EXPIRED_TOKEN_ERRORS.has(error.errorCode ?? "");
+          if (rotated || !expired) throw error;
+          rotated = true;
+          row = await rotate(connection, provider, apiBase, row, true);
+          return configCall(provider, apiBase, method, row, params);
+        }
       };
+      const exported = await call("apps.manifest.export", { app_id: appId });
+      if (!isRecord(exported.manifest)) {
+        throw new Refusal("provider_error", "Slack answered apps.manifest.export without a manifest.");
+      }
+      const body = withOAuth(exported.manifest, wanted);
+      const answer = await call("apps.manifest.update", { app_id: appId, manifest: JSON.stringify(body) });
+      await audit("allowed");
+      return { appId, permissionsUpdated: answer.permissions_updated === true, scopes: wanted };
     } catch (error) {
       if (error instanceof ProviderCallError) {
         await audit("refused", "provider_error");

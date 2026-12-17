@@ -1,5 +1,7 @@
 import type { ResolvedProvider } from "./catalog.js";
+import { OpenConnectError, Refusal } from "./errors.js";
 import { type ParsedTokens, parseTokenResponse, readMetadata } from "./provider-http.js";
+import type { CredentialRow } from "./storage.js";
 import type { Principal, ToolDefinition } from "./types.js";
 
 export function isSlack(provider: ResolvedProvider): boolean {
@@ -45,5 +47,59 @@ export function parseSlackInstall(
   const { metadata, secretMetadata } = readMetadata(provider, body);
   const userId = (source as Record<string, unknown>).id;
   if (principal.type !== "app" && typeof userId === "string") metadata["authed_user.id"] = userId;
+  const enterprise = body.enterprise as { id?: unknown } | null | undefined;
+  if (typeof enterprise?.id === "string" && enterprise.id !== "") metadata["enterprise.id"] = enterprise.id;
   return { ...tokens, metadata, secretMetadata };
+}
+
+function idOf(metadata: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = metadata?.[key];
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/**
+ * Refuses a Slack install from a workspace other than the connection's: `slackTeamId` if set,
+ * otherwise the stored bot install's team (and enterprise). With neither, only the app's own
+ * install is taken, and it sets the workspace.
+ */
+export function checkSlackWorkspace(input: {
+  connection: string;
+  principal: Principal;
+  slackTeamId: unknown;
+  install: Record<string, unknown> | undefined;
+  bot: CredentialRow | null;
+}): void {
+  const { connection, principal, slackTeamId } = input;
+  if (slackTeamId !== undefined && (typeof slackTeamId !== "string" || slackTeamId === "")) {
+    throw new OpenConnectError(
+      "config_error",
+      `Connection "${connection}" has a slackTeamId that isn't a team id.`,
+    );
+  }
+  const team = idOf(input.install, "team.id");
+  if (!team) {
+    throw new Refusal("provider_error", "Slack's answer named no workspace, so the install wasn't stored.");
+  }
+  const botTeam = idOf(input.bot?.metadata, "team.id");
+  const pin = slackTeamId
+    ? { team: slackTeamId as string, enterprise: undefined }
+    : botTeam
+      ? { team: botTeam, enterprise: idOf(input.bot?.metadata, "enterprise.id") }
+      : undefined;
+  if (!pin) {
+    if (principal.type === "app") return;
+    throw new Refusal(
+      "not_connected",
+      `Connection "${connection}" has no Slack workspace yet. An admin must install the app first (connect it for the app principal), or set slackTeamId on the connection.`,
+    );
+  }
+  const enterprise = idOf(input.install, "enterprise.id");
+  if (team !== pin.team || (pin.enterprise !== undefined && enterprise !== pin.enterprise)) {
+    throw new Refusal(
+      "not_granted",
+      principal.type === "app"
+        ? `This install is from Slack workspace ${team}, but connection "${connection}" is on ${pin.team}. To move it, set slackTeamId to the new workspace and install again.`
+        : `This consent is from Slack workspace ${team}, but connection "${connection}" is on ${pin.team}. Connect with your account in that workspace.`,
+    );
+  }
 }

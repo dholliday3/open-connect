@@ -18,7 +18,13 @@ import {
   postTokenEndpoint,
   SECRET_METADATA,
 } from "./provider-http.js";
-import { isSlack, parseSlackInstall, slackScopeParam, slackToolScopes } from "./slack-scopes.js";
+import {
+  checkSlackWorkspace,
+  isSlack,
+  parseSlackInstall,
+  slackScopeParam,
+  slackToolScopes,
+} from "./slack-scopes.js";
 import type { AuditEvent, CredentialRow, FlowRow } from "./storage.js";
 import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
 import {
@@ -684,6 +690,28 @@ export function createEngine(options: OpenConnectOptions) {
       // A reconnect replaces the old tokens whole: the new grant may be another provider account.
       await storage.withCredentialLock(flow.connection, flow.principal, async () => {
         const previous = await storage.getCredential(flow.connection, flow.principal);
+        if (isSlack(provider)) {
+          try {
+            checkSlackWorkspace({
+              connection: flow.connection,
+              principal: flow.principal,
+              slackTeamId: def.slackTeamId,
+              install: tokens.metadata,
+              bot: await storage.getCredential(flow.connection, APP_PRINCIPAL),
+            });
+          } catch (error) {
+            if (isRefusal(error)) {
+              await audit({
+                action: "connect",
+                decision: "refused",
+                connection: flow.connection,
+                principal: flow.principal,
+                code: error.code,
+              });
+            }
+            throw error;
+          }
+        }
         await storeTokens(
           flow.connection,
           flow.principal,

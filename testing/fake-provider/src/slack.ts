@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 
 // Shapes follow Slack's reference pages (docs.slack.dev/reference/methods/oauth.v2.access,
-// apps.manifest.update and tooling.tokens.rotate) as read on 2026-12-17. Slack answers HTTP 200 with
+// apps.manifest.export, apps.manifest.update and tooling.tokens.rotate) as read on 2026-12-17. Slack answers HTTP 200 with
 // `ok: false` and an `error` code when a call fails.
 
 export const SLACK_CLIENT_ID = "fake-slack-client";
@@ -25,6 +25,10 @@ export interface FakeSlackOptions {
   now?: () => number;
   /** Echo this in every error answer, to test that open-connect never passes answers on. */
   errorEcho?: string;
+  /** The app's live manifest before any update, as set up by hand at api.slack.com/apps. */
+  manifest?: Record<string, unknown>;
+  /** The workspace every install comes from. Default SLACK_TEAM_ID; switchable at runtime. */
+  teamId?: string;
 }
 
 interface CodeGrant {
@@ -38,13 +42,17 @@ export interface FakeSlack {
   url: string;
   /** The API base the catalog's `proxy.base_url` points at. */
   apiBase: string;
-  /** The manifest last accepted by apps.manifest.update. */
-  manifest: Record<string, unknown> | undefined;
+  /** The app's live manifest: what apps.manifest.export returns and apps.manifest.update replaces. */
+  manifest: Record<string, unknown>;
+  /** The workspace the next install comes from. */
+  teamId: string;
+  /** The enterprise (org) the next install comes from, or null. */
+  enterpriseId: string | null;
   /** The current app configuration token and its refresh token, made "by hand". */
   config: { token: string; refreshToken: string; exp: number };
   /** Access tokens Slack would accept: token → { kind, scopes, userId }. */
   tokens: Map<string, { kind: "bot" | "user"; scopes: string[]; userId?: string }>;
-  calls: { access: number; refresh: number; manifestUpdate: number; rotate: number };
+  calls: { access: number; refresh: number; manifestExport: number; manifestUpdate: number; rotate: number };
   /** Makes the config token lapse early, as Slack's clock would. */
   expireConfigToken(): void;
   /** Revokes the config refresh token, as when someone deletes it at api.slack.com/apps. */
@@ -79,10 +87,12 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
   const codes = new Map<string, CodeGrant>();
   const tokens: FakeSlack["tokens"] = new Map();
   const refreshTokens = new Map<string, { kind: "bot" | "user"; scopes: string[]; userId?: string }>();
-  const calls = { access: 0, refresh: 0, manifestUpdate: 0, rotate: 0 };
+  const calls = { access: 0, refresh: 0, manifestExport: 0, manifestUpdate: 0, rotate: 0 };
   const seconds = () => Math.floor(now() / 1000);
-  const state: Pick<FakeSlack, "manifest" | "config"> = {
-    manifest: undefined,
+  const state: Pick<FakeSlack, "manifest" | "config" | "teamId" | "enterpriseId"> = {
+    manifest: structuredClone(options.manifest ?? { display_information: { name: "Fake App" } }),
+    teamId: options.teamId ?? SLACK_TEAM_ID,
+    enterpriseId: null,
     config: { token: id("xoxe.xoxp-1"), refreshToken: id("xoxe-1"), exp: seconds() + SLACK_TOKEN_LIFETIME_S },
   };
   let refreshRevoked = false;
@@ -133,8 +143,8 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
     const body: Record<string, unknown> = {
       ok: true,
       app_id: SLACK_APP_ID,
-      team: { name: "Fake Team", id: SLACK_TEAM_ID },
-      enterprise: null,
+      team: { name: "Fake Team", id: state.teamId },
+      enterprise: state.enterpriseId ? { name: "Fake Org", id: state.enterpriseId } : null,
       is_enterprise_install: false,
     };
     if (grant.scope.length > 0) {
@@ -144,7 +154,7 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
           channel: "#general",
           channel_id: "C0FAKE",
           configuration_url: "https://fake.slack.test/services/B0FAKE",
-          url: `https://hooks.slack.test/services/${SLACK_TEAM_ID}/B0FAKE/${id("hooksecret")}`,
+          url: `https://hooks.slack.test/services/${state.teamId}/B0FAKE/${id("hooksecret")}`,
         };
       }
     }
@@ -155,11 +165,28 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
     send(response, body);
   }
 
+  function configCheck(response: ServerResponse, form: Record<string, string>): boolean {
+    const error =
+      form.token !== state.config.token
+        ? "invalid_auth"
+        : seconds() >= state.config.exp
+          ? "token_expired"
+          : form.app_id !== SLACK_APP_ID
+            ? "app_not_found"
+            : undefined;
+    if (error) fail(response, error);
+    return error === undefined;
+  }
+
+  function manifestExport(response: ServerResponse, form: Record<string, string>): undefined {
+    calls.manifestExport++;
+    if (!configCheck(response, form)) return;
+    send(response, { ok: true, manifest: state.manifest });
+  }
+
   function manifestUpdate(response: ServerResponse, form: Record<string, string>): undefined {
     calls.manifestUpdate++;
-    if (form.token !== state.config.token) return fail(response, "invalid_auth");
-    if (seconds() >= state.config.exp) return fail(response, "token_expired");
-    if (form.app_id !== SLACK_APP_ID) return fail(response, "app_not_found");
+    if (!configCheck(response, form)) return;
     let manifest: Record<string, unknown>;
     try {
       manifest = JSON.parse(form.manifest ?? "") as Record<string, unknown>;
@@ -180,7 +207,7 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
       return fail(response, "invalid_manifest");
     }
     const before = JSON.stringify(
-      (state.manifest?.oauth_config as { scopes?: unknown } | undefined)?.scopes ?? {},
+      (state.manifest.oauth_config as { scopes?: unknown } | undefined)?.scopes ?? {},
     );
     state.manifest = manifest;
     send(response, {
@@ -218,6 +245,7 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
       if (request.method !== "POST") return fail(response, "unknown_method");
       const form = await readForm(request);
       if (url.pathname === "/api/oauth.v2.access") return access(request, response, form);
+      if (url.pathname === "/api/apps.manifest.export") return manifestExport(response, form);
       if (url.pathname === "/api/apps.manifest.update") return manifestUpdate(response, form);
       if (url.pathname === "/api/tooling.tokens.rotate") return rotate(response, form);
       return fail(response, "unknown_method");
@@ -235,6 +263,18 @@ export async function startFakeSlack(options: FakeSlackOptions = {}): Promise<Fa
     },
     get config() {
       return state.config;
+    },
+    get teamId() {
+      return state.teamId;
+    },
+    set teamId(value) {
+      state.teamId = value;
+    },
+    get enterpriseId() {
+      return state.enterpriseId;
+    },
+    set enterpriseId(value) {
+      state.enterpriseId = value;
     },
     tokens,
     calls,

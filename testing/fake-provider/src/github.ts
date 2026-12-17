@@ -43,8 +43,13 @@ export interface FakeGitHub {
   tokens: Map<string, IssuedToken>;
   /** Requests of any kind, and per endpoint. */
   calls: { requests: number; lookup: number; accessTokens: number; badJwt: number };
-  /** Answer access_tokens with more than was asked for, to test that open-connect refuses it. */
+  /** Answer access_tokens with more permissions than were asked for, to test that open-connect refuses it. */
   overGrant: boolean;
+  /**
+   * Answer a narrowed access_tokens request as broader than asked: "extra" lists every repository of
+   * the installation; "all" lists the named ones but says repository_selection "all".
+   */
+  repositoryOverGrant: "extra" | "all" | undefined;
   close(): Promise<void>;
 }
 
@@ -100,6 +105,7 @@ export async function startFakeGitHub(
     tokens,
     calls,
     overGrant: false,
+    repositoryOverGrant: undefined,
     close: async () => undefined,
   };
 
@@ -131,24 +137,35 @@ export async function startFakeGitHub(
     }
     const names = body.repositories ?? installation.repositories.map((repo) => repo.name);
     if (names.length > MAX_REPOSITORIES) return fail(response, 422, "Too many repositories.");
-    const repos = names.map((name) => installation.repositories.find((repo) => repo.name === name));
-    if (repos.some((repo) => !repo))
+    // GitHub matches repository names without regard to case.
+    const found = names.map((name) =>
+      installation.repositories.find((repo) => repo.name.toLowerCase() === name.toLowerCase()),
+    );
+    if (found.some((repo) => !repo))
       return fail(
         response,
         422,
         "There is at least one repository that does not exist or is not accessible to the parent installation.",
       );
+    let repos = found as FakeInstallation["repositories"];
+    let selection = body.repositories ? "selected" : installation.repository_selection;
+    if (body.repositories && fake.repositoryOverGrant === "extra") repos = installation.repositories;
+    if (body.repositories && fake.repositoryOverGrant === "all") selection = "all";
     // Real narrowed tokens can come back with the app's mandatory metadata:read added.
     const permissions = fake.overGrant
       ? installation.permissions
       : { ...asked, ...(installation.permissions.metadata ? { metadata: "read" as const } : {}) };
     const token = `ghs_${randomBytes(27).toString("base64url")}`;
-    tokens.set(token, { installationId: installation.id, permissions, repositories: names });
+    tokens.set(token, {
+      installationId: installation.id,
+      permissions,
+      repositories: repos.map((repo) => repo.name),
+    });
     send(response, 201, {
       token,
       expires_at: new Date(now() + TOKEN_LIFETIME_S * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
       permissions,
-      repository_selection: body.repositories ? "selected" : installation.repository_selection,
+      repository_selection: selection,
       ...(body.repositories ? { repositories: repos } : {}),
     });
   }

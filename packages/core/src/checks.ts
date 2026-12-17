@@ -1,6 +1,6 @@
 import type { Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
-import { createGitHub, permissionsOf } from "./github.js";
+import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
 import type { CredentialRow } from "./storage.js";
 import {
   APP_PRINCIPAL,
@@ -52,8 +52,15 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     if (tool.scopes !== undefined && !isStringList(tool.scopes)) {
       throw new OpenConnectError("config_error", `Tool "${name}" has scopes that aren't a list of strings.`);
     }
-    // A GitHub App tool without permissions would get a token with all of the installation's.
-    if (isApp(tool.connection)) {
+    const mode = appMode(tool.connection);
+    if (mode === "other") {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}" is on an APP connection that isn't provider "github-app", the only app provider open-connect supports.`,
+      );
+    }
+    if (mode === "github") {
+      // A GitHub App tool without permissions would get a token with all of the installation's.
       const permissions = permissionsOf(tool.permissions);
       if (!permissions || Object.keys(permissions).length === 0) {
         throw new OpenConnectError(
@@ -61,10 +68,22 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
           `Tool "${name}" is on a GitHub App connection, so it must declare permissions, such as { issues: "read" }.`,
         );
       }
-    } else if (tool.permissions !== undefined) {
+      if (tool.token === "user") {
+        throw new OpenConnectError(
+          "config_error",
+          `Tool "${name}" is on a GitHub App connection with token "user"; installation tokens act as the app, not a person, so use token "app" or "bot".`,
+        );
+      }
+      if (tool.allRepositories !== undefined && typeof tool.allRepositories !== "boolean") {
+        throw new OpenConnectError(
+          "config_error",
+          `Tool "${name}" has an allRepositories that isn't true or false.`,
+        );
+      }
+    } else if (tool.permissions !== undefined || tool.allRepositories !== undefined) {
       throw new OpenConnectError(
         "config_error",
-        `Tool "${name}" declares permissions, which only GitHub App connections use; declare scopes instead.`,
+        `Tool "${name}" declares permissions or allRepositories, which only GitHub App connections use; declare scopes instead.`,
       );
     }
   }
@@ -74,13 +93,16 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     }
   }
 
-  /** Whether a connection is a GitHub App (auth mode APP). A connection the catalog can't load fails later, at use. */
-  function isApp(connection: string): boolean {
+  /** "github" for a github-app connection, "other" for any other APP one. A connection the catalog can't load fails later, at use. */
+  function appMode(connection: string): "github" | "other" | "none" {
+    let provider: ReturnType<Engine["providerFor"]>;
     try {
-      return engine.providerFor(connection).auth_mode === "APP";
+      provider = engine.providerFor(connection);
     } catch {
-      return false;
+      return "none";
     }
+    if (isGitHubApp(provider)) return "github";
+    return provider.auth_mode === "APP" || provider.name === "github-app" ? "other" : "none";
   }
 
   function toolNamed(name: string): ToolDefinition | undefined {
@@ -184,7 +206,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     try {
       const tool = await grantCheck(request);
       const links = request.refusalLinks !== false;
-      if (isApp(request.connection)) {
+      if (appMode(request.connection) === "github") {
         const result = await github.installationToken(request, tool, owner(tool, request.principal));
         await engine.audit({ ...event, decision: "allowed" });
         return result;
@@ -259,7 +281,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     for (const [name, tool] of Object.entries(tools).sort(([a], [b]) => a.localeCompare(b))) {
       if (!granted(tool, keys)) continue;
       const provider = engine.providerFor(tool.connection);
-      if (provider.auth_mode === "APP") {
+      if (isGitHubApp(provider)) {
         const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
         if (row?.status === "active" && github.missingPermissions(tool, row).length === 0) names.push(name);
         continue;
