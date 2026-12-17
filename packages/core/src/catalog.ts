@@ -1,6 +1,7 @@
-import { getProvider } from "@nangohq/providers";
+import { randomBytes } from "node:crypto";
+import { getProvider, getProviders } from "@nangohq/providers";
 import { OpenConnectError } from "./errors.js";
-import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
+import { fillRecord, fillUrl, type TemplateVars, type ValueCheck } from "./template.js";
 
 export type AuthMode =
   | "OAUTH2"
@@ -109,40 +110,67 @@ export const catalog = {
     name: string,
     options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
   ) {
-    const raw = getProvider(name) as unknown as ProviderSpec | null;
-    if (!raw) {
+    const all = getProviders() ?? {};
+    const found = Object.hasOwn(all, name) ? getProvider(name) : null;
+    if (!found || typeof found !== "object") {
       throw new OpenConnectError(
         "config_error",
         `Unknown provider "${name}". Use a name from @nangohq/providers.`,
       );
     }
-    const merged: ProviderSpec = { ...raw, ...options.overrides };
+    // The package caches provider objects, so work on a copy.
+    const raw = structuredClone(found) as unknown as ProviderSpec;
+    const overrides = Object.fromEntries(
+      Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
+    ) as ProviderOverrides;
+    const merged: ProviderSpec = { ...raw, ...overrides };
     if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
       throw new OpenConnectError(
         "config_error",
         `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
       );
     }
-    const vars: TemplateVars = { connectionConfig: options.connectionConfig ?? {} };
+    const connectionConfig = options.connectionConfig ?? {};
+    const vars: TemplateVars = { connectionConfig };
+    const check = checkAgainstSchema(name, merged.connection_config);
     const where = (field: string) => `Provider "${name}" field ${field}`;
     const resolved: ResolvedProvider = { ...merged, name };
     for (const field of URL_FIELDS) {
       const value = merged[field];
-      if (typeof value === "string") resolved[field] = fillTemplate(value, vars, where(field));
+      if (typeof value === "string") resolved[field] = fillUrl(value, vars, where(field), check);
     }
     if (merged.authorization_params) {
+      // Some providers ask for a fresh nonce as `${random}`.
       resolved.authorization_params = fillRecord(
         merged.authorization_params,
-        vars,
+        { ...vars, random: randomBytes(16).toString("hex") },
         where("authorization_params"),
+        check,
       );
     }
     if (merged.proxy?.base_url) {
       resolved.proxy = {
         ...merged.proxy,
-        base_url: fillTemplate(merged.proxy.base_url, vars, where("proxy.base_url")),
+        base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
       };
     }
     return resolved;
   },
 };
+
+/** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
+function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema> | undefined): ValueCheck {
+  return (path, value) => {
+    if (!path.startsWith("connectionConfig.")) return undefined;
+    const key = path.slice("connectionConfig.".length);
+    const field = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+    if (!field) return undefined;
+    if (field.enum && !field.enum.includes(value)) {
+      return `Provider "${provider}": connectionConfig.${key} must be one of ${field.enum.join(", ")}.`;
+    }
+    if (field.pattern && !new RegExp(field.pattern).test(value)) {
+      return `Provider "${provider}": connectionConfig.${key} doesn't match the pattern ${field.pattern}.`;
+    }
+    return undefined;
+  };
+}
