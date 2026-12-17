@@ -126,7 +126,9 @@ describe.skipIf(!url)("postgres", () => {
   const TABLES = ["credentials", "flows", "audit_events", "client_registrations", "schema_migrations"];
 
   /** Runs fn with a fresh login role that can connect and read the public schema, then drops it. */
-  async function withReader(fn: (role: string, reader: pg.Client, admin: pg.Pool) => Promise<void>) {
+  async function withReader(
+    fn: (role: string, reader: pg.Client, admin: pg.Pool, roleUrl: string) => Promise<void>,
+  ) {
     const role = `oc_reader_${randomBytes(4).toString("hex")}`;
     const password = randomBytes(12).toString("hex");
     const admin = pool(1);
@@ -142,7 +144,7 @@ describe.skipIf(!url)("postgres", () => {
       const reader = new pg.Client({ connectionString: as.toString() });
       await reader.connect();
       try {
-        await fn(role, reader, admin);
+        await fn(role, reader, admin, as.toString());
       } finally {
         await reader.end();
       }
@@ -215,6 +217,40 @@ describe.skipIf(!url)("postgres", () => {
         [role],
       );
       expect(columns.rows[0]!.ok).toBe(false);
+    });
+  });
+
+  it("migrates as a non-superuser role with CREATE on the database, which then owns the schema", async () => {
+    await withReader(async (role, _reader, admin, roleUrl) => {
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      const db = (await admin.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
+      await admin.query(`GRANT CREATE ON DATABASE "${db}" TO ${role}`);
+      const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
+      try {
+        expect(await migrate(own, { schema })).toEqual([1]);
+        expect(await migrate(own, { schema })).toEqual([]);
+      } finally {
+        await own.end();
+      }
+      const owner = await admin.query<{ owner: string }>(
+        "SELECT pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1",
+        [schema],
+      );
+      expect(owner.rows[0]!.owner).toBe(role);
+    });
+  });
+
+  it("migrates into a schema a superuser made for its role, without CREATE on the database", async () => {
+    await withReader(async (role, _reader, admin, roleUrl) => {
+      const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+      await admin.query(`CREATE SCHEMA "${schema}" AUTHORIZATION ${role}`);
+      const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
+      try {
+        expect(await migrate(own, { schema })).toEqual([1]);
+        expect(await migrate(own, { schema })).toEqual([]);
+      } finally {
+        await own.end();
+      }
     });
   });
 

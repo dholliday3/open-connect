@@ -32,7 +32,7 @@ for p in core postgres; do (cd packages/$p && pnpm pack --pack-destination /path
 "pnpm": { "overrides": { "@open-connect/core": "file:vendor/open-connect-core-0.1.0.tgz" } }
 ```
 
-Add `eve`, `server` or `client` the same way when you need them. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `pnpm add @open-connect/core @open-connect/postgres pg`.
+Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it pack `postgres` too and add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `pnpm add @open-connect/core @open-connect/postgres pg`.
 
 Node 22.18 or later (the workspace's `engines`); CI runs Node 24.
 
@@ -50,14 +50,18 @@ Keep it outside the database, for example as `OPEN_CONNECT_KEY` in your secret s
 
 ## 3. Give open-connect its own Postgres role
 
-Tables live in one schema, `open_connect` by default. Each `migrate` revokes every grant in that schema from every other role, `PUBLIC` included, and fails if another role owns something there. So run open-connect, both `migrate` and the app's storage pool, as a role used only by open-connect:
+Tables live in one schema, `open_connect` by default. Each `migrate` revokes every grant in that schema from every other role, `PUBLIC` included, and fails if another role owns something there. So run open-connect, both `migrate` and the app's storage pool, as a role used only by open-connect.
+
+As the database's owner (on RDS, Neon or Supabase, usually the admin user the host gave you), make the role and let it create its schema:
 
 ```sql
 CREATE ROLE open_connect LOGIN PASSWORD '…';
-CREATE SCHEMA open_connect AUTHORIZATION open_connect;
+GRANT CREATE ON DATABASE your_db TO open_connect;
 ```
 
-(Or `GRANT CREATE ON DATABASE your_db TO open_connect` and let `migrate` create the schema.)
+Then run `open-connect migrate` as `open_connect` ([step 4](#4-run-the-migrations)). It creates the schema, owned by `open_connect`. Once it has run, you may `REVOKE CREATE ON DATABASE your_db FROM open_connect`: later runs find the schema and don't need it.
+
+- **With a superuser** you can instead make the schema for the role and grant nothing on the database: `CREATE SCHEMA open_connect AUTHORIZATION open_connect;`. A non-superuser admin can't: on Postgres 16 and later it fails with `must be able to SET ROLE "open_connect"`. Don't get round that by granting the role to your admin user, since members of the role can read its rows.
 
 - Give your app a second connection string for this role, for example `OPEN_CONNECT_DATABASE_URL`, and use it for open-connect's pool only.
 - Three kinds of role can still read the rows, and Postgres can't stop them: superusers, members of the `open_connect` role, and members of `pg_read_all_data`. They see ciphertext only. Don't make your app's role a member.
@@ -150,7 +154,7 @@ Consent asks for the union of the enabled tools' scopes on that connection (plus
 - `authenticate: (request) => Principal | null` reads your own session. With it, a connect link opens only for the principal it names, the callback finishes only for that same principal, and the list and disconnect routes are on. Your session cookie must be `SameSite=Lax` (or `None`): the callback is a cross-site navigation from the provider, so a `Strict` cookie isn't sent.
 - `allowBearerLinks: true` serves the routes without it. A link then connects whoever opens it within 10 minutes to the principal it names. Send it only in a private message.
 
-**Checked at startup:** tool and grant shapes, connection names, that every tool's connection exists, and provider rules (a GitHub App tool needs `permissions` and can't be `user`; a Snowflake tool can't be `user` or declare scopes; a Google service-account tool must declare scopes). A bad config throws `OpenConnectError` with code `config_error` from `openConnect()`.
+**Checked at startup:** tool and grant shapes, connection names, that every tool's connection exists, that each connection's auth mode has a flow here (no `JWT` or `TWO_STEP` entry but `google-service-account` and `snowflake-jwt`, no `APP` entry but `github-app`), and provider rules (a GitHub App tool needs `permissions` and can't be `user`; a Snowflake tool can't be `user` or declare scopes; a Google service-account tool must declare scopes). A bad config throws `OpenConnectError` with code `config_error` from `openConnect()`.
 
 ## 6. Mount the connect routes
 
@@ -187,7 +191,7 @@ The routes, under `baseUrl`:
 | `GET /callback` | finishes an OAuth connect |
 | `POST /form` | stores what a connect form posted |
 | `GET /connections` | the signed-in principal's connections, every configured one with `connected` (needs `authenticate`) |
-| `DELETE /connections/:connection` | revokes and deletes the signed-in principal's credential (needs `authenticate`) |
+| `DELETE /connections/:connection` | deletes the signed-in principal's credential, revoking it at the provider only with `revoke_url` ([step 8](#8-connect-a-person)) (needs `authenticate`) |
 
 ## 7. Set baseUrl, allowedReturnOrigins and the callback URL
 
@@ -209,9 +213,21 @@ The routes, under `baseUrl`:
   | MCP with `clientMetadataUrl` | your client ID metadata document's `redirect_uris` must include it |
   | GitHub App, Google service account, Snowflake, API-key and basic-auth providers | nothing: no OAuth redirect |
 
-- **`allowedReturnOrigins`** lists the origins a `returnTo` may point at. It defaults to `baseUrl`'s origin. A `returnTo` elsewhere makes `connectUrl()` throw `bad_request`. Add the origin of every page you send people back to (eve's callback origin, for an eve agent).
+- **`allowedReturnOrigins`** lists the origins a `returnTo` may point at. Unset, it is `baseUrl`'s origin alone. Setting it replaces that default, so list `baseUrl`'s origin too if you still send people back there. A `returnTo` elsewhere makes `connectUrl()` throw `bad_request`. Add the origin of every page you send people back to (eve's callback origin, for an eve agent).
 
-When a connect ends, the browser goes to `returnTo` with `connected=<connection>`, or with `connect_error=<code>&connection=<connection>` when the person declined (`access_denied`) or the exchange failed (`provider_error`). Without a `returnTo`, it shows a short "Connected" page.
+When an OAuth connect ends, the browser goes to `returnTo` with `connected=<connection>`, or with `connect_error=<code>&connection=<connection>`. `<code>` is one of:
+
+| `connect_error` | When |
+|---|---|
+| the provider's own `error` value, such as `access_denied` | the provider sent the person back with an error (they clicked Deny, or the provider refused the request). A value that isn't 1 to 64 letters, digits, `_`, `.` or `-` becomes `error` |
+| `provider_error` | the code exchange failed or timed out, the answer had no token, or it didn't say which account was connected (HubSpot's hub id, Google's ID token, Slack's workspace) |
+| `not_granted` | a Slack install or consent came from another workspace than the connection's |
+| `not_connected` | a person consented on Slack before the bot was installed, and the connection sets no `slackTeamId` |
+| `flow_error` | the answer came from another MCP authorization server than the one the person was sent to (RFC 9207 `iss`), the callback had no code, or a Google top-up was signed in to another Google account |
+| `config_error` | the connection's configuration can't finish the exchange (for example a catalog entry with no `token_url`) |
+| `unavailable` | anything else, such as storage being down; the cause goes to `onError` |
+
+A failure before the callback's state is checked (an expired or used state, another browser, another signed-in person) shows an error page instead, since the `returnTo` can't be trusted yet. Without a `returnTo`, the browser gets a short "Connected" page, or the error page.
 
 ## 8. Connect a person
 
@@ -226,7 +242,19 @@ const url = await connect.connectUrl({
 
 - The link is single use and lives 10 minutes (`FLOW_TTL_MS`). It names the principal; the principal is never read from the query string.
 - `scopes` asks for fewer scopes than the enabled tools need. It must be a subset.
-- `connect.connections.list({ principal })` lists stored connections (no secrets). `connect.connections.revoke(connection, principal)` revokes at the provider where the catalog has a revoke URL, then deletes the credential. Linear, Notion, Google, HubSpot, Slack and Ramp have no revoke URL in the pinned catalog, so for them it only deletes the stored credential.
+- `connect.connections.list({ principal })` lists stored connections (no secrets). `connect.connections.revoke(connection, principal)` deletes the stored credential. **It doesn't revoke the token at the provider** unless the connection sets `overrides: { revoke_url }`, open-connect's own field for an RFC 7009 revocation endpoint. No entry in the pinned catalog sets one. With it, `revoke()` first posts `token` (the refresh token if there is one, else the access token) and `token_type_hint` to that URL, with the client authentication and body format the catalog gives for the token endpoint. A failed call doesn't stop the delete; `revokedAtProvider` in the answer says whether it worked.
+
+  ```ts
+  connections: {
+    crm: {
+      provider: "your-provider",
+      clientId: process.env.CRM_CLIENT_ID!,
+      clientSecret: process.env.CRM_CLIENT_SECRET!,
+      // The provider's RFC 7009 revocation endpoint, from its docs: one that takes a form or JSON POST of `token`.
+      overrides: { revoke_url: "https://auth.example.com/oauth/revoke" },
+    },
+  },
+  ```
 
 **The shared credential** (`bot` and `app` tools) belongs to `app:app`. Make its link with `connect.connectUrl({ connection, principal: APP_PRINCIPAL })` and give it to an admin. Refusals never carry a link for it, because whoever opened one would bind their own account as everyone's credential. With `authenticate` set, the link opens only when `authenticate` returns `app:app` for that request; there is no built-in admin flow for this yet. For an API-key or basic-auth credential you can skip the routes: `connect.engine.saveCredentials({ connection, principal: APP_PRINCIPAL, credentials: { apiKey } })` checks the key against the catalog's pattern and stores it. The field names are the catalog's: `apiKey` for API keys, `username` and `password` for basic auth.
 
@@ -256,7 +284,7 @@ try {
 
 It returns `{ token, headers, expiresAt?, baseUrl?, metadata? }`:
 - `headers` are ready to send (`authorization: Bearer …`, or the provider's API-key header).
-- `expiresAt` is milliseconds since the epoch. A token that expires within the catalog's buffer is refreshed first, under the credential's lock, so two callers make one refresh.
+- `expiresAt` is milliseconds since the epoch. A token that expires within the catalog's `token_expiration_buffer` is refreshed first, under the credential's lock, so two callers make one refresh. When the catalog sets no buffer, the window is half the token's lifetime (from when it was issued or last refreshed). None of the providers in the README's table sets one; a few other catalog entries do (`exact-online` 30 seconds, `hibob-oauth` and `hoursquare` 60).
 - `baseUrl` is the provider's API base with this connection's host filled in (self-hosted PostHog, Metabase).
 - `metadata` holds only allowlisted keys, today HubSpot's `portalId`.
 - GitHub App tools take `repositories` (required unless the tool sets `allRepositories: true`) and, optionally, narrower `permissions`.
@@ -269,7 +297,7 @@ Every call writes an audit event, allowed or refused: `connect.audit.list({ limi
 
 | Code | Means | What to do |
 |---|---|---|
-| `not_granted` | the principal doesn't hold the tool's capability; or the tool isn't enabled, is on another connection, or asks for GitHub permissions or repositories outside what it declared; or a Slack install came from another workspace | grant the capability, or fix the call. No link |
+| `not_granted` | the principal doesn't hold the tool's capability; or the tool isn't enabled, is on another connection, or asks for GitHub permissions or repositories outside what it declared | grant the capability, or fix the call. No link |
 | `missing_scope` | the credential lacks scopes the tool declares; `missingScopes` names them | for a `user` tool, send the person `connectUrl`: it asks for the union of the enabled tools' scopes. For a shared credential, an admin connects again |
 | `not_connected` | no credential for this connection and principal | send the person `connectUrl` |
 | `reconsent_required` | the credential was revoked: the provider refused the refresh token, the MCP server URL in config changed, or the GitHub App installation is gone | send the person `connectUrl` |
@@ -344,7 +372,10 @@ open-connect-server new-token
 # tokenSha256: …
 ```
 
-Give the token to the caller as a secret. In its entry under `callers`, put `"tokenSha256"` (only hashes from `new-token`), or `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }` (at least 46 characters, the length `new-token` makes), and `"connections"`, the connections it may use. Two flags, both off by default: `"refusalLinks": true` puts connect links in its refusals; `"manageShared": true` lets it make links for, and revoke, `app:app`.
+Give the token to the caller as a secret. In its entry under `callers`, put `"tokenSha256"` (only hashes from `new-token`), or `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }` (at least 46 characters, the length `new-token` makes), and `"connections"`, the connections it may use. Two flags, both off by default, and both hand out bearer links (the service's links connect whoever opens them within 10 minutes, `FLOW_TTL_MS`):
+
+- `"refusalLinks": true` puts a live connect link in the caller's `not_connected`, `reconsent_required` and `missing_scope` refusals. Refusals often go on to a model or a shared channel, and anyone there who opens the link first binds their own account to the person it names. Leave it off and mint links with `POST /v1/connect-url` for the signed-in person instead.
+- `"manageShared": true` lets the caller make links for, and revoke, `app:app`, the shared credential every `bot` and `app` tool uses. Whoever opens such a link binds their account as that shared credential, so give it only to an admin tool.
 
 **Environment.**
 
@@ -384,7 +415,7 @@ The image runs as the `node` user and checks `/healthz`. Terminate TLS in front 
 
 | Endpoint | Body or query | Answer |
 |---|---|---|
-| `POST /v1/token` | `{ connection, principal, tool, repositories? }` | the token, or a refusal |
+| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }`, or a refusal |
 | `POST /v1/tools/list` | `{ principal }` | `{ tools }` on the caller's connections |
 | `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }` |
 | `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }`, no secrets, no metadata |
@@ -452,7 +483,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 **GitHub App** (design.md §5, PLAN.md M7 manual check)
 - A real narrowed installation token, then a refusal outside its permissions.
 - GitHub's status and body for an over-broad permissions request (the fake answers 422), the format of `expires_at`, and whether a narrowed token's answer adds `metadata: read`.
-- Installation lookups by `{ org }` and `{ user }`.
+- Installation lookups by `{ installationId }` (`GET /app/installations/{id}`), `{ org }` and `{ user }`.
 
 **Google** (design.md §5)
 - Incremental consent: a top-up without `prompt=consent`, with `login_hint` set to the stored `sub`, and `include_granted_scopes=true`.
@@ -465,3 +496,15 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 **HubSpot** (design.md §5): `hub_id` in the token response, the introspection fallback at `POST {token_url}/introspect` (the pinned catalog's token URL is `https://api.hubapi.com/oauth/2026-09/token`), and the `scopes` array.
 
 **API-key providers**: each header and base URL (PostHog Bearer, Metabase `x-api-key`, ClickHouse Basic, GrowthBook Bearer, Sybill Bearer) and that the catalog's patterns (`phx_`, `mb_`, `sk_live_`) accept real keys. Ramp: the client in a Basic header on the token call.
+- ClickHouse: the catalog allows only letters and digits (`^[a-zA-Z0-9]+$`) in both the key id and the key secret. A real key with any other character is refused at the form.
+- GrowthBook: our spec has no pattern, so any value is stored, and a wrong key only shows up as the provider's error on first use.
+
+**Notion OAuth2** (`notion`, not `notion-mcp`): the catalog sends the client in a Basic header (`authorization_method: header`), the token request as JSON (`body_format: json`) and `owner=user` on authorize. Each is a fake-provider switch only.
+
+**Client credentials** (`OAUTH2_CC` entries): the `client_credentials` grant, with the union of the connection's tools' scopes as `scope`, stored as one credential under `app:app` and fetched again when it expires. Tested only against the fake provider with a catalog entry switched to `OAUTH2_CC`, never a real `OAUTH2_CC` entry.
+
+**Revocation at the provider**: never happens by default. `revoke()` and `DELETE /v1/connections/:connection` only delete the stored credential, unless the connection sets `overrides: { revoke_url }` ([step 8](#8-connect-a-person)). That path is tested against the fake provider's RFC 7009 endpoint only.
+
+**Private keys** (GitHub App, Snowflake, Google service account): read with Node's `createPrivateKey` and no passphrase, so the PEM must be unencrypted. An encrypted key (`BEGIN ENCRYPTED PRIVATE KEY`, which Snowflake's key-pair guide can produce) is a `config_error`: at startup for Snowflake and Google, and on first use for a GitHub App (`github.linkInstallation()` throws it, `token()` refuses `unavailable`). Decrypt it first, for example `openssl pkey -in rsa_key.p8 -out rsa_key.pem`. Snowflake and Google keys may carry literal `\n` (as pasted into an env var); a GitHub App key needs real line breaks. Not checked against a key downloaded from GitHub, Snowflake or Google.
+
+**Postgres setup**: CI runs Postgres 16 in Docker. `migrate` is run there as a superuser and, in the postgres tests, as a non-superuser role with `CREATE` on the database or a schema made for it. Not checked: step 3 on a managed host (RDS, Neon, Supabase) with the admin user it gives you, and running behind a connection pooler.

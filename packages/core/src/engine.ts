@@ -26,7 +26,7 @@ import {
   isGoogleOAuth,
 } from "./providers/google.js";
 import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
-import { createSigned, isSignedProvider } from "./signed.js";
+import { createSigned, isSignedProvider, SIGNED_PROVIDERS } from "./signed.js";
 import {
   checkSlackWorkspace,
   isSlack,
@@ -206,6 +206,20 @@ export function createEngine(options: OpenConnectOptions) {
       throw new OpenConnectError(
         "config_error",
         `Connection "${name}": clientMetadataUrl must be an https URL with a path, where your client ID metadata document is served.`,
+      );
+    }
+    // JWT and TWO_STEP are signed in code per provider, and APP is GitHub's: any other has no flow to run.
+    const mode = catalog.authMode(def.provider, def.overrides);
+    if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(def.provider)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": provider "${def.provider}" uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
+      );
+    }
+    if (def.provider === "github-app" ? mode !== "APP" : mode === "APP") {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": auth mode APP is supported only for provider "github-app", with its catalog auth mode.`,
       );
     }
   }

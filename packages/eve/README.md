@@ -91,7 +91,8 @@ const eveOrigin =
       (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : agentUrl);
 
 export const connect = openConnect({
-  storage: postgresStorage(new pg.Pool({ connectionString: process.env.DATABASE_URL })),
+  // OPEN_CONNECT_DATABASE_URL connects as the role used only by open-connect, the same one migrate runs as.
+  storage: postgresStorage(new pg.Pool({ connectionString: process.env.OPEN_CONNECT_DATABASE_URL })),
   encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } },
   baseUrl: `${agentUrl}/eve/v1/open-connect`,
   // The connect link returns to eve's callback.
@@ -115,7 +116,7 @@ export const connect = openConnect({
 });
 ```
 
-Run the migrations once, as the role used only by open-connect (see [docs/setup.md](../../docs/setup.md)): `OPEN_CONNECT_DATABASE_URL=... pnpm exec open-connect migrate` (from `@open-connect/postgres`), or `migrate(pool)` at startup. `migrate` revokes every other role's grants on the schema, so don't run it as your app's shared role.
+Run the migrations once, as the role used only by open-connect (see [docs/setup.md, step 3](../../docs/setup.md#3-give-open-connect-its-own-postgres-role)): `OPEN_CONNECT_DATABASE_URL=... pnpm exec open-connect migrate` (from `@open-connect/postgres`), or `migrate(pool)` at startup with the pool above. `migrate` revokes every other role's grants on the schema, so don't run it as your app's shared role, and don't point the pool at your app's `DATABASE_URL`.
 
 `groupsFromAccess` reads the access groups on every token request. A member that parses as an open-connect principal key (`user:slack:T0123:U0456`, `agent:dwight`, `app:app`) names that principal only; any other member is a bare user id. So a person whose id itself looks like a key (`agent:dwight`) is listed as `user:agent:dwight`. With the default `principal` mapping, a Slack person's id is eve's `slack:<team>:<user>`. If `config/access.ts` lists bare Slack user ids (`U0456`), map eve's principal to that id instead, and use the same mapping in every `openConnectAuth`. Read the id from eve's own principal id, never from `attributes.user_id` (any authenticator can set that), and only for your own workspace, so a user id from another Slack team or another sign-in can't match:
 

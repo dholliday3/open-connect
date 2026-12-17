@@ -45,21 +45,21 @@ Remove the old Linear token from the agent's env vars once step 9 passes.
 
 ## 3. Create the Postgres role and migrate
 
-Each `migrate` closes the `open_connect` schema to every other role, so open-connect gets a role of its own ([setup.md, step 3](setup.md#3-give-open-connect-its-own-postgres-role)):
+Each `migrate` closes the `open_connect` schema to every other role, so open-connect gets a role of its own ([setup.md, step 3](setup.md#3-give-open-connect-its-own-postgres-role)). As the database's owner (on RDS, Neon or Supabase, usually the admin user the host gave you):
 
 ```sql
 CREATE ROLE open_connect LOGIN PASSWORD '…';
-CREATE SCHEMA open_connect AUTHORIZATION open_connect;
+GRANT CREATE ON DATABASE your_db TO open_connect;
 ```
 
-Then, once per environment:
+Then, once per environment, migrate as `open_connect`. It creates the schema, owned by `open_connect`:
 
 ```sh
 OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-connect migrate
 # Applied migrations 1 to open_connect.
 ```
 
-Or call `migrate(pool)` from `@open-connect/postgres` at startup, with the same pool.
+Or call `migrate(pool)` from `@open-connect/postgres` at startup, with the same pool as step 5. With a superuser you can instead run `CREATE SCHEMA open_connect AUTHORIZATION open_connect;` and skip the `GRANT`; a non-superuser admin gets `must be able to SET ROLE "open_connect"` on Postgres 16 and later.
 
 ## 4. Register the OAuth app
 

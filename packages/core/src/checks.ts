@@ -52,14 +52,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     if (tool.scopes !== undefined && !isStringList(tool.scopes)) {
       throw new OpenConnectError("config_error", `Tool "${name}" has scopes that aren't a list of strings.`);
     }
-    const mode = appMode(tool.connection);
-    if (mode === "other") {
-      throw new OpenConnectError(
-        "config_error",
-        `Tool "${name}" is on an APP connection that isn't provider "github-app", the only app provider open-connect supports.`,
-      );
-    }
-    if (mode === "github") {
+    if (appMode(tool.connection) === "github") {
       // A GitHub App tool without permissions would get a token with all of the installation's.
       const permissions = permissionsOf(tool.permissions);
       if (!permissions || Object.keys(permissions).length === 0) {
@@ -106,16 +99,13 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     }
   }
 
-  /** "github" for a github-app connection, "other" for any other APP one. A connection the catalog can't load fails later, at use. */
-  function appMode(connection: string): "github" | "other" | "none" {
-    let provider: ReturnType<Engine["providerFor"]>;
+  /** "github" for a github-app connection; the engine refused any other APP one at startup. A connection the catalog can't load fails later, at use. */
+  function appMode(connection: string): "github" | "none" {
     try {
-      provider = engine.providerFor(connection);
+      return isGitHubApp(engine.providerFor(connection)) ? "github" : "none";
     } catch {
       return "none";
     }
-    if (isGitHubApp(provider)) return "github";
-    return provider.auth_mode === "APP" || provider.name === "github-app" ? "other" : "none";
   }
 
   function toolNamed(name: string): ToolDefinition | undefined {

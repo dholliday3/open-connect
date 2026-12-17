@@ -2,7 +2,7 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built. Every flow is tested end to end against a local fake provider (`testing/fake-provider`), in CI, with real Postgres and a real browser. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet.
+**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet.
 
 - [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
 - [docs/eve.md](docs/eve.md): wire it into an eve agent, end to end.
@@ -85,7 +85,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 
 | Provider (catalog name) | Auth | What open-connect does | Tested against | Real API |
 |---|---|---|---|---|
-| Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange, refresh, revoke, all from catalog fields | fake provider, with a switch per catalog quirk | not run |
+| Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange and refresh from catalog fields; revoke at the provider only with `overrides: { revoke_url }` | fake provider, with a switch per catalog quirk | not run |
 | Linear MCP (`linear-mcp`), Notion MCP (`notion-mcp`), any MCP server (`mcp-generic`) | MCP OAuth 2.1 | discovery, dynamic client registration or a client ID metadata document, PKCE S256, `resource` | fake MCP server | not run |
 | Slack (`slack`) | OAuth v2 and the app manifest | manifest from the enabled tools, manifest sync, the admin's bot install, each person's consent, token rotation | fake Slack | not run |
 | GitHub App (`github-app`) | app JWT and installation tokens | installation tokens narrowed to each tool's permissions and the repositories named | fake GitHub | not run |
@@ -99,4 +99,4 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | GrowthBook (`growthbook`), Sybill (`sybill`) | API key | specs in `packages/core/src/providers/extra.ts`, since the pinned catalog lacks them | fake provider | not run |
 | Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
 
-Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt` (connecting one fails with a `config_error`), GitHub user-to-server tokens, pre-registered (`static`) MCP clients, and narrowing a Google user token to one tool's scopes.
+Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, pre-registered (`static`) MCP clients, and narrowing a Google user token to one tool's scopes.

@@ -116,13 +116,8 @@ export const catalog = {
     name: string,
     options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
   ) {
-    const all = getProviders() ?? {};
-    const found = Object.hasOwn(all, name)
-      ? getProvider(name)
-      : Object.hasOwn(EXTRA_PROVIDERS, name)
-        ? EXTRA_PROVIDERS[name]
-        : null;
-    if (!found || typeof found !== "object") {
+    const found = lookup(name);
+    if (!found) {
       throw new OpenConnectError(
         "config_error",
         `Unknown provider "${name}". Use a name from @nangohq/providers.`,
@@ -171,7 +166,22 @@ export const catalog = {
     }
     return resolved;
   },
+
+  /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
+  authMode(name: string, overrides: ProviderOverrides = {}): AuthMode | undefined {
+    return overrides.auth_mode ?? (lookup(name) as ProviderSpec | null)?.auth_mode;
+  },
 };
+
+function lookup(name: string): object | null {
+  const all = getProviders() ?? {};
+  const found = Object.hasOwn(all, name)
+    ? getProvider(name)
+    : Object.hasOwn(EXTRA_PROVIDERS, name)
+      ? EXTRA_PROVIDERS[name]
+      : null;
+  return found && typeof found === "object" ? found : null;
+}
 
 function needsAutomated(
   template: string,
