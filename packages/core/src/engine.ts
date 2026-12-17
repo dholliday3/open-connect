@@ -1,5 +1,5 @@
-import { type AuthMode, catalog, type ResolvedProvider } from "./catalog.js";
-import { Keyring, pkceChallenge, randomToken, safeEqual, sha256 } from "./crypto.js";
+import { type AuthMode, catalog, type FieldSchema, type ResolvedProvider } from "./catalog.js";
+import { Keyring, pkceChallenge, randomToken, type Sealed, safeEqual, sha256 } from "./crypto.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import {
   type ClientSecrets,
@@ -55,6 +55,7 @@ export interface FormField {
   name: string;
   title: string;
   secret: boolean;
+  optional: boolean;
   pattern?: string;
 }
 
@@ -79,6 +80,16 @@ function checkPrincipal(principal: Principal): void {
     principal.id !== "";
   if (!ok)
     throw new OpenConnectError("bad_request", "A principal needs a type (user, agent or app) and an id.");
+}
+
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+}
+
+function sealedValue(value: unknown): Sealed | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { ciphertext, keyId } = value as Record<string, unknown>;
+  return typeof ciphertext === "string" && typeof keyId === "string" ? { ciphertext, keyId } : undefined;
 }
 
 function flowExpired(row: FlowRow, now: number): boolean {
@@ -175,6 +186,7 @@ export function createEngine(options: OpenConnectOptions) {
     const returnTo = checkReturnTo(input.returnTo);
     if (input.scopes) consentScopes(input.connection, provider, input.scopes);
     const token = randomToken();
+    await storage.deleteExpiredFlows(now());
     await storage.saveFlow({
       id: sha256(token),
       kind: "connect_session",
@@ -230,31 +242,47 @@ export function createEngine(options: OpenConnectOptions) {
     return `${url.origin}${url.pathname}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
   }
 
+  /** The credential fields a person fills in, from the catalog's credentials schema. */
+  function credentialSchema(provider: ResolvedProvider): [string, FieldSchema][] {
+    const fallback: Record<string, FieldSchema> =
+      provider.auth_mode === "BASIC"
+        ? { username: { title: "Username", secret: false }, password: { title: "Password", secret: true } }
+        : { apiKey: { title: "API key", secret: true } };
+    return Object.entries(provider.credentials ?? fallback);
+  }
+
   function formFields(provider: ResolvedProvider): FormField[] {
-    if (provider.auth_mode === "BASIC") {
-      return [
-        { name: "username", title: "Username", secret: false },
-        { name: "password", title: "Password", secret: true },
-      ];
-    }
-    const fields = Object.entries(provider.credentials ?? { apiKey: { title: "API key" } }).filter(
-      ([, schema]) => !schema.hidden,
-    );
-    return fields.map(([name, schema]) => ({
-      name,
-      title: schema.title || name,
-      secret: schema.secret ?? true,
-      ...(schema.pattern ? { pattern: schema.pattern } : {}),
-    }));
+    return credentialSchema(provider)
+      .filter(([, schema]) => !schema.hidden)
+      .map(([name, schema]) => ({
+        name,
+        title: schema.title || name,
+        secret: schema.secret ?? name !== "username",
+        optional: schema.optional === true,
+        ...(schema.pattern ? { pattern: schema.pattern } : {}),
+      }));
   }
 
   /** Starts a connect flow from the single-use session in a connect URL. */
-  async function beginConnect(sessionToken: string): Promise<BeginConnectResult> {
+  async function beginConnect(
+    sessionToken: string,
+    signedIn?: { principal: Principal | null },
+  ): Promise<BeginConnectResult> {
     const session = await storage.takeFlow(sha256(sessionToken), "connect_session");
     if (!session || flowExpired(session, now())) {
       throw new OpenConnectError(
         "flow_error",
         "This connect link has expired or was already used. Go back to the app and start again.",
+      );
+    }
+    // With an authenticate hook, only the principal the link was made for may open it.
+    if (
+      signedIn &&
+      (!signedIn.principal || principalKey(signedIn.principal) !== principalKey(session.principal))
+    ) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This connect link was made for someone else. Sign in as that person, or ask the app for a new link.",
       );
     }
     const provider = providerFor(session.connection);
@@ -278,7 +306,7 @@ export function createEngine(options: OpenConnectOptions) {
         `Connection "${session.connection}" uses ${provider.auth_mode}, which has no connect flow.`,
       );
     }
-    const requested = Array.isArray(session.data.scopes) ? (session.data.scopes as string[]) : undefined;
+    const requested = stringList(session.data.scopes);
     const scopes = consentScopes(session.connection, provider, requested);
     const state = randomToken();
     const browserNonce = randomToken();
@@ -401,7 +429,7 @@ export function createEngine(options: OpenConnectOptions) {
       code,
       redirect_uri: callbackUrl,
     };
-    const sealedVerifier = flow.data.verifier as { ciphertext: string; keyId: string } | undefined;
+    const sealedVerifier = sealedValue(flow.data.verifier);
     if (sealedVerifier) params.code_verifier = keyring.open(sealedVerifier, `state\u0000${flow.id}`);
     let body: Record<string, unknown>;
     try {
@@ -440,16 +468,19 @@ export function createEngine(options: OpenConnectOptions) {
         `${provider.display_name} answered the code exchange without a token.`,
       );
     }
-    const previous = await storage.getCredential(flow.connection, flow.principal);
-    const scopes = Array.isArray(flow.data.scopes) ? (flow.data.scopes as string[]) : [];
-    await storeTokens(
-      flow.connection,
-      flow.principal,
-      provider,
-      tokens,
-      scopes,
-      previous?.status === "active" ? previous : null,
-    );
+    const scopes = stringList(flow.data.scopes) ?? [];
+    // A reconnect replaces the old tokens whole: the new grant may be another provider account.
+    await storage.withCredentialLock(flow.connection, flow.principal, async () => {
+      const previous = await storage.getCredential(flow.connection, flow.principal);
+      await storeTokens(
+        flow.connection,
+        flow.principal,
+        provider,
+        tokens,
+        scopes,
+        previous?.status === "active" ? previous : null,
+      );
+    });
     await audit({
       action: "connect",
       decision: "allowed",
@@ -460,23 +491,26 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   function checkFields(provider: ResolvedProvider, values: Record<string, string>): CredentialSecret {
-    const fields = formFields(provider);
     const secret: CredentialSecret = {};
-    for (const field of fields) {
-      const value = values[field.name];
-      if (typeof value !== "string" || value === "") {
-        throw new OpenConnectError("bad_request", `${field.title} is required.`);
+    for (const [name, schema] of credentialSchema(provider)) {
+      const title = schema.title || name;
+      // A hidden field takes the catalog's default, which may be empty (for example a key sent as the username).
+      const value = schema.hidden ? (schema.default_value ?? "") : (values[name] ?? "");
+      if (typeof value !== "string") throw new OpenConnectError("bad_request", `${title} must be text.`);
+      if (value === "" && !schema.hidden && !schema.optional) {
+        throw new OpenConnectError("bad_request", `${title} is required.`);
       }
-      if (field.pattern && !new RegExp(field.pattern).test(value)) {
-        throw new OpenConnectError(
-          "bad_request",
-          `${field.title} doesn't look right. Check it and try again.`,
-        );
+      if (value !== "" && schema.pattern && !new RegExp(schema.pattern).test(value)) {
+        throw new OpenConnectError("bad_request", `${title} doesn't look right. Check it and try again.`);
       }
-      if (field.name === "apiKey") secret.apiKey = value;
-      else if (field.name === "username") secret.username = value;
-      else if (field.name === "password") secret.password = value;
-      else secret.fields = { ...secret.fields, [field.name]: value };
+      if (name === "apiKey") secret.apiKey = value;
+      else if (name === "username") secret.username = value;
+      else if (name === "password") secret.password = value;
+      else secret.fields = { ...secret.fields, [name]: value };
+    }
+    if (provider.auth_mode === "BASIC") {
+      secret.username ??= "";
+      secret.password ??= "";
     }
     return secret;
   }
@@ -496,21 +530,23 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     const secret = checkFields(provider, input.credentials);
-    const previous = await storage.getCredential(input.connection, input.principal);
-    const at = now();
-    await storage.saveCredential({
-      id: previous?.id ?? randomToken(16),
-      connection: input.connection,
-      principal: input.principal,
-      provider: provider.name,
-      status: "active",
-      scopes: [],
-      metadata: {},
-      secret: sealSecret(input.connection, input.principal, secret),
-      expiresAt: null,
-      createdAt: previous?.createdAt ?? at,
-      updatedAt: at,
-      refreshedAt: null,
+    await storage.withCredentialLock(input.connection, input.principal, async () => {
+      const previous = await storage.getCredential(input.connection, input.principal);
+      const at = now();
+      await storage.saveCredential({
+        id: previous?.id ?? randomToken(16),
+        connection: input.connection,
+        principal: input.principal,
+        provider: provider.name,
+        status: "active",
+        scopes: [],
+        metadata: {},
+        secret: sealSecret(input.connection, input.principal, secret),
+        expiresAt: null,
+        createdAt: previous?.createdAt ?? at,
+        updatedAt: at,
+        refreshedAt: null,
+      });
     });
     await audit({
       action: "connect",
@@ -776,31 +812,34 @@ export function createEngine(options: OpenConnectOptions) {
     checkPrincipal(principal);
     const def = definition(connection);
     const provider = providerFor(connection);
-    const row = await storage.getCredential(connection, principal);
-    if (!row) return { deleted: false, revokedAtProvider: false };
-    let revokedAtProvider = false;
-    if (provider.revoke_url) {
-      const secret = openSecret(row);
-      const token = secret.refreshToken ?? secret.accessToken;
-      if (token) {
-        try {
-          await postTokenEndpoint(
-            fetchImpl,
-            provider,
-            provider.revoke_url,
-            { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
-            client(def),
-            tokenVars(def),
-          );
-          revokedAtProvider = true;
-        } catch (error) {
-          if (!(error instanceof ProviderCallError)) throw error;
+    const result = await storage.withCredentialLock(connection, principal, async () => {
+      const row = await storage.getCredential(connection, principal);
+      if (!row) return { deleted: false, revokedAtProvider: false };
+      let revokedAtProvider = false;
+      if (provider.revoke_url) {
+        const secret = openSecret(row);
+        const token = secret.refreshToken ?? secret.accessToken;
+        if (token) {
+          try {
+            await postTokenEndpoint(
+              fetchImpl,
+              provider,
+              provider.revoke_url,
+              { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
+              client(def),
+              tokenVars(def),
+            );
+            revokedAtProvider = true;
+          } catch (error) {
+            if (!(error instanceof ProviderCallError)) throw error;
+          }
         }
       }
-    }
-    const deleted = await storage.deleteCredential(connection, principal);
-    await audit({ action: "disconnect", decision: "allowed", connection, principal });
-    return { deleted, revokedAtProvider };
+      const deleted = await storage.deleteCredential(connection, principal);
+      return { deleted, revokedAtProvider };
+    });
+    if (result.deleted) await audit({ action: "disconnect", decision: "allowed", connection, principal });
+    return result;
   }
 
   return {

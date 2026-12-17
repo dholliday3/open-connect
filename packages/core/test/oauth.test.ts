@@ -21,6 +21,10 @@ const quirks: [string, Partial<Quirks>][] = [
   ["basic auth on the token call", { clientAuth: "basic" }],
   ["alternate token path", { alternatePath: "authed_user" }],
   ["PKCE off", { pkce: false }],
+  [
+    "basic auth with a secret that needs form encoding",
+    { clientAuth: "basic", clientSecret: "s3cr+t/=~ !é" },
+  ],
 ];
 
 describe("OAUTH2 against the fake provider", () => {

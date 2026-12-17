@@ -1,11 +1,5 @@
 import { randomBytes } from "node:crypto";
-import {
-  CLIENT_ID,
-  CLIENT_SECRET,
-  type FakeProvider,
-  type Quirks,
-  startFakeProvider,
-} from "@open-connect/fake-provider";
+import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
 import type { ProviderOverrides } from "../src/catalog.js";
 import { createEngine } from "../src/engine.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
@@ -57,7 +51,7 @@ export async function harness(
       linear: {
         provider: "linear",
         clientId: CLIENT_ID,
-        clientSecret: CLIENT_SECRET,
+        clientSecret: fake.quirks.clientSecret,
         scopes: ["read", "write"],
         overrides: fakeOverrides(fake),
       },

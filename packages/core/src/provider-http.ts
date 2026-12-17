@@ -1,4 +1,5 @@
 import type { ResolvedProvider } from "./catalog.js";
+import { OpenConnectError } from "./errors.js";
 import { fillRecord, type TemplateVars } from "./template.js";
 
 /** A failed call to a provider. Holds only the status and the OAuth error code, never the body. */
@@ -11,6 +12,14 @@ export class ProviderCallError extends Error {
     this.name = "ProviderCallError";
   }
 }
+
+// RFC 6749 §2.3.1: the client id and secret are form-encoded before Basic encoding.
+function formEncode(value: string): string {
+  return new URLSearchParams({ v: value }).toString().slice(2);
+}
+
+/** Every call to a provider times out (design §4, "Provider calls"). */
+export const PROVIDER_TIMEOUT_MS = 30_000;
 
 export interface ClientSecrets {
   clientId?: string | undefined;
@@ -47,6 +56,19 @@ export async function postTokenEndpoint(
   client: ClientSecrets,
   vars: TemplateVars,
 ): Promise<Record<string, unknown>> {
+  if (provider.body_format === "xml") {
+    throw new OpenConnectError(
+      "config_error",
+      `Provider "${provider.name}" sends XML to its token endpoint, which open-connect doesn't support.`,
+    );
+  }
+  const method = provider.token_request_auth_method;
+  if (method === "custom" || method === "private_key_jwt") {
+    throw new OpenConnectError(
+      "config_error",
+      `Provider "${provider.name}" authenticates the client with ${method}, which open-connect doesn't support.`,
+    );
+  }
   const body: Record<string, string> = { ...params };
   const headers: Record<string, string> = {
     accept: "application/json",
@@ -55,7 +77,7 @@ export async function postTokenEndpoint(
   // `authorization_method: header` and `token_request_auth_method: basic` both send the client in a Basic header (RFC 6749 §2.3.1).
   const basic = provider.token_request_auth_method === "basic" || provider.authorization_method === "header";
   if (basic && client.clientId) {
-    const pair = `${encodeURIComponent(client.clientId)}:${encodeURIComponent(client.clientSecret ?? "")}`;
+    const pair = `${formEncode(client.clientId)}:${formEncode(client.clientSecret ?? "")}`;
     headers.authorization = `Basic ${Buffer.from(pair).toString("base64")}`;
   } else {
     if (client.clientId && body.client_id === undefined) body.client_id = client.clientId;
@@ -87,6 +109,7 @@ export async function postTokenEndpoint(
       headers,
       body: payload ?? null,
       redirect: "manual",
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
   } catch {
     throw new ProviderCallError(0, undefined);
@@ -126,7 +149,8 @@ function expiryFrom(provider: ResolvedProvider, body: Record<string, unknown>, n
     return Number.isFinite(at) ? at : null;
   }
   const seconds = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
-  if (Number.isFinite(seconds) && seconds > 0) return now + seconds * 1000;
+  const unit = provider.expires_in_unit === "milliseconds" ? 1 : 1000;
+  if (Number.isFinite(seconds) && seconds > 0) return now + seconds * unit;
   // Some catalog entries give a fixed lifetime instead of an expires_in.
   return provider.token_expires_in_ms ? now + provider.token_expires_in_ms : null;
 }

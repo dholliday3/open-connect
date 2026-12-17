@@ -22,6 +22,8 @@ export interface Quirks {
   failRefresh: boolean;
   /** Echo this text in every error body, to test that open-connect never passes bodies on. */
   errorBodyEcho?: string;
+  /** The client secret the provider expects. Default CLIENT_SECRET. */
+  clientSecret: string;
   /** Give a new refresh token on each refresh. Default true. */
   rotateRefreshTokens: boolean;
 }
@@ -84,6 +86,7 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
     rejectRefresh: false,
     failRefresh: false,
     rotateRefreshTokens: true,
+    clientSecret: CLIENT_SECRET,
     ...quirks,
   };
   const codes = new Map<string, Grant>();
@@ -117,11 +120,14 @@ export async function startFakeProvider(quirks: Partial<Quirks> = {}): Promise<F
 
   function clientOk(request: IncomingMessage, params: Record<string, string>): boolean {
     if (q.clientAuth === "basic") {
+      // RFC 6749 §2.3.1: Basic credentials are form-encoded before base64.
       const header = request.headers.authorization ?? "";
-      const expected = `Basic ${Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64")}`;
-      return header === expected && params.client_secret === undefined;
+      if (!header.startsWith("Basic ") || params.client_secret !== undefined) return false;
+      const [id = "", secret = ""] = Buffer.from(header.slice(6), "base64").toString("utf8").split(":");
+      const decode = (value: string) => new URLSearchParams(`v=${value}`).get("v");
+      return decode(id) === CLIENT_ID && decode(secret) === q.clientSecret;
     }
-    return params.client_id === CLIENT_ID && params.client_secret === CLIENT_SECRET;
+    return params.client_id === CLIENT_ID && params.client_secret === q.clientSecret;
   }
 
   async function handleToken(request: IncomingMessage, response: ServerResponse): Promise<void> {

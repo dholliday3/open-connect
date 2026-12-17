@@ -77,6 +77,7 @@ Together, the code can only do what is enabled, and only for the people the conf
 1. The app calls `connectUrl({ connection, principal, returnTo })` and sends the person to the link it returns: `GET /connect/:connection?session=…`. The route is mounted by the app, or served by the service.
    - The session is random, single-use and lives 10 minutes. It names the principal, so a link can't be edited to connect someone else's account.
    - A principal is never read from the query string.
+   - With an `authenticate` hook, the route also checks that the signed-in principal is the one the link names. Without it, the link is a bearer link: whoever opens it in time connects their account to that principal.
 2. open-connect works out the scopes:
    - the union of the enabled tools on that connection;
    - or the scopes the request names, if they are a subset of that union.
@@ -104,6 +105,11 @@ The MCP SDK's client auth does that discovery and registration. open-connect sto
 4. If the access token expires within the catalog's `token_expiration_buffer` (or a default taken from the provider's `expires_in`), refresh it under a Postgres advisory lock keyed on the credential. A second caller waits for the lock and then reads the refreshed token.
 5. Narrow the token if the provider allows it.
 6. Write an audit event and return `{ token, expiresAt, headers? }`.
+
+### Provider calls
+
+- Every call to a provider times out after 30 seconds, so a provider that hangs can't hold a credential's refresh lock forever. A slower answer is a `provider_error`, and the caller can try again. 30 seconds is our choice, not a provider's number; change it here first if a provider needs longer.
+- Writes to a credential (connect, refresh, disconnect, a saved key) take the credential's lock, so a refresh in flight can't bring back a deleted or replaced credential.
 
 ### Refresh failure and revocation
 

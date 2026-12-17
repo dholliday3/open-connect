@@ -68,6 +68,7 @@ export interface Storage {
   /** Runs fn while holding a lock on (connection, principal), across processes where the storage allows. */
   withCredentialLock<T>(connection: string, principal: Principal, fn: () => Promise<T>): Promise<T>;
   saveFlow(row: FlowRow): Promise<void>;
+  deleteExpiredFlows(now: number): Promise<void>;
   /** Deletes the row and returns it, so a second take of the same id gets null. */
   takeFlow(id: string, kind: FlowKind): Promise<FlowRow | null>;
   appendAudit(event: AuditEvent): Promise<void>;
@@ -125,6 +126,9 @@ export function memoryStorage(): Storage {
     },
     async saveFlow(row) {
       flows.set(row.id, clone(row));
+    },
+    async deleteExpiredFlows(now) {
+      for (const [id, row] of flows) if (row.expiresAt <= now) flows.delete(id);
     },
     async takeFlow(id, kind) {
       const row = flows.get(id);

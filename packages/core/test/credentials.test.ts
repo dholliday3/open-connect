@@ -5,7 +5,7 @@ import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
 import { memoryStorage } from "../src/storage.js";
 import { APP_PRINCIPAL } from "../src/types.js";
-import { alice, fakeOverrides, type Harness, harness, key } from "./helpers.js";
+import { alice, bob, fakeOverrides, type Harness, harness, key } from "./helpers.js";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -35,7 +35,7 @@ describe("API keys and basic auth", () => {
       baseUrl: "https://app.example.com/connect",
       connections: {
         posthog: { provider: "posthog", connectionConfig: { subdomain: "us" } },
-        clickhouse: { provider: "clickhouse" },
+        bamboohr: { provider: "bamboohr-basic", connectionConfig: { subdomain: "acme" } },
       },
     });
 
@@ -54,15 +54,12 @@ describe("API keys and basic auth", () => {
     expect(result.headers.authorization).toBe("Bearer phx_abc123");
   });
 
-  it("stores basic auth and returns a Basic header", async () => {
+  it("fills a hidden basic-auth field from the catalog and returns a Basic header", async () => {
     const e = engine();
-    await e.saveCredentials({
-      connection: "clickhouse",
-      principal: alice,
-      credentials: { username: "key-id", password: "key-secret" },
-    });
-    const result = await e.access("clickhouse", alice);
-    expect(result.headers.authorization).toBe(`Basic ${Buffer.from("key-id:key-secret").toString("base64")}`);
+    const key40 = "59d783083fb25565aba21744e6bba90de8634de0";
+    await e.saveCredentials({ connection: "bamboohr", principal: alice, credentials: { username: key40 } });
+    const result = await e.access("bamboohr", alice);
+    expect(result.headers.authorization).toBe(`Basic ${Buffer.from(`${key40}:x`).toString("base64")}`);
   });
 
   it("takes credentials through a single-use form session", async () => {
@@ -111,6 +108,42 @@ describe("disconnect", () => {
     expect(h.fake.refreshTokens.size).toBe(0);
     expect(await h.storage.getCredential("linear", alice)).toBeNull();
     expect(token).toBeTruthy();
+  });
+});
+
+describe("credential locks", () => {
+  it("doesn't let a refresh in flight bring back a disconnected credential", async () => {
+    h = await harness();
+    await h.connect();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = createEngine({
+      ...h.engine.options,
+      fetch: async (url, init) => {
+        if (String(init?.body).includes("grant_type=refresh_token")) await gate;
+        return fetch(url, init);
+      },
+    });
+    const { expiresAt } = await engine.access("linear", alice);
+    h.clock.now = expiresAt! + 1;
+    const refreshing = engine.access("linear", alice);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const disconnecting = engine.disconnect("linear", alice);
+    release();
+    await refreshing;
+    await disconnecting;
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+  });
+});
+
+describe("connect links", () => {
+  it("refuses a link opened by someone other than the principal it names", async () => {
+    h = await harness();
+    const link = await h.engine.connectUrl({ connection: "linear", principal: alice });
+    const session = new URL(link).searchParams.get("session")!;
+    await expect(h.engine.beginConnect(session, { principal: bob })).rejects.toThrow(/made for someone else/);
   });
 });
 
