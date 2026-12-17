@@ -1,4 +1,4 @@
-import type { Engine } from "./engine.js";
+import type { AccessResult, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
 import type { CredentialRow } from "./storage.js";
@@ -84,6 +84,19 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       throw new OpenConnectError(
         "config_error",
         `Tool "${name}" declares permissions or allRepositories, which only GitHub App connections use; declare scopes instead.`,
+      );
+    }
+    const provider = options.connections[tool.connection]?.provider;
+    if (provider === "snowflake-jwt" && (tool.token === "user" || (tool.scopes ?? []).length > 0)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}": a Snowflake key-pair connection holds one key for the app, so its tools use token "app" or "bot" and declare no scopes.`,
+      );
+    }
+    if (provider === "google-service-account" && (tool.scopes ?? []).length === 0) {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}": a Google service-account token is minted for the tool's scopes, so the tool must declare them.`,
       );
     }
   }
@@ -194,6 +207,16 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     return new Refusal("unavailable", "open-connect couldn't reach its storage or the provider. Try again.");
   }
 
+  function resultOf(result: Omit<AccessResult, "row">): TokenResult {
+    return {
+      token: result.token,
+      headers: result.headers,
+      ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
+      ...(result.baseUrl !== undefined ? { baseUrl: result.baseUrl } : {}),
+      metadata: result.metadata,
+    };
+  }
+
   /** Returns a token for exactly this tool, or throws a Refusal. Every decision is audited. */
   async function token(request: TokenRequest): Promise<TokenResult> {
     const event = {
@@ -210,6 +233,16 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         const result = await github.installationToken(request, tool, owner(tool, request.principal));
         await engine.audit({ ...event, decision: "allowed" });
         return result;
+      }
+      if (engine.isSigned(request.connection)) {
+        const signed = await engine.signedAccess(
+          request.connection,
+          owner(tool, request.principal),
+          tool.token,
+          tool.scopes ?? [],
+        );
+        await engine.audit({ ...event, decision: "allowed" });
+        return resultOf(signed);
       }
       const access = async (row: CredentialRow) => {
         const missing = missingScopes(tool, row);
@@ -240,11 +273,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         links,
       });
       await engine.audit({ ...event, decision: "allowed" });
-      return {
-        token: result.token,
-        headers: result.headers,
-        ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
-      };
+      return resultOf(result);
     } catch (error) {
       const refusal = asRefusal(error);
       await engine.audit({ ...event, decision: "refused", code: refusal.code }).catch(() => undefined);
@@ -280,6 +309,18 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const names: string[] = [];
     for (const [name, tool] of Object.entries(tools).sort(([a], [b]) => a.localeCompare(b))) {
       if (!granted(tool, keys)) continue;
+      // Signed providers have nothing stored: usable when the principal maps to whoever the token acts as.
+      if (engine.isSigned(tool.connection)) {
+        let usable = false;
+        try {
+          usable = await engine.signedUsable(tool.connection, owner(tool, principal), tool.token);
+        } catch (error) {
+          // An impersonate function that throws leaves this tool out; the error goes to onError only.
+          if (error instanceof Error) report(error);
+        }
+        if (usable) names.push(name);
+        continue;
+      }
       const provider = engine.providerFor(tool.connection);
       if (isGitHubApp(provider)) {
         const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));

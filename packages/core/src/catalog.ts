@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { getProvider, getProviders } from "@nangohq/providers";
 import { OpenConnectError } from "./errors.js";
+import { EXTRA_PROVIDERS } from "./providers/extra.js";
 import { fillRecord, fillUrl, type TemplateVars, type ValueCheck } from "./template.js";
 
 export type AuthMode =
@@ -116,7 +117,11 @@ export const catalog = {
     options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
   ) {
     const all = getProviders() ?? {};
-    const found = Object.hasOwn(all, name) ? getProvider(name) : null;
+    const found = Object.hasOwn(all, name)
+      ? getProvider(name)
+      : Object.hasOwn(EXTRA_PROVIDERS, name)
+        ? EXTRA_PROVIDERS[name]
+        : null;
     if (!found || typeof found !== "object") {
       throw new OpenConnectError(
         "config_error",
@@ -129,6 +134,8 @@ export const catalog = {
       Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
     ) as ProviderOverrides;
     const merged: ProviderSpec = { ...raw, ...overrides };
+    // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
+    if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
     if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
       throw new OpenConnectError(
         "config_error",

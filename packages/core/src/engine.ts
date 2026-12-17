@@ -19,6 +19,15 @@ import {
   SECRET_METADATA,
 } from "./provider-http.js";
 import {
+  GOOGLE_ACCOUNT_KEY,
+  GOOGLE_OPENID_SCOPE,
+  googleAccount,
+  googleAuthorizationParams,
+  isGoogleOAuth,
+} from "./providers/google.js";
+import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
+import { createSigned, isSignedProvider } from "./signed.js";
+import {
   checkSlackWorkspace,
   isSlack,
   parseSlackInstall,
@@ -33,6 +42,7 @@ import {
   type OpenConnectOptions,
   type Principal,
   principalKey,
+  type TokenOwner,
 } from "./types.js";
 
 /** The secret part of a credential. Stored only as ciphertext. */
@@ -100,6 +110,10 @@ export interface AccessResult {
   token: string;
   expiresAt?: number;
   headers: Record<string, string>;
+  /** The provider's API base URL from the catalog, with this connection's host filled in. */
+  baseUrl?: string;
+  /** Only the metadata keys in PUBLIC_METADATA, such as HubSpot's portalId. */
+  metadata: Record<string, unknown>;
   row: CredentialRow;
 }
 
@@ -155,6 +169,21 @@ function flowExpired(row: FlowRow, now: number): boolean {
 }
 
 /** The engine behind every entry point. The library, the service and the adapters call it. */
+/**
+ * The metadata keys token() returns. Catalog token_response_metadata can hold secrets (Slack's
+ * incoming_webhook.url, an id_token), so a key is added here only with a reason.
+ */
+const PUBLIC_METADATA = [
+  // HubSpot's hub id, which every HubSpot API URL for the account needs (hubspotPostConnection).
+  "portalId",
+] as const;
+
+function publicMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of PUBLIC_METADATA) if (Object.hasOwn(metadata, key)) out[key] = metadata[key];
+  return out;
+}
+
 export function createEngine(options: OpenConnectOptions) {
   const keyring = new Keyring(options.encryptionKeys);
   const storage = options.storage;
@@ -181,6 +210,10 @@ export function createEngine(options: OpenConnectOptions) {
     }
   }
   const mcp = createMcp({ fetch: fetchImpl, keyring, storage, now, callbackUrl });
+  const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
+  for (const [name, def] of Object.entries(options.connections)) {
+    if (isSignedProvider(def.provider)) signed.prepare(name, def);
+  }
 
   function definition(connection: string): ConnectionDefinition {
     const def = Object.hasOwn(options.connections, connection) ? options.connections[connection] : undefined;
@@ -415,6 +448,7 @@ export function createEngine(options: OpenConnectOptions) {
     let url: string;
     let verifier: string | undefined;
     let mcpData: Record<string, unknown> = {};
+    let incremental = false;
     if (MCP_MODES.has(provider.auth_mode)) {
       try {
         const server = await mcp.discover(provider);
@@ -443,8 +477,23 @@ export function createEngine(options: OpenConnectOptions) {
       }
     } else {
       verifier = provider.disable_pkce ? undefined : randomToken(48);
+      // Google: openid names the account; a top-up (we hold a refresh token) hints that account and skips prompt=consent.
+      let consentProvider = provider;
+      if (isGoogleOAuth(provider)) {
+        const existing = await storage.getCredential(session.connection, session.principal);
+        const account =
+          existing?.status === "active" && openSecret(existing).refreshToken
+            ? googleAccountOf(existing)
+            : undefined;
+        incremental = account !== undefined;
+        if (!scopes.includes(GOOGLE_OPENID_SCOPE)) scopes = [...scopes, GOOGLE_OPENID_SCOPE];
+        consentProvider = {
+          ...provider,
+          authorization_params: googleAuthorizationParams(provider.authorization_params, account),
+        };
+      }
       url = authorizeUrl(
-        provider,
+        consentProvider,
         def,
         scopes,
         state,
@@ -464,6 +513,7 @@ export function createEngine(options: OpenConnectOptions) {
         ...(returnTo ? { returnTo } : {}),
         ...(verifier ? { verifier: keyring.seal(verifier, `state\u0000${stateId}`) } : {}),
         ...mcpData,
+        ...(incremental ? { incremental: true } : {}),
       },
     });
     return {
@@ -480,6 +530,11 @@ export function createEngine(options: OpenConnectOptions) {
       connectionConfig: def.connectionConfig ?? {},
       credentials: { clientId: def.clientId, clientSecret: def.clientSecret },
     };
+  }
+
+  function googleAccountOf(row: CredentialRow): string | undefined {
+    const value = row.metadata[GOOGLE_ACCOUNT_KEY];
+    return typeof value === "string" && value !== "" ? value : undefined;
   }
 
   async function storeTokens(
@@ -523,6 +578,49 @@ export function createEngine(options: OpenConnectOptions) {
     };
     await storage.saveCredential(row);
     return row;
+  }
+
+  /** HubSpot's post-connection hook: the hub id (portalId) from the token response, else from introspection. */
+  async function hubspotPortalId(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    body: Record<string, unknown>,
+    tokens: ParsedTokens,
+  ): Promise<number> {
+    const fromToken = hubIdFrom(body);
+    if (fromToken !== undefined) return fromToken;
+    const def = definition(connection);
+    let info: Record<string, unknown> | undefined;
+    try {
+      if (provider.token_url) {
+        info = await postTokenEndpoint(
+          fetchImpl,
+          provider,
+          introspectUrl(provider.token_url),
+          { token: tokens.accessToken, token_type_hint: "access_token" },
+          client(def),
+          tokenVars(def),
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof ProviderCallError)) throw error;
+      await audit({ action: "connect", decision: "refused", connection, principal, code: "provider_error" });
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} didn't say which account was connected. ${error.message} Try connecting again.`,
+        { providerStatus: error.status, ...(error.errorCode ? { providerError: error.errorCode } : {}) },
+      );
+    }
+    const hubId = info ? hubIdFrom(info) : undefined;
+    if (hubId === undefined) {
+      await audit({ action: "connect", decision: "refused", connection, principal, code: "provider_error" });
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} didn't say which account (hub id) was connected. Try connecting again.`,
+      );
+    }
+    return hubId;
   }
 
   /** Finishes an OAuth flow: checks the state against this browser, exchanges the code, stores the tokens. */
@@ -686,7 +784,32 @@ export function createEngine(options: OpenConnectOptions) {
           `${provider.display_name} answered the code exchange without a token.`,
         );
       }
-      const scopes = stringList(flow.data.scopes) ?? [];
+      if (provider.post_connection_script === "hubspotPostConnection") {
+        tokens.metadata.portalId = await hubspotPortalId(
+          flow.connection,
+          flow.principal,
+          provider,
+          body,
+          tokens,
+        );
+      }
+      const google = isGoogleOAuth(provider);
+      const account = google ? googleAccount(body, def.clientId, now()) : undefined;
+      if (google && account === undefined) {
+        await audit({
+          action: "connect",
+          decision: "refused",
+          connection: flow.connection,
+          principal: flow.principal,
+          code: "provider_error",
+        });
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} didn't say which Google account was signed in. Try connecting again.`,
+        );
+      }
+      // Google reports the scopes it granted, which may be fewer than asked for: record only those.
+      const scopes = google ? [] : (stringList(flow.data.scopes) ?? []);
       // A reconnect replaces the old tokens whole: the new grant may be another provider account.
       await storage.withCredentialLock(flow.connection, flow.principal, async () => {
         const previous = await storage.getCredential(flow.connection, flow.principal);
@@ -712,15 +835,39 @@ export function createEngine(options: OpenConnectOptions) {
             throw error;
           }
         }
+        const active = previous?.status === "active" ? previous : null;
+        let keepRefresh: string | undefined;
+        if (google && flow.data.incremental === true && active) {
+          // A top-up must be the same Google account, or the credential would mix two accounts.
+          if (googleAccountOf(active) !== account) {
+            await audit({
+              action: "connect",
+              decision: "refused",
+              connection: flow.connection,
+              principal: flow.principal,
+              code: "other_account",
+            });
+            throw new OpenConnectError(
+              "flow_error",
+              "You signed in with a different Google account than the one already connected, so nothing changed. Connect again with the same account, or disconnect first to switch accounts.",
+            );
+          }
+          // Google returns a refresh token only on the first authorization; the one we hold covers the combined grant.
+          if (!tokens.refreshToken) keepRefresh = openSecret(active).refreshToken;
+        }
+        const metadata = {
+          ...(binding ? { mcp: binding } : {}),
+          ...(account !== undefined ? { [GOOGLE_ACCOUNT_KEY]: account } : {}),
+        };
         await storeTokens(
           flow.connection,
           flow.principal,
           provider,
           tokens,
           scopes,
-          previous?.status === "active" ? previous : null,
-          undefined,
-          binding ? { clientSecret, metadata: { mcp: binding } } : {},
+          active,
+          keepRefresh,
+          binding ? { clientSecret, metadata } : { metadata },
         );
       });
     } catch (error) {
@@ -1145,7 +1292,30 @@ export function createEngine(options: OpenConnectOptions) {
       token: tokenOf(secret, headers),
       ...(row.expiresAt !== null ? { expiresAt: row.expiresAt } : {}),
       headers,
+      ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
+      metadata: publicMetadata(row.metadata),
       row,
+    };
+  }
+
+  /** Google service accounts and Snowflake key pairs: a token signed from config, never stored. */
+  async function signedAccess(
+    connection: string,
+    owner: Principal,
+    kind: TokenOwner,
+    scopes: string[],
+  ): Promise<Omit<AccessResult, "row">> {
+    checkPrincipal(owner);
+    const def = definition(connection);
+    const provider = providerFor(connection);
+    const minted = await signed.token(connection, owner, kind, scopes);
+    const headers = headersFor(provider, { accessToken: minted.accessToken }, def);
+    return {
+      token: minted.accessToken,
+      expiresAt: minted.expiresAt,
+      headers,
+      ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
+      metadata: {},
     };
   }
 
@@ -1204,6 +1374,9 @@ export function createEngine(options: OpenConnectOptions) {
     saveCredentials,
     submitForm,
     access,
+    isSigned: (connection: string) => isSignedProvider(definition(connection).provider),
+    signedAccess,
+    signedUsable: signed.usable,
     disconnect,
     openSecret,
     sealSecret,
