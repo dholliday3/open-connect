@@ -164,6 +164,7 @@ export function createClient(options: ClientOptions) {
           principal: request.principal,
           tool: request.tool,
           ...(request.repositories !== undefined ? { repositories: request.repositories } : {}),
+          ...(request.permissions !== undefined ? { permissions: request.permissions } : {}),
         },
         callOptions,
       );
@@ -174,6 +175,8 @@ export function createClient(options: ClientOptions) {
         token: body.token,
         headers: body.headers as Record<string, string>,
         ...(typeof body.expiresAt === "number" ? { expiresAt: body.expiresAt } : {}),
+        ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+        ...(isObject(body.metadata) ? { metadata: body.metadata } : {}),
       };
     },
 

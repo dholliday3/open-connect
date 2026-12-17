@@ -254,6 +254,7 @@ export function createService(options: ServiceOptions): Service {
       principal: body.principal,
       tool: body.tool,
       ...(body.repositories !== undefined ? { repositories: body.repositories } : {}),
+      ...(body.permissions !== undefined ? { permissions: body.permissions } : {}),
       caller: caller.name,
       refusalLinks: caller.refusalLinks,
     } as TokenRequest;

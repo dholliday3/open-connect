@@ -419,7 +419,7 @@ try {
 ```
 
 - The client has `token()`, `listTools()`, `connectUrl()` and `connections.list()` / `.revoke()`, each taking an optional `{ signal }`. It throws the library's `Refusal`; a network failure, a 401, a redirect, a timeout or an unreadable answer is `unavailable`. It never retries and never follows redirects.
-- Its `token()` returns `{ token, headers, expiresAt? }` only, and sends no `permissions`, so `baseUrl`, HubSpot's `portalId` and narrower GitHub permissions aren't available through the client yet.
+- Its `token()` takes and returns the same fields as the library's: `repositories` and `permissions` for GitHub App narrowing go to the service, and `baseUrl` and allowlisted `metadata` come back.
 - The service's connect links are bearer links: whoever opens one within 10 minutes connects their account to the principal it names. Send each one only to that person.
 - The eve adapter takes the library, not the client.
 

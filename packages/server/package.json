@@ -14,7 +14,8 @@
     "open-connect-server": "./dist/main.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "scripts": {
     "start": "node dist/main.js",

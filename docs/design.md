@@ -428,10 +428,11 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 | `principal.id` | 255 ASCII characters, 510 bytes once JSON escapes each `"` or `\` | OpenID Connect Core 1.0 §2: a `sub` is at most 255 ASCII characters |
 | `returnTo` | 8000 octets | RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets |
 | `repositories` | 500 names of 100 characters | GitHub's installation token endpoint lists up to 500 repositories; GitHub caps a repository name at 100 characters |
+| `permissions` | every permission any tool declares, each `"admin"` | a GitHub narrowing must stay within one tool's declared permissions, so the union of all of them bounds it |
 | A credential typed in a connect form | 16 KiB, 3 bytes per byte once URL-encoded | Node's `http.maxHeaderSize` default: the credential reaches the provider in a request header |
 | `connection`, `tool`, `scopes` | the longest configured name; every scope any connection or tool asks for | the config |
 
-- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 60,149 bytes, almost all of it `repositories` and `returnTo`.
+- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 61,186 bytes, almost all of it `repositories` and `returnTo`.
 - `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
 
 **Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
@@ -468,7 +469,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
 
-**Metadata.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. The ones that are secrets (Slack's `incoming_webhook.url`, which lets anyone post to a channel, and `id_token`) are sealed in the ciphertext instead (§5), so neither the column, `token()` nor any listing carries them. `token()` returns only allowlisted keys (§5, HubSpot), and the service returns no metadata at all.
+**Metadata.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. The ones that are secrets (Slack's `incoming_webhook.url`, which lets anyone post to a channel, and `id_token`) are sealed in the ciphertext instead (§5), so neither the column, `token()` nor any listing carries them. `token()`, in the library and over the service, returns only allowlisted keys (§5, HubSpot), and the service's connection list returns no metadata at all.
 
 **Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
 

@@ -14,7 +14,8 @@
     "open-connect": "./dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "dependencies": {
     "@open-connect/core": "workspace:*"
