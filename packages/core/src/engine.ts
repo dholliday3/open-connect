@@ -312,9 +312,28 @@ export function createEngine(options: OpenConnectOptions) {
     return [...new Set(requested)];
   }
 
+  /** Connections a person can't connect through the connect routes: nothing to authorize or type. */
+  function hasConnectFlow(connection: string, provider: ResolvedProvider): boolean {
+    return (
+      provider.auth_mode !== "OAUTH2_CC" &&
+      provider.auth_mode !== "APP" &&
+      !isSignedProvider(definition(connection).provider)
+    );
+  }
+
   async function connectUrl(input: ConnectSessionInput): Promise<string> {
     checkPrincipal(input.principal);
     const provider = providerFor(input.connection);
+    if (!hasConnectFlow(input.connection, provider)) {
+      throw new OpenConnectError(
+        "bad_request",
+        `Connection "${input.connection}" has no connect link: ${
+          provider.auth_mode === "APP"
+            ? "link the GitHub App installation with github.linkInstallation"
+            : "its credential comes from the config, not from a person"
+        }.`,
+      );
+    }
     const returnTo = checkReturnTo(input.returnTo);
     if (input.scopes) consentScopes(input.connection, provider, input.scopes, input.principal);
     const token = randomToken();
@@ -1050,6 +1069,7 @@ export function createEngine(options: OpenConnectOptions) {
     links: boolean,
   ): Promise<{ connectUrl?: string }> {
     if (!links || principal.type === "app") return {};
+    if (!hasConnectFlow(connection, providerFor(connection))) return {};
     return { connectUrl: await connectUrl({ connection, principal }) };
   }
 

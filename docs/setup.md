@@ -305,7 +305,7 @@ Every call writes an audit event, allowed or refused: `connect.audit.list({ limi
 | `unavailable` | storage is down, a stored row can't be decrypted, the groups resolver threw, or the config is wrong; the cause goes to `onError` | check `onError`; retry |
 
 - `connectUrl` is set only for `not_connected`, `reconsent_required` and `missing_scope` on a person's own credential. Pass `refusalLinks: false` to `token()` to leave it out, for example when the refusal goes back to a model or a shared channel.
-- `connectUrl()` and the setup calls throw `OpenConnectError` instead, with code `config_error` (bad config) or `bad_request` (a bad argument, such as a `returnTo` on an origin not allowed).
+- `connectUrl()` and the setup calls throw `OpenConnectError` instead, with code `config_error` (bad config) or `bad_request` (a bad argument, such as a `returnTo` on an origin not allowed, or a connection nobody connects through a link: client credentials, a GitHub App, a Google service account or a Snowflake key pair). Refusals for those connections carry no `connectUrl`.
 - The eve adapter adds its own reasons (`principal_required`, `turn_steered`, `config_error`): see [eve.md](eve.md#handle-what-goes-wrong).
 
 ## 11. Provider-specific setup
@@ -505,6 +505,6 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 
 **Revocation at the provider**: never happens by default. `revoke()` and `DELETE /v1/connections/:connection` only delete the stored credential, unless the connection sets `overrides: { revoke_url }` ([step 8](#8-connect-a-person)). That path is tested against the fake provider's RFC 7009 endpoint only.
 
-**Private keys** (GitHub App, Snowflake, Google service account): read with Node's `createPrivateKey` and no passphrase, so the PEM must be unencrypted. An encrypted key (`BEGIN ENCRYPTED PRIVATE KEY`, which Snowflake's key-pair guide can produce) is a `config_error`: at startup for Snowflake and Google, and on first use for a GitHub App (`github.linkInstallation()` throws it, `token()` refuses `unavailable`). Decrypt it first, for example `openssl pkey -in rsa_key.p8 -out rsa_key.pem`. Snowflake and Google keys may carry literal `\n` (as pasted into an env var); a GitHub App key needs real line breaks. Not checked against a key downloaded from GitHub, Snowflake or Google.
+**Private keys** (GitHub App, Snowflake, Google service account): read with Node's `createPrivateKey` and no passphrase, so the PEM must be unencrypted. An encrypted key (`BEGIN ENCRYPTED PRIVATE KEY`, which Snowflake's key-pair guide can produce) is a `config_error`: at startup for Snowflake and Google, and on first use for a GitHub App (`github.linkInstallation()` throws it, `token()` refuses `unavailable`). Decrypt it first, for example `openssl pkey -in rsa_key.p8 -out rsa_key.pem`. All three may carry literal `\n` in place of line breaks, as when pasted into an env var. Not checked against a key downloaded from GitHub, Snowflake or Google.
 
 **Postgres setup**: CI runs Postgres 16 in Docker. `migrate` is run there as a superuser and, in the postgres tests, as a non-superuser role with `CREATE` on the database or a schema made for it. Not checked: step 3 on a managed host (RDS, Neon, Supabase) with the admin user it gives you, and running behind a connection pooler.
