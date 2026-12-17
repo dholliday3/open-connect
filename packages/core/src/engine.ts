@@ -864,6 +864,7 @@ export function createEngine(options: OpenConnectOptions) {
     principal: Principal,
     provider: ResolvedProvider,
     row: CredentialRow,
+    links: boolean,
   ): Promise<void> {
     if (!MCP_MODES.has(provider.auth_mode)) return;
     const binding = mcpBinding(row.metadata);
@@ -872,6 +873,7 @@ export function createEngine(options: OpenConnectOptions) {
         connection,
         principal,
         `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`,
+        links,
       );
     }
   }
@@ -883,7 +885,7 @@ export function createEngine(options: OpenConnectOptions) {
     row: CredentialRow,
     links: boolean,
   ): Promise<CredentialRow> {
-    await checkMcpServer(connection, principal, provider, row);
+    await checkMcpServer(connection, principal, provider, row, links);
     const def = definition(connection);
     const secret = openSecret(row);
     const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
@@ -1044,7 +1046,7 @@ export function createEngine(options: OpenConnectOptions) {
         links,
       );
     }
-    if (row) await checkMcpServer(connection, owner, provider, row);
+    if (row) await checkMcpServer(connection, owner, provider, row, links);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
     if (!row || needsRefresh(provider, row, now())) {
