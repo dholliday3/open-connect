@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { type OpenConnectOptions, openConnect, type Principal, Refusal } from "@open-connect/core";
-import { CLIENT_ID, type FakeProvider, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  type FakeProvider,
+  startFakeMcpServer,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
 import { storageConformance } from "@open-connect/storage-conformance";
 import pg from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -448,6 +453,36 @@ describe.skipIf(!url)("postgres", () => {
     expect(refused).toBeInstanceOf(Refusal);
     expect((refused as Refusal).code).toBe("unavailable");
     expect(JSON.stringify(refused)).not.toContain("hunter2");
+  });
+
+  it("stores an MCP registration sealed, and reuses it for the next connect", async () => {
+    const mcp = await startFakeMcpServer();
+    try {
+      const schema = await freshSchema();
+      const p = pool();
+      const connect = openConnect({
+        storage: postgresStorage(p, { schema }),
+        encryptionKeys: { current: "k1", keys: { k1: key() } },
+        baseUrl: "https://app.example.com/connect",
+        connections: { mcp: { provider: "linear-mcp", overrides: { mcp_server_url: mcp.serverUrl } } },
+      });
+      for (const principal of [alice, bob]) {
+        const link = await connect.connectUrl({ connection: "mcp", principal });
+        const begun = await connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+        if (begun.kind !== "redirect") throw new Error("expected a redirect");
+        const callback = new URL(await mcp.approve(begun.url));
+        await connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+      }
+      expect(mcp.calls.register).toBe(1);
+      const [client] = [...mcp.clients.values()];
+      const raw = await p.query(`SELECT * FROM "${schema}".client_registrations`);
+      expect(raw.rows).toHaveLength(1);
+      expect(raw.rows[0].key_id).toBe("k1");
+      const dump = JSON.stringify([raw.rows, (await p.query(`SELECT * FROM "${schema}".credentials`)).rows]);
+      expect(dump).not.toContain(client!.secret);
+    } finally {
+      await mcp.close();
+    }
   });
 
   it("rejects a schema name that isn't a plain identifier", () => {

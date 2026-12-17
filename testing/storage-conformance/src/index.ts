@@ -212,6 +212,18 @@ export function storageConformance(
       expect(await s.swapRegistrationSecret("mcp", "https://none", first, next)).toBe(false);
     });
 
+    it("deletes a registration only while it still names the client", async () => {
+      const row = { connection: "mcp", issuer: "https://a", clientId: "c1", secret: null, createdAt: T };
+      await s.saveRegistration(row);
+      await s.saveRegistration({ ...row, issuer: "https://b" });
+      expect(await s.deleteRegistration("mcp", "https://a", "c0")).toBe(false);
+      expect(await s.getRegistration("mcp", "https://a")).not.toBeNull();
+      expect(await s.deleteRegistration("mcp", "https://a", "c1")).toBe(true);
+      expect(await s.deleteRegistration("mcp", "https://a", "c1")).toBe(false);
+      expect(await s.getRegistration("mcp", "https://a")).toBeNull();
+      expect(await s.getRegistration("mcp", "https://b")).not.toBeNull();
+    });
+
     it("runs locked work for one credential one at a time, and releases on error", async () => {
       const order: string[] = [];
       const work = (label: string) => async () => {

@@ -55,7 +55,7 @@ export interface RegistrationRow {
   /** The authorization server the registration belongs to. */
   issuer: string;
   clientId: string;
-  /** Encrypted client information (secret and metadata), when there is a secret. */
+  /** The encrypted client information the server returned (RFC 7591), secret included. */
   secret: Sealed | null;
   createdAt: number;
 }
@@ -84,6 +84,11 @@ export interface Storage {
   getRegistration(connection: string, issuer: string): Promise<RegistrationRow | null>;
   saveRegistration(row: RegistrationRow): Promise<void>;
   listRegistrations(): Promise<RegistrationRow[]>;
+  /**
+   * Deletes the registration for (connection, issuer) only if it still names clientId, so a
+   * registration saved meanwhile survives. Returns whether it deleted.
+   */
+  deleteRegistration(connection: string, issuer: string, clientId: string): Promise<boolean>;
   /**
    * Replaces a registration's secret only if it is still `from` (same ciphertext and key id), in
    * one atomic step. Returns whether it did. Key rotation uses it so a registration saved meanwhile
@@ -186,6 +191,11 @@ export function memoryStorage(): Storage {
     },
     async listRegistrations() {
       return [...registrations.values()].map(clone);
+    },
+    async deleteRegistration(connection, issuer, clientId) {
+      const id = `${connection}\u0000${issuer}`;
+      if (registrations.get(id)?.clientId !== clientId) return false;
+      return registrations.delete(id);
     },
     async swapRegistrationSecret(connection, issuer, from, to) {
       const row = registrations.get(`${connection}\u0000${issuer}`);

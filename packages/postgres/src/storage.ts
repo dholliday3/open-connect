@@ -377,6 +377,14 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
       return rows.map(toRegistration);
     },
 
+    async deleteRegistration(connection, issuer, clientId) {
+      const rows = await query(
+        `DELETE FROM ${schema}.client_registrations WHERE connection = $1 AND issuer = $2 AND client_id = $3 RETURNING issuer`,
+        [connection, issuer, clientId],
+      );
+      return rows.length > 0;
+    },
+
     async swapRegistrationSecret(connection, issuer, from, to) {
       const rows = await query(
         `UPDATE ${schema}.client_registrations SET ciphertext = $5, key_id = $6

@@ -1,6 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { escapeHtml, readBody, send, token } from "./http.ts";
+
+export { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "./mcp.ts";
 
 /** The catalog quirks the fake provider can act out. */
 export interface Quirks {
@@ -62,26 +65,6 @@ export interface FakeProvider {
   close(): Promise<void>;
 }
 
-function token(prefix: string): string {
-  return `${prefix}_${randomBytes(24).toString("base64url")}`;
-}
-
-async function readBody(request: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-function send(response: ServerResponse, status: number, body: unknown, type = "application/json"): void {
-  response.writeHead(status, { "content-type": type });
-  response.end(typeof body === "string" ? body : JSON.stringify(body));
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-}
-
-/** Starts a local OAuth2 provider on a free port. */
 /**
  * Starts the fake provider on 127.0.0.1. `port` 0 (the default) picks a free one; the end-to-end
  * run passes a fixed port so example apps in other processes can find it.
