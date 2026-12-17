@@ -471,10 +471,13 @@ export function createEngine(options: OpenConnectOptions) {
     }
     // With an authenticate hook, the person finishing must still be the one who started: a browser
     // cookie planted from another subdomain or over plain http must not bind their account to someone else.
-    if (
-      signedIn &&
-      (!signedIn.principal || principalKey(signedIn.principal) !== principalKey(flow.principal))
-    ) {
+    if (signedIn && !signedIn.principal) {
+      throw new OpenConnectError(
+        "flow_error",
+        "The app didn't see you signed in when the provider sent you back. Sign in and start again. (If you are signed in, the app's session cookie needs SameSite=Lax: Strict cookies aren't sent on the provider's redirect.)",
+      );
+    }
+    if (signedIn?.principal && principalKey(signedIn.principal) !== principalKey(flow.principal)) {
       throw new OpenConnectError(
         "flow_error",
         "You're signed in to the app as someone other than who started this connect. Sign in as that person and start again.",

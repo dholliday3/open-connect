@@ -99,6 +99,15 @@ class Browser {
   }
 }
 
+/** The provider URL a forward page sends the browser to (its meta refresh). */
+async function providerUrl(response: Response): Promise<string> {
+  expect(response.status).toBe(200);
+  const html = await response.clone().text();
+  const match = /http-equiv="refresh" content="0;url=([^"]+)"/.exec(html);
+  if (!match) throw new Error(`expected a forward page, got: ${html}`);
+  return unescapeHtml(match[1]!);
+}
+
 function unescapeHtml(value: string): string {
   return value.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
 }
@@ -115,8 +124,7 @@ function link(
 /** Opens a connect link in a browser and clicks Allow (or Deny). Returns the callback response. */
 async function consent(s: Setup, browser: Browser, url: string, deny = false) {
   const start = await browser.open(s.oc.handler, url);
-  expect(start.status).toBe(303);
-  const callback = await s.provider.approve(start.headers.get("location")!, { deny });
+  const callback = await s.provider.approve(await providerUrl(start), { deny });
   return { start, callback, response: await browser.fetch(s.oc.handler, callback) };
 }
 
@@ -133,7 +141,7 @@ describe("connect routes refuse what they must", () => {
     // Alice starts; the callback URL is replayed in another browser (a login-CSRF or a stolen link).
     const alices = new Browser();
     const start = await alices.open(s.oc.handler, await link(s.oc));
-    const callback = await s.provider.approve(start.headers.get("location")!);
+    const callback = await s.provider.approve(await providerUrl(start));
     const other = await new Browser().fetch(s.oc.handler, callback);
     expect(other.status).toBe(400);
     expect(other.headers.get("location")).toBeNull();
@@ -153,16 +161,16 @@ describe("connect routes refuse what they must", () => {
     // Swap the two cookies' values: each callback now finds the other flow's nonce.
     const [a, b] = [...browser.cookies.values()];
     [a!.value, b!.value] = [b!.value, a!.value];
-    const callback = await s.provider.approve(first.headers.get("location")!);
+    const callback = await s.provider.approve(await providerUrl(first));
     expect((await browser.fetch(s.oc.handler, callback)).status).toBe(400);
-    expect(second.status).toBe(303);
+    expect(second.status).toBe(200);
     expect(await s.oc.connections.list({ principal: alice })).toEqual([]);
   });
 
   it("opens a link only once", async () => {
     const s = await setup();
     const url = await link(s.oc);
-    expect((await new Browser().open(s.oc.handler, url)).status).toBe(303);
+    expect((await new Browser().open(s.oc.handler, url)).status).toBe(200);
     const again = await new Browser().open(s.oc.handler, url);
     expect(again.status).toBe(400);
     expect(await again.text()).toContain("expired or was already used");
@@ -184,7 +192,7 @@ describe("connect routes refuse what they must", () => {
     );
     expect(response.status).toBe(400);
     expect(await response.text()).toContain("doesn&#39;t match its connection");
-    expect((await new Browser().open(s.oc.handler, url)).status).toBe(303);
+    expect((await new Browser().open(s.oc.handler, url)).status).toBe(200);
   });
 
   it("with authenticate, opens a link only for the person it was made for, and keeps it for them", async () => {
@@ -211,7 +219,7 @@ describe("connect routes refuse what they must", () => {
     const s = await setup({}, { authenticate: () => signedIn, allowBearerLinks: false });
     const browser = new Browser();
     const start = await browser.open(s.oc.handler, await link(s.oc, alice));
-    const callback = await s.provider.approve(start.headers.get("location")!);
+    const callback = await s.provider.approve(await providerUrl(start));
     signedIn = bob;
     const response = await browser.fetch(s.oc.handler, callback);
     expect(response.status).toBe(400);
@@ -231,6 +239,49 @@ describe("connect routes refuse what they must", () => {
     }
     const { response } = await consent(s, new Browser(), url);
     expect(response.headers.get("location")).toBe(`${RETURN}?connected=linear`);
+  });
+
+  it("forwards to the provider with a page, since form-action would block a redirect after the form", async () => {
+    const s = await setup();
+    const start = await new Browser().open(s.oc.handler, await link(s.oc));
+    const target = new URL(await providerUrl(start));
+    expect(target.origin).toBe(new URL(s.provider.url).origin);
+    expect(start.headers.get("location")).toBeNull();
+    expect(start.headers.getSetCookie()).toHaveLength(1);
+    // The Continue page's own form posts only to open-connect's origin.
+    const shown = await new Browser().fetch(s.oc.handler, await link(s.oc));
+    expect(shown.headers.get("content-security-policy")).toContain("form-action https://app.example.com;");
+  });
+
+  it("refuses a connect or form POST sent from another site", async () => {
+    const s = await setup();
+    const session = new URL(await link(s.oc)).searchParams.get("session")!;
+    const post = (path: string, body: Record<string, string>, headers: Record<string, string>) =>
+      s.oc.handler(
+        new Request(`${BASE}/${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+          body: new URLSearchParams(body).toString(),
+        }),
+      );
+    expect((await post("linear", { session }, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await post("linear", { session }, { "sec-fetch-site": "cross-site" })).status).toBe(403);
+    expect((await post("form", { form: "x" }, { origin: "https://evil.example" })).status).toBe(403);
+    // Refused before the session was touched: the app's own page can still use it.
+    expect((await post("linear", { session }, { origin: "https://app.example.com" })).status).toBe(200);
+  });
+
+  it("says so when nobody is signed in at the callback", async () => {
+    let signedIn: Principal | null = alice;
+    const s = await setup({}, { authenticate: () => signedIn, allowBearerLinks: false });
+    const browser = new Browser();
+    const start = await browser.open(s.oc.handler, await link(s.oc, alice));
+    const callback = await s.provider.approve(await providerUrl(start));
+    signedIn = null;
+    const response = await browser.fetch(s.oc.handler, callback);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("SameSite=Lax");
+    expect(await s.oc.connections.list({ principal: alice })).toEqual([]);
   });
 
   it("won't serve the connect routes without authenticate unless bearer links are allowed", async () => {

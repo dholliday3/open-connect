@@ -171,7 +171,7 @@ connect.audit.list({ limit })
 | Route | What it does |
 |---|---|
 | `GET {base}/:connection?session=…` | Shows a Continue button. It doesn't touch the link |
-| `POST {base}/:connection` | Starts the connect when the person presses Continue: a redirect to the provider, or a form for API-key and basic-auth providers |
+| `POST {base}/:connection` | Starts the connect when the person presses Continue: a page that forwards to the provider, or a form for API-key and basic-auth providers |
 | `GET {base}/callback` | Finishes an OAuth connect |
 | `POST {base}/form` | Stores what a connect form posted. A value the catalog's pattern rejects shows the form again |
 | `GET {base}/connections` | The signed-in principal's connections, every configured one with `connected` (needs `authenticate`) |
@@ -179,10 +179,12 @@ connect.audit.list({ limit })
 
 - **authenticate:** `(request) => Principal | null`, from the app's own session. With it, a link opens only for the principal it names, the callback finishes only for that same principal, and the list and disconnect routes are on. The principal always comes from it, never from the request. A refusal at either step (wrong person, signed out, wrong path) puts the link back, so the right person can still use it.
 - **allowBearerLinks:** the routes refuse to run (a `config_error` when `connect.handler` is first read) unless `authenticate` is set or `allowBearerLinks: true`. A bearer link connects whoever opens it to the principal it names, so it belongs in a private message only. Apps that never mount the routes need neither.
+- **Why a forwarding page:** Chrome and Safari apply a page's CSP `form-action` to the redirects that follow a form post, and the provider's origin can't always be listed ahead of time (MCP servers are found by discovery). So the POST answers with a page that moves on by meta refresh, which CSP doesn't govern, plus a plain link.
+- **authenticate's cookie must be SameSite=Lax (or None).** The callback is a cross-site navigation from the provider, so a Strict session cookie isn't sent and the callback refuses with a message that says so.
 - **Why Continue:** link previews (Slack, mail scanners) and frameworks that fetch a redirect target on the server send GETs. The link is used only on the POST, so those can't use it up.
 - **The browser cookie:** over https it is `__Host-oc_<hash of the state>` with `Path=/` and `Secure`, so a sibling subdomain or plain http can't plant one. Over http (local development) it is `oc_<hash of the state>` with `Path` the callback. Always `HttpOnly`, `SameSite=Lax`, and it lives as long as the state. Lax is what lets it ride the provider's top-level redirect back.
 - **Pages:** no-store, no referrer (links and callbacks carry single-use secrets), no framing, and a CSP that only lets forms post to `baseUrl`'s origin. A failure shows a message written for people; anything unexpected shows a generic page and goes to `onError`.
-- **Cross-site requests:** `DELETE` needs a CORS preflight these routes never approve, and a request that sends an `Origin` must send an allowed one.
+- **Cross-site requests:** `DELETE` needs a CORS preflight these routes never approve. Every non-GET request that sends an `Origin` must send an allowed one, and the Continue and form POSTs also refuse `Sec-Fetch-Site: cross-site`, so another site can't start a flow in someone's browser.
 - **Names:** a connection's name is a path segment, so it must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` and can't be `callback`, `form` or `connections`. Checked at startup.
 
 A refusal is a typed error:

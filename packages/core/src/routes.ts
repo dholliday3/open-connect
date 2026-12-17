@@ -68,8 +68,14 @@ export function createHandler(engine: Engine) {
     if (error instanceof Error) options.onError?.(error);
   }
 
-  function page(status: number, title: string, body: string, extra: Record<string, string> = {}): Response {
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem}label{display:block;margin:1rem 0 .25rem}input{width:100%;padding:.5rem;font:inherit}button{margin-top:1.5rem;padding:.5rem 1rem;font:inherit}.error{color:#b00020}</style></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
+  function page(
+    status: number,
+    title: string,
+    body: string,
+    extra: Record<string, string> = {},
+    head = "",
+  ): Response {
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">${head}<meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem}label{display:block;margin:1rem 0 .25rem}input{width:100%;padding:.5rem;font:inherit}button{margin-top:1.5rem;padding:.5rem 1rem;font:inherit}.error{color:#b00020}</style></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
     return new Response(html, {
       status,
       headers: {
@@ -86,6 +92,32 @@ export function createHandler(engine: Engine) {
       status,
       headers: { ...SECURITY_HEADERS, "content-type": "application/json" },
     });
+  }
+
+  /**
+   * Sends the browser to the provider after the Continue form's POST. Chrome and Safari apply the
+   * page's CSP form-action to every redirect that follows a form submit, and the provider's origin
+   * isn't one we can list ahead of time (MCP servers find theirs by discovery), so this answers with
+   * a page that navigates on its own instead of a 303. CSP doesn't govern a meta refresh.
+   */
+  function forward(location: string, cookies: string[]): Response {
+    const href = escapeHtml(location);
+    const response = page(
+      200,
+      "Connecting…",
+      `<p>Taking you to sign in. <a href="${href}">Continue</a> if nothing happens.</p>`,
+      {},
+      `<meta http-equiv="refresh" content="0;url=${href}">`,
+    );
+    for (const cookie of cookies) response.headers.append("set-cookie", cookie);
+    return response;
+  }
+
+  /** A POST that changes state must come from one of our own pages, not a page on another site. */
+  function crossSite(request: Request): boolean {
+    const origin = request.headers.get("origin");
+    if (origin !== null && !formOrigins.includes(origin)) return true;
+    return request.headers.get("sec-fetch-site") === "cross-site";
   }
 
   function redirect(location: string, cookies: string[] = []): Response {
@@ -170,7 +202,12 @@ export function createHandler(engine: Engine) {
     );
   }
 
+  function refuseCrossSite(): Response {
+    return page(403, "Couldn't connect", "<p>This form can only be sent from this app's own pages.</p>");
+  }
+
   async function startConnect(request: Request, connection: string): Promise<Response> {
+    if (crossSite(request)) return refuseCrossSite();
     const form = await readForm(request);
     if (form instanceof Response) return form;
     const session = form.get("session");
@@ -186,7 +223,7 @@ export function createHandler(engine: Engine) {
       if (begun.kind === "form") {
         return formPage(begun.connection, begun.formToken, begun.fields);
       }
-      return redirect(begun.url, [cookie(cookieName(begun.cookieKey), begun.browserNonce, COOKIE_MAX_AGE_S)]);
+      return forward(begun.url, [cookie(cookieName(begun.cookieKey), begun.browserNonce, COOKIE_MAX_AGE_S)]);
     } catch (error) {
       return failure(error);
     }
@@ -235,6 +272,7 @@ export function createHandler(engine: Engine) {
   }
 
   async function submit(request: Request): Promise<Response> {
+    if (crossSite(request)) return refuseCrossSite();
     const form = await readForm(request);
     if (form instanceof Response) return form;
     const formToken = form.get("form");

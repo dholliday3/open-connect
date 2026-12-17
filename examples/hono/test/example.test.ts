@@ -75,7 +75,11 @@ it("signs in, connects Linear, refreshes the token, disconnects, and is refused 
 
   const link = (await go(`${url}/start/linear`, { method: "POST" })).headers.get("location")!;
   expect(link).toMatch(new RegExp(`^${url}/connect/linear\\?session=`));
-  const authorize = (await open(go, link)).headers.get("location")!;
+  // open-connect forwards to the provider with a page (a meta refresh), not a redirect.
+  const forward = await (await open(go, link)).text();
+  const authorize = /http-equiv="refresh" content="0;url=([^"]+)"/
+    .exec(forward)![1]!
+    .replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
   expect(authorize.startsWith(fake!.url)).toBe(true);
   const back = await go(await fake!.approve(authorize));
   expect(back.headers.get("location")).toBe(`${url}/?connected=linear`);
