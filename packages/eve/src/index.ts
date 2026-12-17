@@ -197,6 +197,12 @@ export function openConnectAuth(
     getToken: async ({ principal }) => token(await principalFor(principal, true), "user"),
     async startAuthorization({ principal, callbackUrl }) {
       const who = await principalFor(principal, true);
+      if (!connect.engine.hasConnectFlow(connection)) {
+        throw failed(
+          "config_error",
+          `${displayName} has no connect link: its credential comes from the config or an admin, not from a person.`,
+        );
+      }
       let url: string;
       try {
         url = await connect.connectUrl({ connection, principal: who, returnTo: callbackUrl });

@@ -26,7 +26,7 @@ import {
   isGoogleOAuth,
 } from "./providers/google.js";
 import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
-import { createSigned, isSignedProvider } from "./signed.js";
+import { createSigned, isSignedProvider, SIGNED_PROVIDERS } from "./signed.js";
 import {
   checkSlackWorkspace,
   isSlack,
@@ -208,6 +208,20 @@ export function createEngine(options: OpenConnectOptions) {
         `Connection "${name}": clientMetadataUrl must be an https URL with a path, where your client ID metadata document is served.`,
       );
     }
+    // JWT and TWO_STEP are signed in code per provider, and APP is GitHub's: any other has no flow to run.
+    const mode = catalog.authMode(def.provider, def.overrides);
+    if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(def.provider)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": provider "${def.provider}" uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
+      );
+    }
+    if (def.provider === "github-app" ? mode !== "APP" : mode === "APP") {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": auth mode APP is supported only for provider "github-app", with its catalog auth mode.`,
+      );
+    }
   }
   const mcp = createMcp({ fetch: fetchImpl, keyring, storage, now, callbackUrl });
   const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
@@ -298,9 +312,31 @@ export function createEngine(options: OpenConnectOptions) {
     return [...new Set(requested)];
   }
 
+  /**
+   * Whether a person connects this connection through the connect routes: the modes beginConnect
+   * handles, so a new mode has no link until it gets a flow. Signed providers have nothing to connect.
+   */
+  function hasConnectFlow(connection: string, provider: ResolvedProvider = providerFor(connection)): boolean {
+    const mode = provider.auth_mode;
+    return (
+      (CONSENT_MODES.has(mode) || MCP_MODES.has(mode) || FORM_MODES.has(mode)) &&
+      !isSignedProvider(definition(connection).provider)
+    );
+  }
+
   async function connectUrl(input: ConnectSessionInput): Promise<string> {
     checkPrincipal(input.principal);
     const provider = providerFor(input.connection);
+    if (!hasConnectFlow(input.connection, provider)) {
+      throw new OpenConnectError(
+        "bad_request",
+        `Connection "${input.connection}" has no connect link: ${
+          provider.auth_mode === "APP"
+            ? "link the GitHub App installation with github.linkInstallation"
+            : "its credential comes from the config, not from a person"
+        }.`,
+      );
+    }
     const returnTo = checkReturnTo(input.returnTo);
     if (input.scopes) consentScopes(input.connection, provider, input.scopes, input.principal);
     const token = randomToken();
@@ -1036,6 +1072,7 @@ export function createEngine(options: OpenConnectOptions) {
     links: boolean,
   ): Promise<{ connectUrl?: string }> {
     if (!links || principal.type === "app") return {};
+    if (!hasConnectFlow(connection)) return {};
     return { connectUrl: await connectUrl({ connection, principal }) };
   }
 
@@ -1374,6 +1411,7 @@ export function createEngine(options: OpenConnectOptions) {
     saveCredentials,
     submitForm,
     access,
+    hasConnectFlow: (connection: string) => hasConnectFlow(connection),
     isSigned: (connection: string) => isSignedProvider(definition(connection).provider),
     signedAccess,
     signedUsable: signed.usable,

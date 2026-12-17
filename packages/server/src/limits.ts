@@ -40,6 +40,10 @@ export function jsonBodyLimit(
   }
   for (const tool of Object.values(config.tools ?? {}))
     for (const scope of tool.scopes ?? []) scopes.add(scope);
+  // A GitHub narrowing must sit within one tool's declared permissions, so all of them together bound it.
+  const permissions: Record<string, string> = {};
+  for (const tool of Object.values(config.tools ?? {}))
+    for (const name of Object.keys(tool.permissions ?? {})) permissions[name] = "admin";
   const largest = {
     connection: longest(connections),
     // An ASCII control character becomes a six-byte \u escape in JSON, the most an ASCII character grows.
@@ -48,6 +52,7 @@ export function jsonBodyLimit(
     repositories: Array.from({ length: GITHUB_REPOSITORIES_MAX }, () =>
       "x".repeat(GITHUB_REPOSITORY_NAME_MAX),
     ),
+    permissions,
     returnTo: "x".repeat(RETURN_TO_MAX),
     scopes: [...scopes],
   };

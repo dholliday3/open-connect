@@ -397,6 +397,23 @@ describe("refusals", () => {
     }
   });
 
+  it("starts no sign-in for a connection nobody connects through a link, as a config error", async () => {
+    const s = await setup();
+    const linear = s.options.connections.linear!;
+    const cc = openConnect({
+      ...s.options,
+      connections: { linear: { ...linear, overrides: { ...linear.overrides, auth_mode: "OAUTH2_CC" } } },
+    });
+    const start = userAuth(cc).startAuthorization({
+      principal: alice,
+      connection: MCP,
+      callbackUrl: CALLBACK,
+    });
+    const error = await thrown(start);
+    expect(error).toMatchObject({ reason: "config_error", retryable: false });
+    expect(error.message).toContain("no connect link");
+  });
+
   it("refuses eve's callback URL when its origin isn't allowed, as a config error", async () => {
     const s = await setup();
     const start = userAuth(s.connect).startAuthorization({

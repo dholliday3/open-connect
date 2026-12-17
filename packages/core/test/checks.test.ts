@@ -381,6 +381,10 @@ describe("shared credentials (bot and app tokens)", () => {
         (await refusal(s.connect.token({ connection: "service", principal: bob, tool: "service.read" })))
           .code,
       ).toBe("not_granted");
+      // Nothing for a person to connect: no link from connectUrl, none in a refusal.
+      await expect(s.connect.connectUrl({ connection: "service", principal: alice })).rejects.toMatchObject({
+        code: "bad_request",
+      });
     } finally {
       await cc.close();
     }
@@ -418,6 +422,28 @@ describe("configuration is checked at startup", () => {
         tools: { t: { connection: "linear", token: "user", capability: "c", scopes: "read" as never } },
       }),
     ).toThrow(/scopes/);
+  });
+
+  it("refuses a connection whose auth mode has no flow here, even with no tools on it", () => {
+    const refused = (connections: OpenConnectOptions["connections"]) => {
+      try {
+        openConnect({ ...base(), connections });
+      } catch (error) {
+        return error;
+      }
+      throw new Error("openConnect accepted the connection");
+    };
+    // JWT and TWO_STEP entries other than the two open-connect signs itself, and APP other than GitHub's.
+    const cases: OpenConnectOptions["connections"][] = [
+      { apple: { provider: "apple-app-store" } },
+      { servicetitan: { provider: "servicetitan" } },
+      { app: { provider: "linear", overrides: { auth_mode: "APP" } } },
+      { jwt: { provider: "linear", overrides: { auth_mode: "JWT" } } },
+      { github: { provider: "github-app", overrides: { auth_mode: "OAUTH2" } } },
+    ];
+    for (const connections of cases) {
+      expect(refused(connections)).toMatchObject({ name: "OpenConnectError", code: "config_error" });
+    }
   });
 });
 

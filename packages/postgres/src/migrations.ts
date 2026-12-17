@@ -104,7 +104,7 @@ async function foreignGrants(client: PoolClient, schemaName: string) {
 /**
  * Closes the schema to every role but its owner. Postgres gives PUBLIC nothing on a new schema or
  * table, but default privileges (ALTER DEFAULT PRIVILEGES) or an earlier GRANT can, and
- * CREATE SCHEMA IF NOT EXISTS keeps whatever an existing schema had. So every migrate revokes each
+ * migrating into an existing schema keeps whatever it had. So every migrate revokes each
  * grant it finds, then checks again and fails if any is left.
  */
 async function closeSchema(client: PoolClient, schemaName: string, schema: string): Promise<void> {
@@ -160,7 +160,30 @@ export async function migrate(pool: Pool, options: { schema?: string } = {}): Pr
   try {
     await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
     try {
-      await client.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+      // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
+      const existing = await client.query<{ mine: boolean; owner: string }>(
+        "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS mine, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1",
+        [schemaName],
+      );
+      if (existing.rowCount === 0) {
+        try {
+          await client.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+        } catch (error) {
+          if ((error as { code?: string }).code === "42501") {
+            throw new OpenConnectError(
+              "config_error",
+              `Schema "${schemaName}" doesn't exist and this role can't create it. Grant it CREATE on the database, or create the schema for it (CREATE SCHEMA ${schemaName} AUTHORIZATION <role>).`,
+            );
+          }
+          throw error;
+        }
+      } else if (!existing.rows[0]?.mine) {
+        // Touch nothing in a schema another role owns: closeSchema would refuse it after the fact.
+        throw new OpenConnectError(
+          "config_error",
+          `Schema "${schemaName}" is owned by ${existing.rows[0]?.owner}, not the role running migrate. Run migrate as its owner, the role used only by open-connect.`,
+        );
+      }
       await client.query(
         `CREATE TABLE IF NOT EXISTS ${schema}.schema_migrations (version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`,
       );

@@ -7,8 +7,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createClient, type OpenConnectClient } from "@open-connect/client";
-import { type Principal, type ProviderOverrides, Refusal } from "@open-connect/core";
-import { CLIENT_ID, CLIENT_SECRET, type FakeProvider, startFakeProvider } from "@open-connect/fake-provider";
+import { memoryStorage, type Principal, type ProviderOverrides, Refusal } from "@open-connect/core";
+import {
+  CLIENT_ID,
+  CLIENT_SECRET,
+  type FakeGitHub,
+  type FakeProvider,
+  GITHUB_APP_ID,
+  startFakeGitHub,
+  startFakeProvider,
+} from "@open-connect/fake-provider";
 import { migrate, postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -66,6 +74,126 @@ async function refusal(promise: Promise<unknown>): Promise<Refusal> {
   expect(error).toBeInstanceOf(Refusal);
   return error as Refusal;
 }
+
+describe("GitHub narrowing, baseUrl and metadata through the client and the service", () => {
+  // The hub id in HubSpot's own example token response ("Manage OAuth tokens", API version 2026-03).
+  const HUB_ID = 1234567;
+  const TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
+  let github: FakeGitHub;
+  let hubspot: FakeProvider;
+  let service: Service;
+  let client: OpenConnectClient;
+
+  beforeAll(async () => {
+    github = await startFakeGitHub({
+      installations: [
+        {
+          id: 1001,
+          account: { login: "acme", type: "Organization" },
+          permissions: { issues: "write", contents: "write", metadata: "read" },
+          repositories: [{ id: 1, name: "web" }],
+          repository_selection: "selected",
+        },
+      ],
+    });
+    hubspot = await startFakeProvider({ hubId: HUB_ID });
+    service = createService({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: "https://connect.example.com",
+      connections: {
+        github: {
+          provider: "github-app",
+          appId: GITHUB_APP_ID,
+          privateKey: github.privateKey,
+          overrides: { proxy: { base_url: github.url } },
+        },
+        hubspot: {
+          provider: "hubspot",
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+          overrides: { authorization_url: `${hubspot.url}/authorize`, token_url: `${hubspot.url}/token` },
+        },
+      },
+      tools: {
+        "gh.issues.write": {
+          connection: "github",
+          token: "app",
+          permissions: { issues: "write" },
+          capability: "gh",
+        },
+        "hubspot.contacts.read": {
+          connection: "hubspot",
+          scopes: ["crm.objects.contacts.read"],
+          token: "user",
+          capability: "crm",
+        },
+      },
+      grants: { gh: ["user:alice"], crm: ["user:alice"] },
+      callers: { app: { token: TOKEN, connections: ["github", "hubspot"] } },
+    });
+    client = createClient({
+      url: "https://connect.example.com",
+      token: TOKEN,
+      fetch: (input, init) => service.fetch(new Request(input, init)),
+    });
+    const { connect } = service;
+    await connect.github.linkInstallation({
+      connection: "github",
+      principal: SHARED,
+      installation: { org: "acme" },
+    });
+    const link = await connect.connectUrl({ connection: "hubspot", principal: alice });
+    const begun = await connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const callback = new URL(await hubspot.approve(begun.url));
+    await connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+  });
+
+  afterAll(async () => {
+    await github?.close();
+    await hubspot?.close();
+  });
+
+  it("sends narrowed permissions on to GitHub's installation token request", async () => {
+    const result = await client.token({
+      connection: "github",
+      principal: alice,
+      tool: "gh.issues.write",
+      repositories: ["web"],
+      permissions: { issues: "read" },
+    });
+    expect(github.tokens.get(result.token)?.permissions).toEqual({ issues: "read", metadata: "read" });
+  });
+
+  it("refuses permissions beyond the tool's declared ones with not_granted, and mints nothing", async () => {
+    const before = github.calls.accessTokens;
+    const beyond: Record<string, "read" | "write" | "admin">[] = [{ issues: "admin" }, { contents: "write" }];
+    for (const permissions of beyond) {
+      const r = await refusal(
+        client.token({
+          connection: "github",
+          principal: alice,
+          tool: "gh.issues.write",
+          repositories: ["web"],
+          permissions,
+        }),
+      );
+      expect(r.code).toBe("not_granted");
+    }
+    expect(github.calls.accessTokens).toBe(before);
+  });
+
+  it("returns baseUrl and the allowlisted metadata", async () => {
+    const result = await client.token({
+      connection: "hubspot",
+      principal: alice,
+      tool: "hubspot.contacts.read",
+    });
+    expect(result.baseUrl).toBe("https://api.hubapi.com");
+    expect(result.metadata).toEqual({ portalId: HUB_ID });
+  });
+});
 
 describe.skipIf(!url)("service and client (PLAN M8)", () => {
   const pools: pg.Pool[] = [];

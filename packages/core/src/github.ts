@@ -101,7 +101,9 @@ export function createGitHub(engine: Engine) {
     }
     let key: KeyObject;
     try {
-      key = createPrivateKey(def.privateKey ?? "");
+      // Keys pasted from JSON or an env var often carry literal "\n", as Google and Snowflake keys do.
+      const pem = def.privateKey ?? "";
+      key = createPrivateKey(pem.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n"));
     } catch {
       // The parser's error is dropped: it could quote the key.
       throw new OpenConnectError(

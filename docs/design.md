@@ -155,7 +155,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 1. The grant check.
 2. Load the credential for `(connection, principal)`. If there isn't one: refusal `not_connected`, with a connect URL.
 3. The scope check.
-4. If the access token expires within the catalog's `token_expiration_buffer` (or a default taken from the provider's `expires_in`), refresh it under a Postgres advisory lock keyed on the credential. A second caller waits for the lock and then reads the refreshed token.
+4. If the access token expires within the catalog's `token_expiration_buffer` (or, when the catalog sets none, within half the token's lifetime), refresh it under a Postgres advisory lock keyed on the credential. A second caller waits for the lock and then reads the refreshed token.
 5. Narrow the token if the provider allows it.
 6. Write an audit event and return `{ token, expiresAt, headers? }`.
 
@@ -168,13 +168,14 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 - **A refresh rejected for good** (`invalid_grant`): the credential is marked revoked, and later requests get refusal `reconsent_required` with a connect URL.
 - **A temporary failure:** retried by the caller, never in a loop.
-- **Disconnect:** deletes the credential and, where the provider has a revoke endpoint, revokes it there first.
+- **Disconnect:** deletes the credential. It revokes it at the provider first only where the connection sets `overrides: { revoke_url }` (an RFC 7009 endpoint, open-connect's own field); the pinned catalog sets none, so by default nothing is revoked at the provider. A failed revoke call doesn't stop the delete; the answer's `revokedAtProvider` says whether it succeeded.
 
 ### API keys, basic auth, client credentials, JWT
 
 - **API key or basic auth:** the key is entered through a form route (or set by an admin through the API), checked against the catalog's `credentials` pattern if there is one, then stored encrypted.
 - **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop.
 - **JWT** (Snowflake key pair, Google service accounts): open-connect signs the JWT with the private key from config (never stored) and, for Google, exchanges it. See §5.
+- **Only those two.** Any other `JWT` or `TWO_STEP` catalog entry, and any `APP` entry but `github-app`, has no flow here, so `openConnect()` refuses such a connection at startup with a `config_error`.
 
 ## 5. Special providers
 
@@ -387,7 +388,7 @@ The same engine, behind HTTP with its own Postgres. `packages/server` serves it 
 
 | Endpoint | Body or query | Answer |
 |---|---|---|
-| `POST /v1/token` | `{ connection, principal, tool, repositories? }` | `{ token, expiresAt?, headers }` or a refusal |
+| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }` or a refusal |
 | `POST /v1/tools/list` | `{ principal }` | `{ tools }`: the tools that pass both checks, on the caller's connections |
 | `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }`: a single-use connect link |
 | `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }` on the caller's connections: connection, principal, provider, status, scopes and times. No secrets and no provider metadata, which can hold one (Slack's `incoming_webhook.url`) |
@@ -428,10 +429,11 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 | `principal.id` | 255 ASCII characters, 510 bytes once JSON escapes each `"` or `\` | OpenID Connect Core 1.0 §2: a `sub` is at most 255 ASCII characters |
 | `returnTo` | 8000 octets | RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets |
 | `repositories` | 500 names of 100 characters | GitHub's installation token endpoint lists up to 500 repositories; GitHub caps a repository name at 100 characters |
+| `permissions` | every permission any tool declares, each `"admin"` | a GitHub narrowing must stay within one tool's declared permissions, so the union of all of them bounds it |
 | A credential typed in a connect form | 16 KiB, 3 bytes per byte once URL-encoded | Node's `http.maxHeaderSize` default: the credential reaches the provider in a request header |
 | `connection`, `tool`, `scopes` | the longest configured name; every scope any connection or tool asks for | the config |
 
-- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 60,149 bytes, almost all of it `repositories` and `returnTo`.
+- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 61,186 bytes, almost all of it `repositories` and `returnTo`.
 - `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
 
 **Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
@@ -468,9 +470,9 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
 
-**Metadata.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. The ones that are secrets (Slack's `incoming_webhook.url`, which lets anyone post to a channel, and `id_token`) are sealed in the ciphertext instead (§5), so neither the column, `token()` nor any listing carries them. `token()` returns only allowlisted keys (§5, HubSpot), and the service returns no metadata at all.
+**Metadata.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. The ones that are secrets (Slack's `incoming_webhook.url`, which lets anyone post to a channel, and `id_token`) are sealed in the ciphertext instead (§5), so neither the column, `token()` nor any listing carries them. `token()`, in the library and over the service, returns only allowlisted keys (§5, HubSpot), and the service's connection list returns no metadata at all.
 
-**Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
+**Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role. To set the role up, the database owner grants it `CREATE` on the database and `migrate` creates the schema; a superuser can instead create the schema with `AUTHORIZATION` the role. A non-superuser can't do the second on Postgres 16 and later (`must be able to SET ROLE`). `migrate` creates the schema only when it is missing, so after the first run the role no longer needs `CREATE` on the database.
 
 **Connections and poolers.** Credential locks are Postgres session advisory locks, so each pool client needs its own server session: a direct connection or a pooler in session mode. A transaction-mode pooler (PgBouncer in transaction mode, and many hosted "pooled" URLs) can send the lock and the unlock to different server connections. open-connect checks that every unlock succeeds and closes the connection when one doesn't, but it can't make transaction mode safe. Locks don't nest: taking a credential lock inside another throws, because two callers nesting in opposite orders would wait on each other forever.
 

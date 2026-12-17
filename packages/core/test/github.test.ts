@@ -65,6 +65,8 @@ async function setup(
     tools?: Record<string, ToolDefinition>;
     connection?: Partial<ConnectionDefinition>;
     fetch?: typeof fetch;
+    /** Pass the key with literal "\\n" for line breaks, as an env var often carries it. */
+    escapeKey?: boolean;
   } = {},
 ): Promise<Setup> {
   const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
@@ -106,7 +108,12 @@ async function setup(
     storage,
     encryptionKeys: { current: "k1", keys: { k1: key() } },
     baseUrl: "https://app.example.com/connect",
-    connections: { github: connectionFor(github, options.connection) },
+    connections: {
+      github: connectionFor(github, {
+        ...(options.escapeKey ? { privateKey: github.privateKey.replaceAll("\n", "\\n") } : {}),
+        ...options.connection,
+      }),
+    },
     tools: options.tools ?? TOOLS,
     grants: { "gh.write": ["user:alice"], "gh.read": ["user:alice", "user:bob"] },
     now: () => new Date(clock.now),
@@ -210,6 +217,20 @@ describe("GitHub App refusals", () => {
       capability: "gh.read",
     };
     await expect(setup({ tools: { user } })).rejects.toThrow(/acts? as the app/);
+  });
+
+  it("makes no connect link for a GitHub App: the link would end on an error page", async () => {
+    const s = await setup();
+    const error = await s.oc
+      .connectUrl({ connection: "github", principal: APP_PRINCIPAL })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as OpenConnectError).code).toBe("bad_request");
+    // Not linked yet: the refusal carries no link either.
+    const refused = await refusal(
+      s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] }),
+    );
+    expect(refused.connectUrl).toBeUndefined();
   });
 
   it("refuses to link an installation to anyone but the app principal", async () => {
@@ -317,6 +338,14 @@ describe("GitHub App tokens", () => {
     expect(fake!.tokens.get(narrower.token)?.permissions).toEqual({ issues: "read", metadata: "read" });
     // Not cached: every call asks GitHub for a token of its own.
     expect(fake!.calls.accessTokens).toBe(2);
+  });
+
+  it("reads a private key whose line breaks came through an env var as literal \\n", async () => {
+    const s = await linked({ escapeKey: true });
+    expect(s.oc).toBeTruthy();
+    expect(
+      (await s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] })).token,
+    ).toBeTruthy();
   });
 
   it("links installations by id, org or user, and lists only the tools they cover", async () => {

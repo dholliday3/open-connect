@@ -49,6 +49,31 @@ describe("client", () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
+  it("forwards GitHub narrowing and returns the base URL and allowlisted metadata", async () => {
+    let sent: unknown;
+    const client = createClient({
+      url: "https://connect.example.com",
+      token: "oc_test",
+      fetch: async (_input, init) => {
+        sent = JSON.parse(String(init?.body));
+        return Response.json({
+          token: "t",
+          headers: { authorization: "Bearer t" },
+          baseUrl: "https://api.hubapi.com",
+          metadata: { portalId: 1234567 },
+        });
+      },
+    });
+    const result = await client.token({
+      ...search,
+      repositories: ["octo/repo"],
+      permissions: { issues: "read" },
+    });
+    expect(sent).toMatchObject({ repositories: ["octo/repo"], permissions: { issues: "read" } });
+    expect(result.baseUrl).toBe("https://api.hubapi.com");
+    expect(result.metadata).toEqual({ portalId: 1234567 });
+  });
+
   it("fails closed on answers it can't read: an unknown code, a bad shape or no JSON is unavailable", async () => {
     const cases = [
       answering(403, JSON.stringify({ code: "allowed_anyway", message: "trust me", token: "x" })),

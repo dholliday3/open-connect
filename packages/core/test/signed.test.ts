@@ -127,6 +127,13 @@ describe("Google service account with domain-wide delegation", () => {
     expect(audit[0]).toMatchObject({ decision: "refused", code: "not_granted", tool: "calendar.read" });
   });
 
+  it("makes no connect link: a service account has nothing for a person to connect", async () => {
+    const { connect } = await googleSetup();
+    await expect(connect.connectUrl({ connection: "workspace", principal: alice })).rejects.toMatchObject({
+      code: "bad_request",
+    });
+  });
+
   it("refuses an app principal on a user tool instead of acting as the delegated admin", async () => {
     const { connect } = await googleSetup();
     const refused = (await connect
