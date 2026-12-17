@@ -109,6 +109,8 @@ export interface TokenRequest {
   repositories?: string[];
   /** Who asked, recorded in the audit event (for example a service token name). */
   caller?: string;
+  /** Put a connect link in not_connected, reconsent_required and missing_scope refusals. Default true. */
+  refusalLinks?: boolean;
 }
 
 export interface TokenResult {

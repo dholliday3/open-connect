@@ -211,6 +211,7 @@ const connect = openConnect({
 });
 
 connect.token({ connection, principal, tool })   // → { token, expiresAt } or throws a Refusal
+                                                 //   refusalLinks: false leaves the connect link out of refusals
 connect.listTools(principal)                     // → tools that pass both checks
 connect.connectUrl({ connection, principal, returnTo })
 connect.handler                                  // (Request) => Promise<Response>: connect, callback, forms, disconnect
@@ -266,19 +267,76 @@ export default defineMcpClientConnection({
 
 ## 7. Service API
 
-The same engine, behind HTTP with its own Postgres:
+The same engine, behind HTTP with its own Postgres. `packages/server` serves it on Hono; `packages/client` calls it.
 
-| Endpoint | Does |
+| Endpoint | Body or query | Answer |
+|---|---|---|
+| `POST /v1/token` | `{ connection, principal, tool, repositories? }` | `{ token, expiresAt?, headers }` or a refusal |
+| `POST /v1/tools/list` | `{ principal }` | `{ tools }`: the tools that pass both checks, on the caller's connections |
+| `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }`: a single-use connect link |
+| `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }` on the caller's connections: connection, principal, provider, status, scopes and times. No secrets and no provider metadata, which can hold one (Slack's `incoming_webhook.url`) |
+| `DELETE /v1/connections/:connection` | `?principal=user:alice` | `{ deleted, revokedAtProvider }` |
+| `/connect/...` | | the library's connect routes (section 6), as bearer links |
+| `GET /healthz` | | `{ ok: true }`; liveness, no database call |
+
+**Service tokens.**
+- Every `/v1` request sends `Authorization: Bearer <token>`. Each caller in the config has one token and a list of connections it may use.
+- The config holds the token's sha256 (`tokenSha256`), or the token itself read from the environment. A plain token must be at least as long as `new-token` makes; a hash can't be checked for that, so hashes should come from `new-token`. Only hashes stay in memory, and a lookup compares against every caller in constant time.
+- A missing or unknown token gets `401 { error: "unauthenticated" }`.
+- A request for a connection outside the caller's list gets `403` refusal `not_granted`, and is audited with the caller (actions `token`, `connect_url`, `list_connections`, `revoke`). Lists leave out what the caller can't reach.
+- Every token request is audited with the caller's name in the `caller` column, through `token({ caller })`. Connect links and revokes are audited with the caller too.
+- A plain `token` in the config must be at least as long as one `new-token` makes: `newToken()` is `oc_` plus 32 random bytes as base64url, 46 characters. A shorter one stops startup.
+- **The shared credential.** A connect link or a revoke for an `app` principal (the shared credential, `app:app`) needs `manageShared: true` on the caller. Without it the answer is `403 not_granted`, audited with the caller. Otherwise any scoped caller could replace or delete the credential every user's `bot` and `app` tools use.
+- **Scope first.** Every endpoint checks the caller's connections before anything else in the request, so an out-of-scope request is always `403` and audited, even when it is also malformed. `/v1/tools/list` with an invalid principal is `400`.
+
+**Refusals** come back as the Refusal's JSON (`code`, `message`, and `connectUrl`, `missingScopes`, `providerStatus`, `providerError` where they apply), with a fixed status:
+
+| Code | Status |
 |---|---|
-| `POST /v1/token` | `{ connection, principal, tool }` → `{ token, expiresAt }` or a refusal |
-| `POST /v1/tools/list` | `{ principal }` → the tools that pass both checks |
-| `GET /connect/...` | the same connect routes as the library |
-| `GET /v1/connections`, `DELETE /v1/connections/:id` | list and revoke |
-| `GET /healthz` | liveness |
+| `not_granted`, `missing_scope` | 403 |
+| `not_connected`, `reconsent_required` | 409 |
+| `provider_error` | 502 |
+| `unavailable` | 503 |
 
-- **Service tokens:** each caller has one, and it limits which connections that caller may request.
-- **Client:** `open-connect/client` implements `token()` and `listTools()` over this API.
-- **Groups:** in service mode they come from a configured resolver, either an identity-provider sync or a signed claim from the caller.
+A malformed request is `400 { error: "bad_request", message }`. Anything unexpected is `unavailable`, and the error goes to the operator's log, never into the answer.
+
+**Connect links are bearer links.** The service has no session for the person, so it can't run `authenticate`. A trusted caller makes the link for a principal and sends it to that person privately; whoever opens it within 10 minutes connects their account to that principal. The routes keep everything else: Continue before the link is used, the browser cookie, the cross-site checks and the CSP. The library's `/connect/connections` routes need `authenticate`, so the service doesn't serve them; callers use `/v1/connections` instead.
+
+**No links in refusals by default.** A `/v1/token` refusal (`not_connected`, `reconsent_required`, `missing_scope`) goes back to the caller's tool layer, and from there often to a model or a shared channel, where anyone who sees the link could open it. So the service puts no `connectUrl` in a refusal unless the caller's config sets `refusalLinks: true`; the engine then makes no link at all (`token({ refusalLinks: false })`). Callers mint a link for the signed-in person with `POST /v1/connect-url`, which is audited. When a caller does set `refusalLinks`, each link in a refusal is audited as a `connect_url` event with the caller, beside the `token` event.
+
+**Request size limits.** `/connect/*` and `/v1/*` refuse a body larger than the largest legitimate request with `413 { error: "payload_too_large" }`, before reading it and before authentication. The limits are computed at startup from the config (`packages/server/src/limits.ts`), from these sizes:
+
+| Field | Largest | Source |
+|---|---|---|
+| A link's `session`, a form's `form` | 43 characters | `randomToken()`: 32 random bytes as base64url |
+| `principal.id` | 255 ASCII characters, 510 bytes once JSON escapes each `"` or `\` | OpenID Connect Core 1.0 §2: a `sub` is at most 255 ASCII characters |
+| `returnTo` | 8000 octets | RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets |
+| `repositories` | 500 names of 100 characters | GitHub's installation token endpoint lists up to 500 repositories; GitHub caps a repository name at 100 characters |
+| A credential typed in a connect form | 16 KiB, 3 bytes per byte once URL-encoded | Node's `http.maxHeaderSize` default: the credential reaches the provider in a request header |
+| `connection`, `tool`, `scopes` | the longest configured name; every scope any connection or tool asks for | the config |
+
+- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 60,149 bytes, almost all of it `repositories` and `returnTo`.
+- `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
+
+**Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
+
+**Client.** `createClient({ url, token, timeoutMs? })` has the library's `token()`, `listTools()`, `connectUrl()` and `connections.list()` / `.revoke()`. It throws the library's `Refusal`, rebuilt from the JSON, and `OpenConnectError("bad_request")` for a 400. A network failure, a 401, an unknown code or a body it can't read is `unavailable`. It never retries.
+- It never follows a redirect (`redirect: "error"`): the service never sends one, and following it would send the service token elsewhere. A redirect is `unavailable`.
+- Each call takes `{ signal }`, an `AbortSignal`; `timeoutMs` bounds every call. A cancelled or timed-out call is `unavailable`. There is no default timeout: `token()` can wait on another caller's refresh of the same credential (the advisory lock) and then on the provider, which has its own 30-second timeout, so the right bound depends on the caller.
+
+**Running it.** One config file (JSON, or a JS or TS module whose default export is the config) plus the environment:
+
+| Variable | |
+|---|---|
+| `OPEN_CONNECT_CONFIG` | the config file, or `--config <file>` |
+| `DATABASE_URL` | the service's own Postgres (`OPEN_CONNECT_DATABASE_URL` wins if set) |
+| `OPEN_CONNECT_KEY` or `OPEN_CONNECT_ENCRYPTION_KEYS` | one base64 key (id `k1`), or the JSON key set that `rotate-key` reads |
+| `PUBLIC_URL` | the origin people and providers reach the service at, with no path; the callback is `${PUBLIC_URL}/connect/callback` |
+| `PORT` | default 3000 |
+| `OPEN_CONNECT_SCHEMA` | default `open_connect` |
+| `DATABASE_CONNECT_TIMEOUT_MS` | how long to wait for a new Postgres connection before failing. Unset means pg's own default, which waits forever; pick it from your network, since a value here would be a guess |
+
+In JSON, `{ "$env": "NAME" }` anywhere is replaced by that variable, so secrets stay out of the file; a missing variable stops startup. `serve` checks the config and every connection's provider, applies pending migrations, then listens. It runs three ways: `node dist/main.js` (or `node src/main.ts` on Node 22.18+), the Docker image (`packages/server/Dockerfile`, non-root), and a Bun single binary (`build:binary`). `packages/server/README.md` has the commands.
 
 ## 8. Data model
 
@@ -293,6 +351,8 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 | `schema_migrations` | version, name, applied at |
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
+
+**Metadata is not encrypted.** `credentials.metadata` holds the token-response fields the catalog's `token_response_metadata` names, as plain jsonb. Some are secrets: Slack's `incoming_webhook.url` lets anyone post to a channel. Today they sit unencrypted beside the sealed credential, and the service never returns them. When Slack lands (M7), secret-like metadata must be sealed with the credential.
 
 **Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role.
 

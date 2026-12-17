@@ -1,0 +1,36 @@
+{
+  "name": "@open-connect/server",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "open-connect-server": "./dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "start": "node dist/main.js",
+    "build:binary": "bun build --compile --target=bun bun/entry.ts --outfile bin/open-connect-server"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "@open-connect/core": "workspace:*",
+    "@open-connect/postgres": "workspace:*",
+    "hono": "5.0.3",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@nangohq/providers": "0.72.10",
+    "@open-connect/client": "workspace:*",
+    "@open-connect/fake-provider": "workspace:*",
+    "@types/pg": "8.23.1"
+  }
+}

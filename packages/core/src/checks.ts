@@ -158,7 +158,8 @@ export function createChecks(engine: Engine) {
     };
     try {
       const tool = await grantCheck(request);
-      const result = await engine.access(request.connection, owner(tool, request.principal), async (row) => {
+      const links = request.refusalLinks !== false;
+      const access = async (row: CredentialRow) => {
         const missing = missingScopes(tool, row);
         if (missing.length === 0) return;
         const shared = row.principal.type === "app";
@@ -172,7 +173,7 @@ export function createChecks(engine: Engine) {
           {
             missingScopes: missing,
             // No link for the shared credential: see refusalLink in engine.ts.
-            ...(shared
+            ...(shared || !links
               ? {}
               : {
                   connectUrl: await engine.connectUrl({
@@ -182,6 +183,9 @@ export function createChecks(engine: Engine) {
                 }),
           },
         );
+      };
+      const result = await engine.access(request.connection, owner(tool, request.principal), access, {
+        links,
       });
       await engine.audit({ ...event, decision: "allowed" });
       return {

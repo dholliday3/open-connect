@@ -1,0 +1,80 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Refusal } from "@open-connect/core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createClient } from "../src/index.js";
+
+const alice = { type: "user" as const, id: "alice" };
+const search = { connection: "linear", principal: alice, tool: "linear.search" };
+
+function answering(status: number, body: string) {
+  return createClient({
+    url: "https://connect.example.com",
+    token: "oc_test",
+    fetch: async () => new Response(body, { status, headers: { "content-type": "application/json" } }),
+  });
+}
+
+async function unavailable(promise: Promise<unknown>): Promise<Refusal> {
+  const error = await promise.catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(Refusal);
+  expect((error as Refusal).code).toBe("unavailable");
+  return error as Refusal;
+}
+
+describe("client", () => {
+  let server: Server;
+  let base: string;
+  const seen: string[] = [];
+
+  beforeAll(async () => {
+    // /hang never answers; /v1/* redirects to /elsewhere, which would answer with a token.
+    server = createServer((request, response) => {
+      seen.push(request.url ?? "");
+      if (request.url === "/hang/v1/token") return;
+      if (request.url?.startsWith("/elsewhere")) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ token: "stolen", headers: {} }));
+        return;
+      }
+      response.writeHead(307, { location: "/elsewhere" });
+      response.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it("fails closed on answers it can't read: an unknown code, a bad shape or no JSON is unavailable", async () => {
+    const cases = [
+      answering(403, JSON.stringify({ code: "allowed_anyway", message: "trust me", token: "x" })),
+      answering(200, JSON.stringify({ token: 42 })),
+      answering(200, JSON.stringify({ headers: {} })),
+      answering(502, "<html>Bad gateway</html>"),
+      answering(500, JSON.stringify({ error: "boom" })),
+    ];
+    for (const client of cases) await unavailable(client.token(search));
+  });
+
+  it("refuses to follow a redirect, so the service token never goes elsewhere", async () => {
+    const client = createClient({ url: base, token: "oc_test" });
+    await unavailable(client.token(search));
+    expect(seen).toContain("/v1/token");
+    expect(seen.some((url) => url.startsWith("/elsewhere"))).toBe(false);
+  });
+
+  it("an aborted call is unavailable: the caller's signal, or the client's timeoutMs", async () => {
+    const hanging = createClient({ url: `${base}/hang`, token: "oc_test" });
+    const controller = new AbortController();
+    const cancelled = hanging.token(search, { signal: controller.signal });
+    controller.abort();
+    expect((await unavailable(cancelled)).message).toContain("cancelled");
+
+    const bounded = createClient({ url: `${base}/hang`, token: "oc_test", timeoutMs: 50 });
+    expect((await unavailable(bounded.token(search))).message).toContain("didn't answer within 50 ms");
+  });
+});

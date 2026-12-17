@@ -1,0 +1,29 @@
+{
+  "connections": {
+    "linear": {
+      "provider": "linear",
+      "clientId": { "$env": "LINEAR_CLIENT_ID" },
+      "clientSecret": { "$env": "LINEAR_CLIENT_SECRET" }
+    }
+  },
+  "tools": {
+    "linear.read": {
+      "connection": "linear",
+      "scopes": ["read"],
+      "token": "user",
+      "capability": "linear.read"
+    },
+    "linear.write": {
+      "connection": "linear",
+      "scopes": ["read", "write"],
+      "token": "user",
+      "capability": "linear.write"
+    }
+  },
+  "grants": { "linear.read": ["group:engineering", "agent:dwight"], "linear.write": ["user:alice"] },
+  "groups": { "user:alice": ["engineering"], "user:bob": ["engineering"] },
+  "allowedReturnOrigins": ["https://app.example.com"],
+  "callers": {
+    "dwight": { "token": { "$env": "DWIGHT_SERVICE_TOKEN" }, "connections": ["linear"] }
+  }
+}
