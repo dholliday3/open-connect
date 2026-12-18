@@ -8,6 +8,7 @@ import { expectEveryToolGetsAToken } from "../src/checks.js";
 import {
   forceRefresh,
   interactiveConnect,
+  nangoFallback,
   refreshAuditedSince,
   SMOKE_USER,
   type Smoke,
@@ -106,6 +107,21 @@ describe("smoke harness", () => {
     expect(refreshed.answerHadScopes).toBe(false);
     expect(refreshed.scopesAfter).toEqual(["read", "write"]);
     expect((await smoke.storage.getCredential("linear", SMOKE_USER))?.scopes).toEqual(["read", "write"]);
+  });
+});
+
+describe("OPEN_CONNECT_NANGO_FALLBACK", () => {
+  it("refuses anything but true or false, like the server", () => {
+    for (const raw of ["0", "no", "False", "off"]) {
+      expect(() => nangoFallback(raw), raw).toThrow(/must be "true" or "false"/);
+    }
+  });
+
+  it("defaults to on, and reads true and false", () => {
+    expect(nangoFallback(undefined)).toBe(true);
+    expect(nangoFallback("")).toBe(true);
+    expect(nangoFallback("true")).toBe(true);
+    expect(nangoFallback("false")).toBe(false);
   });
 });
 

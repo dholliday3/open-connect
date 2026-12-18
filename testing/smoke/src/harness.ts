@@ -97,8 +97,19 @@ export interface Smoke {
   close(): Promise<void>;
 }
 
-/** OPEN_CONNECT_NANGO_FALLBACK=false runs the smoke tests against open-connect's own catalog only. */
-const NANGO_FALLBACK = env.OPEN_CONNECT_NANGO_FALLBACK !== "false";
+/**
+ * OPEN_CONNECT_NANGO_FALLBACK=false runs the smoke tests against open-connect's own catalog only.
+ * Like the server, only "true" and "false" are read; any other value stops the run.
+ */
+const NANGO_FALLBACK = nangoFallback(env.OPEN_CONNECT_NANGO_FALLBACK);
+
+export function nangoFallback(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "") return true;
+  if (raw !== "true" && raw !== "false") {
+    throw new Error(`OPEN_CONNECT_NANGO_FALLBACK must be "true" or "false", not "${raw}".`);
+  }
+  return raw === "true";
+}
 
 export async function startSmoke(input: {
   connections: Record<string, ConnectionDefinition>;

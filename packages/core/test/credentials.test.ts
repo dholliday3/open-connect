@@ -1,4 +1,4 @@
-import { CLIENT_ID, CLIENT_SECRET } from "@open-connect/fake-provider";
+import { CLIENT_ID, CLIENT_SECRET, startFakeProvider } from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { Keyring } from "../src/crypto.js";
 import { createEngine } from "../src/engine.js";
@@ -108,6 +108,40 @@ describe("disconnect", () => {
     expect(h.fake.refreshTokens.size).toBe(0);
     expect(await h.storage.getCredential("linear", alice)).toBeNull();
     expect(token).toBeTruthy();
+  });
+});
+
+describe("disconnect with the catalog's own revoke URL", () => {
+  it("posts the token to the revoke URL the owned entry names", async () => {
+    const fake = await startFakeProvider({ pkce: false });
+    try {
+      const { revoke_url: _fakeRevoke, ...overrides } = fakeOverrides(fake);
+      const BOX_REVOKE = "https://api.box.com/oauth2/revoke";
+      const seen: string[] = [];
+      const engine = createEngine({
+        storage: memoryStorage(),
+        encryptionKeys: { current: "k1", keys: { k1: key() } },
+        baseUrl: "https://app.example.com/connect",
+        connections: {
+          box: { provider: "box", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, overrides },
+        },
+        // Nothing leaves the machine: Box's revoke URL is answered by the fake.
+        fetch: (input, init) => {
+          const url = String(input);
+          if (url === BOX_REVOKE) seen.push(url);
+          return fetch(url === BOX_REVOKE ? `${fake.url}/revoke` : input, init);
+        },
+      });
+      const link = await engine.connectUrl({ connection: "box", principal: alice });
+      const begun = await engine.beginConnect(new URL(link).searchParams.get("session")!);
+      if (begun.kind !== "redirect") throw new Error("expected a redirect");
+      await engine.finishConnect(new URL(await fake.approve(begun.url)).searchParams, begun.browserNonce);
+      expect(await engine.disconnect("box", alice)).toEqual({ deleted: true, revokedAtProvider: true });
+      expect(seen).toEqual([BOX_REVOKE]);
+      expect(fake.calls.revoke).toBe(1);
+    } finally {
+      await fake.close();
+    }
   });
 });
 

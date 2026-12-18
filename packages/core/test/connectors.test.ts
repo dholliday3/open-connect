@@ -49,6 +49,17 @@ async function badRequest(promise: Promise<unknown>): Promise<OpenConnectError> 
   return error;
 }
 
+function mcpInput(): ConnectorInput {
+  return {
+    slug: "braze",
+    name: "Braze",
+    protocol: "mcp",
+    url: "https://mcp.example.com/mcp",
+    authMode: "user",
+    allowedGroups: ["support"],
+  };
+}
+
 /** A stored row as an admin's save would leave it, written straight to storage. */
 function row(fields: Partial<ConnectorDefinition>): Omit<ConnectorDefinition, "version"> {
   return {
@@ -72,6 +83,27 @@ function row(fields: Partial<ConnectorDefinition>): Omit<ConnectorDefinition, "v
 }
 
 describe("self-serve connectors: refusals", () => {
+  it("refuses a provider only Nango's catalog has when the fallback is off, and says so", async () => {
+    const s = setup({ catalog: { nangoFallback: false } });
+    const input = { ...mcpInput(), provider: "braze-mcp" };
+    const refused = await badRequest(s.connect.admin.saveConnector(input, root));
+    expect(refused.message).toMatch(/only in Nango's catalog, and catalog\.nangoFallback is off/);
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("skips a stored connector naming a Nango-only provider when the fallback is off", async () => {
+    const s = setup({ catalog: { nangoFallback: false } });
+    await s.storage.saveDefinition(row({ slug: "braze", provider: "braze-mcp" }));
+    await s.storage.saveDefinition(row({ slug: "notes" }));
+    const { connectors } = await s.connect.admin.listConnectors();
+    expect(connectors.map((c) => [c.slug, c.active])).toEqual([
+      ["braze", false],
+      ["notes", true],
+    ]);
+    expect(connectors[0]!.problem).toMatch(/only in Nango's catalog/);
+    expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+  });
+
   it("refuses a save by a principal without open-connect:admin, stores nothing and audits it", async () => {
     const s = setup();
     for (const actor of [alice, carol]) {

@@ -159,16 +159,24 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
         );
       }
       const connectionConfig = options.connectionConfig ?? {};
+      refuseUnknownKeys(name, merged, connectionConfig);
       const vars: TemplateVars = { connectionConfig };
       const check = checkAgainstSchema(name, merged.connection_config);
+      // Every given value meets its field's enum or pattern, including those only a header reads.
+      for (const [key, value] of Object.entries(connectionConfig)) {
+        const problem = check(`connectionConfig.${key}`, value);
+        if (problem) throw new OpenConnectError("config_error", problem);
+      }
       const where = (field: string) => `Provider "${name}" field ${field}`;
       const resolved: ResolvedProvider = { ...merged, name, source: found.source };
+      const learned = learnedKeys(merged);
       for (const field of URL_FIELDS) {
         const value = merged[field];
         if (typeof value !== "string") continue;
         // A URL built from a value learned per credential can't be filled from config; leave it out.
-        if (needsAutomated(value, merged.connection_config, connectionConfig)) delete resolved[field];
-        else resolved[field] = fillUrl(value, vars, where(field), check);
+        const usable = withoutLearned(value, learned, connectionConfig);
+        if (usable === undefined) delete resolved[field];
+        else resolved[field] = fillUrl(usable, vars, where(field), check);
       }
       if (merged.authorization_params) {
         // Some providers ask for a fresh nonce as `${random}`.
@@ -180,12 +188,32 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
         );
       }
       if (merged.proxy?.base_url) {
-        resolved.proxy = {
-          ...merged.proxy,
-          base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
-        };
+        const usable = withoutLearned(merged.proxy.base_url, learned, connectionConfig);
+        const { base_url: _template, ...rest } = merged.proxy;
+        // A base URL from a learned value (Salesforce's instance_url) is filled per credential.
+        resolved.proxy =
+          usable === undefined
+            ? rest
+            : { ...rest, base_url: fillUrl(usable, vars, where("proxy.base_url"), check) };
       }
       return resolved;
+    },
+
+    /**
+     * Checks a connection's connectionConfig keys against the provider's entry without filling
+     * anything: a key the entry doesn't declare or use is a config_error naming the valid keys.
+     */
+    checkConfigKeys(
+      name: string,
+      connectionConfig: Record<string, string>,
+      overrides: ProviderOverrides = {},
+    ) {
+      const found = lookup(name, fallback);
+      if (!found) return;
+      const defined = Object.fromEntries(
+        Object.entries(overrides).filter(([, value]) => value !== undefined),
+      );
+      refuseUnknownKeys(name, { ...found.spec, ...defined } as ProviderSpec, connectionConfig);
     },
 
     /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
@@ -200,7 +228,12 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
   };
 }
 
-/** The catalog with Nango's fallback on, for code that has no engine options. */
+/**
+ * A catalog with Nango's fallback always on, for code that has no engine options (scripts, tests,
+ * one-off lookups). It ignores `catalog.nangoFallback`: an engine looks providers up in its own
+ * catalog, made from its options, so library code serving connections should use the engine, or
+ * `createCatalog({ nangoFallback: false })` to match an engine with the fallback off.
+ */
 export const catalog = createCatalog();
 
 /** A provider's catalog entry before overrides and templates, from the catalog it resolved from. */
@@ -222,16 +255,72 @@ function lookup(name: string, fallback: boolean): { spec: ProviderSpec; source: 
     : null;
 }
 
-function needsAutomated(
+const CONFIG_KEY = /\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g;
+
+/** Keys learned per credential: `automated` connection_config keys and token-response metadata. */
+function learnedKeys(spec: ProviderSpec): Set<string> {
+  const keys = new Set(spec.token_response_metadata ?? []);
+  for (const [key, field] of Object.entries(spec.connection_config ?? {})) if (field.automated) keys.add(key);
+  return keys;
+}
+
+/**
+ * The template's ` || ` alternatives that don't need a learned value the config lacks, or undefined
+ * when every alternative does (the field is then filled per credential, not from config).
+ */
+function withoutLearned(
   template: string,
-  schema: Record<string, FieldSchema> | undefined,
+  learned: Set<string>,
   given: Record<string, string>,
-): boolean {
-  for (const [, key] of template.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_]+)\}/g)) {
-    if (key && !Object.hasOwn(given, key) && schema && Object.hasOwn(schema, key) && schema[key]?.automated)
-      return true;
-  }
-  return false;
+): string | undefined {
+  const alternatives = template.split(" || ");
+  const keysOf = (alternative: string) =>
+    [...alternative.matchAll(CONFIG_KEY)].flatMap(([, key]) => (key === undefined ? [] : [key]));
+  const usable = alternatives.filter((alternative) =>
+    keysOf(alternative).every((key) => !learned.has(key) || Object.hasOwn(given, key)),
+  );
+  if (usable.length === 0) return undefined;
+  // When a learned alternative was set aside and none left can be filled from config (Zoho's
+  // www.zohoapis.{extension} without an extension), the field waits for the learned value too.
+  if (
+    usable.length < alternatives.length &&
+    !usable.some((alternative) => keysOf(alternative).every((key) => Object.hasOwn(given, key)))
+  )
+    return undefined;
+  return usable.join(" || ");
+}
+
+/** Every string a spec's templates can read: URLs, params, headers and the JWT template. */
+function templateStrings(spec: ProviderSpec): string[] {
+  const out: string[] = [];
+  const walk = (value: unknown) => {
+    if (typeof value === "string") out.push(value);
+    else if (Array.isArray(value)) for (const item of value) walk(item);
+    else if (value && typeof value === "object") for (const item of Object.values(value)) walk(item);
+  };
+  walk({ ...spec, connection_config: undefined, credentials: undefined });
+  return out;
+}
+
+/** The connectionConfig keys an entry takes: those it declares and those its templates read. */
+export function configKeys(spec: ProviderSpec): string[] {
+  const keys = new Set(Object.keys(spec.connection_config ?? {}));
+  for (const text of templateStrings(spec))
+    for (const [, key] of text.matchAll(CONFIG_KEY)) if (key) keys.add(key);
+  return [...keys].sort();
+}
+
+/** A connectionConfig key the entry doesn't take would be silently ignored, so refuse it. */
+function refuseUnknownKeys(name: string, spec: ProviderSpec, given: Record<string, string>): void {
+  const valid = configKeys(spec);
+  const unknown = Object.keys(given).filter((key) => !valid.includes(key));
+  if (unknown.length === 0) return;
+  throw new OpenConnectError(
+    "config_error",
+    `Provider "${name}" doesn't take connectionConfig ${unknown.map((key) => `"${key}"`).join(", ")}. ${
+      valid.length > 0 ? `It takes: ${valid.join(", ")}.` : "It takes no connectionConfig."
+    }`,
+  );
 }
 
 /** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
