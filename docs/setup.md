@@ -462,6 +462,8 @@ try {
 
 Everything above is tested only against `testing/fake-provider` (a local OAuth2 server, fake Slack, fake GitHub, a fake MCP server, and a Snowflake JWT verifier), which follows each provider's docs as read when it was built. No manual check from PLAN.md has been done yet. What to check first on real accounts, in the order an eve agent would meet it:
 
+**Live smoke tests.** [smoke-tests.md](smoke-tests.md) runs open-connect's refresh path and one read-only call against real Google, Linear, Notion, Slack and HubSpot accounts, when you give it credentials (`OPEN_CONNECT_SMOKE=1 pnpm smoke`). It covers the refresh and scope items below for those five, and an optional browser connect. It has not been run against a real provider yet.
+
 **Linear OAuth and eve** (PLAN.md M6 manual check)
 - A real Linear OAuth app accepts the callback URL, the `read` and `write` scope names, and PKCE.
 - Whether Linear's token response reports the granted `scope`. If a provider doesn't, open-connect records the scopes it asked for, so the scope check trusts the consent.
