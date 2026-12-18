@@ -19,7 +19,7 @@ The design doc is the source of truth for behaviour, and the plan for order. If 
 3. **Fail closed.** If a check can't decide (a missing grant, a missing scope, an unknown principal, storage down), the answer is a refusal with a reason, never a token.
 4. **The catalog is data.** Provider settings come from the pinned `@nangohq/providers`. Read it; don't copy it. A provider gets custom code only when the catalog points to a hook we need, and only for a provider we support.
 5. **One engine.** Auth flows, refresh, encryption and the two checks exist once, in `core`. The library, the service, the client and the eve adapter call it. They never reimplement it.
-6. **Small footprint.** Postgres is the only infrastructure: no Redis, no queue, no second process for the library. Locks are Postgres advisory locks. A new dependency must earn its place in the pull request that adds it.
+6. **Small footprint.** Postgres is the only infrastructure: no Redis, no queue, no second process for the library. Credential locks are lease rows in Postgres, so they work behind any pooler. A new dependency must earn its place in the pull request that adds it.
 7. **Simple first.** Build the smallest thing that meets the milestone's "Done when". No option nothing uses, no abstraction with one caller, no framework where a function will do.
 8. **No made-up numbers.** A timeout, buffer or limit comes from the provider (the catalog or its docs), a measurement, or the design doc, and the code says which.
 

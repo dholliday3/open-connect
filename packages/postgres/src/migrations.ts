@@ -2,7 +2,11 @@ import { OpenConnectError } from "@open-connect/core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 
-/** Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema. */
+/**
+ * Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema.
+ * migrate runs them all in one transaction, so a statement that can't run in a transaction block
+ * (CREATE INDEX CONCURRENTLY, for one) doesn't work here.
+ */
 export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
   {
     version: 1,
@@ -62,6 +66,21 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
         caller text
       );
       CREATE INDEX audit_events_at ON $schema.audit_events (at DESC);
+    `,
+  },
+  {
+    version: 2,
+    name: "credential_leases",
+    // A row per credential being written: who holds it and until when, by the database clock.
+    sql: `
+      CREATE TABLE $schema.credential_leases (
+        connection text NOT NULL,
+        principal_type text NOT NULL CHECK (principal_type IN ('user', 'agent', 'app')),
+        principal_id text NOT NULL,
+        holder text NOT NULL,
+        lease_until timestamptz NOT NULL,
+        PRIMARY KEY (connection, principal_type, principal_id)
+      );
     `,
   },
 ];
@@ -146,20 +165,22 @@ async function closeSchema(client: PoolClient, schemaName: string, schema: strin
 }
 
 /**
- * Creates the schema if needed, applies pending migrations, each in its own transaction, and
- * closes the schema to every other role. Run it as the role open-connect will use: that role owns
- * the tables. Superusers, members of that role and roles with pg_read_all_data can still read
- * them (as ciphertext); Postgres offers no way to stop that.
+ * Creates the schema if needed, applies pending migrations and closes the schema to every other
+ * role, all in one transaction. Run it as the role open-connect will use: that role owns the
+ * tables. Superusers, members of that role and roles with pg_read_all_data can still read them
+ * (as ciphertext); Postgres offers no way to stop that.
  */
 export async function migrate(pool: Pool, options: { schema?: string } = {}): Promise<number[]> {
   const schemaName = options.schema ?? DEFAULT_SCHEMA;
   const schema = quoteSchema(schemaName);
   const client = await pool.connect();
   const applied: number[] = [];
-  let unlocked = false;
+  let failed = false;
   try {
-    await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
-    try {
+    await inTransaction(client, async () => {
+      // A transaction-scoped lock ends with the transaction, so it is safe behind a
+      // transaction-mode pooler; a second migrate waits here, then finds the work done.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
       // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
       const existing = await client.query<{ mine: boolean; owner: string }>(
         "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS mine, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1",
@@ -196,30 +217,22 @@ export async function migrate(pool: Pool, options: { schema?: string } = {}): Pr
       );
       for (const migration of MIGRATIONS) {
         if (done.has(migration.version)) continue;
-        await inTransaction(client, async () => {
-          await client.query(migration.sql.replaceAll("$schema", schema));
-          await client.query(`INSERT INTO ${schema}.schema_migrations (version, name) VALUES ($1, $2)`, [
-            migration.version,
-            migration.name,
-          ]);
-          // Close it before COMMIT, so default privileges never open a new table even for a moment.
-          await closeSchema(client, schemaName, schema);
-        });
+        await client.query(migration.sql.replaceAll("$schema", schema));
+        await client.query(`INSERT INTO ${schema}.schema_migrations (version, name) VALUES ($1, $2)`, [
+          migration.version,
+          migration.name,
+        ]);
         applied.push(migration.version);
       }
-      await inTransaction(client, () => closeSchema(client, schemaName, schema));
-    } finally {
-      try {
-        const result = await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))::text AS ok", [
-          MIGRATION_LOCK,
-        ]);
-        unlocked = result.rows[0]?.ok === "true";
-      } catch {
-        // Keep the migration's own error; the client is destroyed below, which drops the lock.
-      }
-    }
+      // Close it before COMMIT, so default privileges never open a new table even for a moment.
+      await closeSchema(client, schemaName, schema);
+    });
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    client.release(!unlocked);
+    // A client whose ROLLBACK may have failed could be mid-transaction: destroy it, never pool it.
+    client.release(failed);
   }
   return applied;
 }

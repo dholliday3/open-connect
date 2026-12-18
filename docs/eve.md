@@ -35,7 +35,7 @@ Peer dependency: `eve@^1.9.0`. The packages aren't on npm yet; until they are, p
 | Variable | Value |
 |---|---|
 | `OPEN_CONNECT_KEY` | a base64 32-byte key: `pnpm exec open-connect generate-key` or `openssl rand -base64 32`. Keep it in your secret store, never in the database |
-| `OPEN_CONNECT_DATABASE_URL` | the agent's Postgres, as the `open_connect` role from step 3. A direct or session-mode URL, not a transaction-mode pooler |
+| `OPEN_CONNECT_DATABASE_URL` | the agent's Postgres, as the `open_connect` role from step 3. A direct or pooled URL; transaction-mode poolers work |
 | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` | from the OAuth app in step 4 |
 | `AGENT_URL` | the agent's public URL, for example `https://agent.example.com`. Your code reads it; eve doesn't |
 | `WORKFLOW_LOCAL_BASE_URL` | off Vercel only: the agent's public URL, so eve's sign-in callback isn't built on `localhost` |
@@ -56,7 +56,7 @@ Then, once per environment, migrate as `open_connect`. It creates the schema, ow
 
 ```sh
 OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-connect migrate
-# Applied migrations 1 to open_connect.
+# Applied migrations 1, 2 to open_connect.
 ```
 
 Or call `migrate(pool)` from `@open-connect/postgres` at startup, with the same pool as step 5. With a superuser you can instead run `CREATE SCHEMA open_connect AUTHORIZATION open_connect;` and skip the `GRANT`; a non-superuser admin gets `must be able to SET ROLE "open_connect"` on Postgres 16 and later.
