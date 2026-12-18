@@ -108,3 +108,8 @@ export function registrationAad(connection: string, issuer: string): string {
 export function connectorAad(slug: string): string {
   return `connector\u0000${slug}`;
 }
+
+/** The additional data a connector's private key (GitHub App or signed provider) is sealed with. */
+export function connectorKeyAad(slug: string): string {
+  return `connector-private-key\u0000${slug}`;
+}

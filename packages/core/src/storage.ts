@@ -138,11 +138,19 @@ export interface Storage {
   /** A counter every connector write bumps, so a process can tell cheaply that its copy is stale. */
   definitionsRevision(): Promise<number>;
   /**
-   * Like swapRegistrationSecret, for a connector's client secret; bumps the revision when it swaps,
-   * and the row's version with it.
+   * Like swapRegistrationSecret, for a connector's client secret, or its private key when `field` is
+   * "privateKey"; bumps the revision when it swaps, and the row's version with it.
    */
-  swapDefinitionSecret(slug: string, from: Sealed, to: Sealed): Promise<boolean>;
+  swapDefinitionSecret(
+    slug: string,
+    from: Sealed,
+    to: Sealed,
+    field?: DefinitionSecretField,
+  ): Promise<boolean>;
 }
+
+/** The sealed fields of a connector row. */
+export type DefinitionSecretField = "clientSecret" | "privateKey";
 
 /** Refuses a connector slug a storage won't keep. Exported for storage adapters. */
 export function checkSlug(slug: string): void {
@@ -160,7 +168,7 @@ export class DefinitionsMissingError extends OpenConnectError {
   constructor() {
     super(
       "config_error",
-      "The self-serve connector tables are missing, so no stored connector is used. Run migrate; connections in code keep working meanwhile.",
+      "The self-serve connector tables are missing or older than this version, so no stored connector is used. Run migrate; connections in code keep working meanwhile.",
     );
   }
 }
@@ -302,7 +310,12 @@ export function memoryStorage(): Storage {
         if (owned >= options.ownerLimit) return { refused: "owner_limit" };
       }
       revision += 1;
-      definitions.set(row.slug, clone({ ...row, version: revision }));
+      const { privateKey, ...fields } = row;
+      // A row without a private key reads back without the field, as from Postgres.
+      definitions.set(
+        row.slug,
+        clone({ ...fields, ...(privateKey ? { privateKey } : {}), version: revision }),
+      );
       return { revision };
     },
     async deleteDefinition(slug, options = {}) {
@@ -316,16 +329,13 @@ export function memoryStorage(): Storage {
     async definitionsRevision() {
       return revision;
     },
-    async swapDefinitionSecret(slug, from, to) {
+    async swapDefinitionSecret(slug, from, to, field = "clientSecret") {
       const row = definitions.get(slug);
-      if (
-        !row?.clientSecret ||
-        row.clientSecret.ciphertext !== from.ciphertext ||
-        row.clientSecret.keyId !== from.keyId
-      ) {
+      const held = row?.[field];
+      if (!row || !held || held.ciphertext !== from.ciphertext || held.keyId !== from.keyId) {
         return false;
       }
-      row.clientSecret = { ...to };
+      row[field] = { ...to };
       revision += 1;
       row.version = revision;
       return true;

@@ -1,4 +1,16 @@
-import { type AuthMode, catalog, type FieldSchema, type ResolvedProvider } from "./catalog.js";
+import {
+  type AuthMode,
+  catalog,
+  type FieldSchema,
+  type ProviderSpec,
+  type ResolvedProvider,
+} from "./catalog.js";
+import {
+  connectionConfigProblem,
+  FILLED_URL_FIELDS,
+  filledHostProblem,
+  unfilledProblem,
+} from "./connection-config.js";
 import {
   type ConnectorDefinition,
   type ConnectorFields,
@@ -7,6 +19,7 @@ import {
 } from "./connectors.js";
 import {
   connectorAad,
+  connectorKeyAad,
   credentialAad,
   Keyring,
   pkceChallenge,
@@ -16,6 +29,7 @@ import {
   sha256,
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { loadRsaKey } from "./jwt.js";
 import {
   createMcp,
   MCP_MODES,
@@ -95,8 +109,16 @@ const DEAD_CLIENT_ERROR = "invalid_client";
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
 /** Auth modes whose connect flow is a form the person fills in. */
 export const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
-/** The catalog auth modes an openapi connector may reuse: the ones a person connects with a link. */
-const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "API_KEY", "BASIC"]);
+/** The catalog auth modes an openapi connector may use: every mode a connection in code runs but MCP (its own protocol). */
+const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
+  "OAUTH2",
+  "API_KEY",
+  "BASIC",
+  "OAUTH2_CC",
+  "JWT",
+  "TWO_STEP",
+  "APP",
+]);
 
 /** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
 export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
@@ -437,7 +459,11 @@ export function createEngine(options: OpenConnectOptions) {
    * Checks a connector against what only the engine knows: the catalog, the URL rules and the
    * options. Throws a bad_request naming the field, never its value.
    */
-  function checkConnector(fields: ConnectorFields, hasSecret: boolean): void {
+  function checkConnector(
+    fields: ConnectorFields,
+    secrets: { clientSecret: boolean; privateKey?: string | undefined },
+  ): void {
+    const hasSecret = secrets.clientSecret;
     const fail = (why: string) => new OpenConnectError("bad_request", `Connector "${fields.slug}": ${why}`);
     if (isStatic(fields.slug) || Object.hasOwn(staticTools, fields.slug)) {
       throw fail("a connection or tool in code has this name, and code wins. Pick another slug.");
@@ -462,26 +488,146 @@ export function createEngine(options: OpenConnectOptions) {
     unsafe("authorizationServer", fields.authorizationServer);
     const providerName = fields.provider ?? "mcp-generic";
     const mode = catalog.authMode(providerName);
-    if (mode === undefined) throw fail("provider isn't in the catalog.");
+    const spec = catalog.spec(providerName);
+    if (mode === undefined || spec === undefined) throw fail("provider isn't in the catalog.");
     if (fields.protocol === "mcp" ? !MCP_MODES.has(mode) : !OPENAPI_CONNECTOR_MODES.has(mode)) {
       throw fail(
         fields.protocol === "mcp"
           ? "provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC)."
-          : "provider must use OAUTH2, API_KEY or BASIC; other auth modes need a connection in code.",
+          : `provider uses auth mode ${mode}, which open-connect can't run for a connector (${[...OPENAPI_CONNECTOR_MODES].join(", ")} only).`,
       );
     }
+    // Signed and app modes run code written per provider, as for a connection in code.
+    const signedMode = mode === "JWT" || mode === "TWO_STEP";
+    if (signedMode && !isSignedProvider(providerName)) {
+      throw fail(
+        `provider uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
+      );
+    }
+    if (mode === "APP" && providerName !== "github-app") {
+      throw fail('auth mode APP is supported only for provider "github-app".');
+    }
+    const overrides = synthesize(fields).connection.overrides;
+    // The entry as catalog.get sees it: an MCP connector's url replaces the catalog's server URL.
+    const merged: ProviderSpec = overrides
+      ? {
+          ...spec,
+          ...overrides,
+          ...(spec.proxy && overrides.proxy ? { proxy: { ...spec.proxy, ...overrides.proxy } } : {}),
+        }
+      : spec;
+    const config = fields.connectionConfig ?? {};
+    const configProblem = connectionConfigProblem(merged, providerName, config) ?? unfilledProblem(merged);
+    if (configProblem) throw fail(configProblem);
     let provider: ResolvedProvider;
     try {
       provider = catalog.get(providerName, {
-        overrides: synthesize(fields, undefined).connection.overrides ?? {},
+        ...(fields.connectionConfig ? { connectionConfig: fields.connectionConfig } : {}),
+        ...(overrides ? { overrides } : {}),
       });
-    } catch {
+    } catch (error) {
+      // The catalog's messages name fields and patterns, never the value.
       throw fail(
-        "provider needs connection settings (connectionConfig) that a connector can't set. Add it in code.",
+        error instanceof OpenConnectError
+          ? error.message
+          : "the provider's templates couldn't be filled from connectionConfig.",
       );
     }
-    if (isSlack(provider))
-      throw fail("Slack needs a connection in code, for its app manifest and workspace.");
+    // Every URL filled from the row: on the host its template fixes, https, and a public address
+    // (checked again at every DNS answer when it is fetched, by the guarded fetch).
+    const hostProblem = filledHostProblem(merged, provider, config);
+    if (hostProblem) throw fail(hostProblem);
+    for (const field of FILLED_URL_FIELDS) {
+      const value =
+        field === "proxy.base_url"
+          ? provider.proxy?.base_url
+          : (provider as unknown as Record<string, unknown>)[field];
+      if (typeof value === "string") unsafe(`the provider's ${field}`, value);
+    }
+    // A token URL built from a value learned per credential (Sentry's installation id) was dropped.
+    const needed =
+      mode === "OAUTH2" ? ["authorization_url", "token_url"] : mode === "OAUTH2_CC" ? ["token_url"] : [];
+    const dropped = needed.find(
+      (field) => typeof (provider as unknown as Record<string, unknown>)[field] !== "string",
+    );
+    if (dropped) {
+      throw fail(
+        typeof (merged as unknown as Record<string, unknown>)[dropped] === "string"
+          ? `the catalog's ${dropped} needs a value the provider learns per credential, which a connector can't set, so this provider needs a connection in code.`
+          : `the catalog gives this provider no ${dropped}, so open-connect can't run its sign-in.`,
+      );
+    }
+    const appToken = fields.authMode === "app";
+    if (mode === "OAUTH2_CC") {
+      if (!appToken) {
+        throw fail(
+          "this provider uses the client credentials grant: the token is the app's, not a person's, so set authMode \"app\".",
+        );
+      }
+      if (fields.clientId === undefined || !hasSecret) {
+        throw fail("this provider needs clientId and clientSecret, the app's client credentials.");
+      }
+    }
+    if (signedMode || mode === "APP") {
+      if (!appToken) {
+        throw fail(
+          mode === "APP"
+            ? 'GitHub App installation tokens act as the app, not a person, so set authMode "app".'
+            : 'this provider signs the app\'s own tokens from its private key, so set authMode "app". Acting as each person (impersonate) needs a connection in code.',
+        );
+      }
+      if (fields.clientId !== undefined || hasSecret) {
+        throw fail(
+          "this provider signs with privateKey and takes no OAuth client; leave clientId and clientSecret out.",
+        );
+      }
+      if (secrets.privateKey === undefined)
+        throw fail("this provider needs privateKey, its PEM private key.");
+      try {
+        loadRsaKey(secrets.privateKey, "privateKey");
+      } catch {
+        // loadRsaKey's message never quotes the key; this one doesn't either.
+        throw fail("privateKey must be a readable RSA private key in PEM form.");
+      }
+    } else if (secrets.privateKey !== undefined) {
+      throw fail(
+        `privateKey is only for GitHub App and signed providers (github-app, ${[...SIGNED_PROVIDERS].join(", ")}); leave it out.`,
+      );
+    }
+    if (mode === "APP") {
+      if (fields.appId === undefined) throw fail("a GitHub App connector needs appId, the app's numeric id.");
+      if (fields.permissions === undefined) {
+        throw fail(
+          'a GitHub App connector needs permissions, such as { issues: "read" }: its tokens are narrowed to them.',
+        );
+      }
+      if (fields.scopes.length > 0) {
+        throw fail("GitHub App tokens carry permissions, not scopes; leave scopes empty.");
+      }
+    } else if (
+      fields.appId !== undefined ||
+      fields.permissions !== undefined ||
+      fields.allRepositories !== undefined
+    ) {
+      throw fail(
+        'appId, permissions and allRepositories are only for a GitHub App connector (provider "github-app").',
+      );
+    }
+    if (providerName === "snowflake-jwt" && fields.scopes.length > 0) {
+      throw fail("a Snowflake key-pair token carries no scopes; leave scopes empty.");
+    }
+    if (providerName === "google-service-account" && fields.scopes.length === 0) {
+      throw fail("a Google service-account token is minted for the connector's scopes, so set them.");
+    }
+    if (isSlack(provider)) {
+      if (!appToken && fields.slackTeamId === undefined) {
+        throw fail(
+          "a Slack connector for people needs slackTeamId, the workspace their consent must come from: each person's token is checked against it.",
+        );
+      }
+    } else if (fields.slackTeamId !== undefined) {
+      throw fail("slackTeamId is only for Slack.");
+    }
     if (mode === "OAUTH2" && fields.clientId === undefined)
       throw fail("this provider needs clientId and clientSecret.");
     if (FORM_MODES.has(mode) && (fields.clientId !== undefined || hasSecret)) {
@@ -572,9 +718,17 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   function loadConnector(def: ConnectorDefinition) {
-    const secret = def.clientSecret ? keyring.open(def.clientSecret, connectorAad(def.slug)) : undefined;
-    checkConnector(def, secret !== undefined);
-    return synthesize(def, secret);
+    const clientSecret = def.clientSecret
+      ? keyring.open(def.clientSecret, connectorAad(def.slug))
+      : undefined;
+    const privateKey = def.privateKey ? keyring.open(def.privateKey, connectorKeyAad(def.slug)) : undefined;
+    checkConnector(def, { clientSecret: clientSecret !== undefined, privateKey });
+    const built = synthesize(def, { clientSecret, privateKey });
+    // Reads the key and identity now, so a connector that can't sign is ignored with the reason.
+    if (isSignedProvider(built.connection.provider)) {
+      signed.prepare(def.slug, built.connection, `Connector "${def.slug}"`);
+    }
+    return built;
   }
 
   function build(revision: number, rows: ConnectorDefinition[]): DefinitionsState {
@@ -583,6 +737,8 @@ export function createEngine(options: OpenConnectOptions) {
     const grants: Grants = {};
     for (const [capability, holders] of Object.entries(staticGrants)) grants[capability] = [...holders];
     const connectors = new Map<string, LoadedConnector>();
+    // A connector's signing key and the tokens minted with it go with the copy they were read for.
+    signed.forget((connection) => !isStatic(connection));
     for (const def of rows) {
       try {
         const { connection, tool, holders } = loadConnector(def);
@@ -620,11 +776,14 @@ export function createEngine(options: OpenConnectOptions) {
       await previous?.catch(() => undefined);
       // The revision is read before the rows, so a write in between only causes one more reload.
       let revision: number;
+      let rows: ConnectorDefinition[] | undefined;
       try {
         revision = await storage.definitionsRevision();
+        if (revision !== snapshot.revision) rows = await storage.listDefinitions();
       } catch (error) {
         if (!(error instanceof DefinitionsMissingError)) throw error;
-        // No connector tables yet: no stored connectors, and the connections in code keep working.
+        // No connector tables yet (or a column a newer migration adds): no stored connectors, and
+        // the connections in code keep working.
         if (!missingReported) report(error);
         missingReported = true;
         if (snapshot.revision !== NO_DEFINITIONS) snapshot = build(NO_DEFINITIONS, []);
@@ -632,7 +791,7 @@ export function createEngine(options: OpenConnectOptions) {
         return;
       }
       missingReported = false;
-      if (revision !== snapshot.revision) snapshot = build(revision, await storage.listDefinitions());
+      if (rows) snapshot = build(revision, rows);
       checkedAt = now();
     })();
     loading = run;
@@ -670,9 +829,27 @@ export function createEngine(options: OpenConnectOptions) {
     const id = connectorIdOf(connection);
     return id !== undefined ? { connectorId: id } : {};
   }
-  const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
+  // One of each, made once: a pinned fetch holds its own connection pool.
+  const guardedProviderFetch = (allow: typeof allowance) =>
+    options.fetch ? checkedFetch(options.fetch, allow, true) : pinnedFetch(allow);
+  const orgProviderFetch = guardedProviderFetch(allowance);
+  const personalProviderFetch = guardedProviderFetch(NO_ALLOWANCE);
+  const signed = createSigned({ fetch: fetchFor, now, definition, providerFor });
   for (const [name, def] of Object.entries(options.connections)) {
     if (isSignedProvider(def.provider)) signed.prepare(name, def);
+  }
+
+  /**
+   * The fetch for a provider call on this connection. A connection in code uses the configured fetch:
+   * its URLs come from code. A connector's token, refresh, revoke and app calls go through the
+   * guarded fetch, as its MCP and OpenAPI calls do: https only, public addresses (checked again on
+   * every DNS answer), and allowHosts only for an org connector. Its URLs come from a database row.
+   */
+  function fetchFor(connection: string): typeof fetch {
+    if (isStatic(connection)) return fetchImpl;
+    return snapshot.connectors.get(connection)?.def.ownerScope === "org"
+      ? orgProviderFetch
+      : personalProviderFetch;
   }
 
   function definition(connection: string): ConnectionDefinition {
@@ -1093,7 +1270,7 @@ export function createEngine(options: OpenConnectOptions) {
     try {
       if (provider.token_url) {
         info = await postTokenEndpoint(
-          fetchImpl,
+          fetchFor(connection),
           provider,
           introspectUrl(provider.token_url),
           { token: tokens.accessToken, token_type_hint: "access_token" },
@@ -1123,6 +1300,7 @@ export function createEngine(options: OpenConnectOptions) {
 
   /** Best effort: revokes a token that was just issued and won't be stored, where the catalog names a revoke URL. */
   async function revokeIssued(
+    connection: string,
     provider: ResolvedProvider,
     def: ConnectionDefinition,
     tokens: ParsedTokens,
@@ -1131,7 +1309,7 @@ export function createEngine(options: OpenConnectOptions) {
     if (!provider.revoke_url || !token) return;
     try {
       await postTokenEndpoint(
-        fetchImpl,
+        fetchFor(connection),
         provider,
         provider.revoke_url,
         { token, token_type_hint: tokens.refreshToken ? "refresh_token" : "access_token" },
@@ -1209,7 +1387,7 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<void> {
     const requested = stringList(flow.data.scopes) ?? [];
     const refuse = async (code: string, error: Error): Promise<never> => {
-      await revokeIssued(provider, def, tokens);
+      await revokeIssued(flow.connection, provider, def, tokens);
       await audit({
         action: "connect",
         decision: "refused",
@@ -1424,7 +1602,7 @@ export function createEngine(options: OpenConnectOptions) {
           };
           if (verifier) params.code_verifier = verifier;
           body = await postTokenEndpoint(
-            fetchImpl,
+            fetchFor(flow.connection),
             provider,
             provider.token_url,
             params,
@@ -1881,7 +2059,7 @@ export function createEngine(options: OpenConnectOptions) {
     try {
       body = binding
         ? await mcpFor(connection).refresh(provider, binding, clientSecret, secret.refreshToken)
-        : await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
+        : await postTokenEndpoint(fetchFor(connection), provider, url, params, client(def), tokenVars(def));
     } catch (error) {
       if (isRefusal(error)) {
         await audit({ action: "refresh", decision: "refused", connection, principal, code: error.code });
@@ -1927,7 +2105,7 @@ export function createEngine(options: OpenConnectOptions) {
       // What the connection asks for now, and what it was granted at connect (which passed this check).
       const extra = extraScopes(tokens.scopes, [...consentScopes(connection, provider), ...row.scopes]);
       if (extra.length > 0) {
-        await revokeIssued(provider, def, tokens);
+        await revokeIssued(connection, provider, def, tokens);
         await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
         await audit({
           action: "refresh",
@@ -1978,7 +2156,7 @@ export function createEngine(options: OpenConnectOptions) {
     let body: Record<string, unknown>;
     try {
       body = await postTokenEndpoint(
-        fetchImpl,
+        fetchFor(connection),
         provider,
         provider.token_url,
         params,
@@ -2121,7 +2299,7 @@ export function createEngine(options: OpenConnectOptions) {
         if (token) {
           try {
             await postTokenEndpoint(
-              fetchImpl,
+              fetchFor(connection),
               provider,
               provider.revoke_url,
               { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
@@ -2147,6 +2325,8 @@ export function createEngine(options: OpenConnectOptions) {
     keyring,
     now,
     fetch: fetchImpl,
+    fetchFor,
+    connectorData,
     callbackUrl,
     audit,
     definition,

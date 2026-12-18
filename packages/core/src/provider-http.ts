@@ -1,5 +1,5 @@
 import type { ResolvedProvider } from "./catalog.js";
-import { OpenConnectError } from "./errors.js";
+import { isRefusal, OpenConnectError } from "./errors.js";
 import { fillRecord, type TemplateVars } from "./template.js";
 
 /** A failed call to a provider. Holds only the status and the OAuth error code, never the body. */
@@ -111,7 +111,9 @@ export async function postTokenEndpoint(
       redirect: "manual",
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
-  } catch {
+  } catch (error) {
+    // The guarded fetch refusing an address (a connector's) is its own answer, not a provider failure.
+    if (isRefusal(error)) throw error;
     throw new ProviderCallError(0, undefined);
   }
   const parsed = parseBody(await response.text().catch(() => ""));

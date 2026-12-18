@@ -14,7 +14,7 @@ import {
   remoteToolAllowed,
   storableText,
 } from "./connectors.js";
-import { connectorAad, randomToken } from "./crypto.js";
+import { connectorAad, connectorKeyAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { type McpProbe, mcpServerUrl } from "./mcp.js";
@@ -91,6 +91,10 @@ function target(def: ConnectorFields): string {
         ]
       : null,
     def.exactScopes === true,
+    // Where tokens come from: the filled catalog templates, the GitHub App and the Slack workspace.
+    def.connectionConfig ? Object.entries(def.connectionConfig).sort(([a], [b]) => (a < b ? -1 : 1)) : null,
+    def.appId ?? null,
+    def.slackTeamId ?? null,
   ]);
 }
 
@@ -281,19 +285,31 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       ) {
         throw new OpenConnectError("bad_request", "expectedRevision must be a whole number, 0 or more.");
       }
-      const { fields, clientSecret } = parseConnectorInput(input);
+      const { fields, clientSecret, privateKey } = parseConnectorInput(input);
       const existing = await storage.getDefinition(fields.slug);
       await authorize(actor, fields, existing);
       const moved = existing !== null && target(existing) !== target(fields);
       const kept = clientSecret === undefined && existing !== null && !moved ? existing.clientSecret : null;
       const secret =
         typeof clientSecret === "string" ? keyring.seal(clientSecret, connectorAad(fields.slug)) : kept;
-      engine.checkConnector(fields, secret !== null);
+      // The private key follows the client secret's rule: left out keeps it, null removes it.
+      const keptKey =
+        privateKey === undefined && existing !== null && !moved ? (existing.privateKey ?? null) : null;
+      const keyText =
+        typeof privateKey === "string"
+          ? privateKey
+          : keptKey
+            ? keyring.open(keptKey, connectorKeyAad(fields.slug))
+            : undefined;
+      engine.checkConnector(fields, { clientSecret: secret !== null, privateKey: keyText });
+      const sealedKey =
+        typeof privateKey === "string" ? keyring.seal(privateKey, connectorKeyAad(fields.slug)) : keptKey;
       const at = engine.now();
       const row: Omit<ConnectorDefinition, "version"> = {
         ...fields,
         id: existing && !moved ? existing.id : randomToken(),
         clientSecret: secret,
+        ...(sealedKey ? { privateKey: sealedKey } : {}),
         createdBy: existing?.createdBy ?? actor,
         createdAt: existing?.createdAt ?? at,
         updatedAt: at,

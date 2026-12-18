@@ -393,6 +393,43 @@ export function storageConformance(
       );
     });
 
+    it("keeps a connector's private key apart from its client secret, and reads back no key as none", async () => {
+      const app = connector("gh", {
+        provider: "github-app",
+        protocol: "openapi",
+        url: undefined,
+        specUrl: "https://api.example.com/openapi.json",
+        authMode: "app",
+        clientSecret: null,
+        privateKey: { ciphertext: "pk1.gh", keyId: "k1" },
+        appId: "123456",
+        permissions: { issues: "write" },
+        allRepositories: true,
+        connectionConfig: { subdomain: "acme" },
+      });
+      delete app.url;
+      await s.saveDefinition(app);
+      expect(await s.getDefinition("gh")).toEqual({ ...app, version: 1 });
+      // Swapping one sealed field never touches the other.
+      const to = { ciphertext: "pk2.gh", keyId: "k2" };
+      expect(await s.swapDefinitionSecret("gh", { ciphertext: "pk1.gh", keyId: "k1" }, to)).toBe(false);
+      expect(
+        await s.swapDefinitionSecret("gh", { ciphertext: "pk1.gh", keyId: "k1" }, to, "privateKey"),
+      ).toBe(true);
+      expect(await s.getDefinition("gh")).toMatchObject({ privateKey: to, clientSecret: null, version: 2 });
+      expect(await s.definitionsRevision()).toBe(2);
+      await s.saveDefinition(connector("notes"));
+      expect(
+        await s.swapDefinitionSecret("notes", { ciphertext: "v1.notes", keyId: "k1" }, to, "privateKey"),
+      ).toBe(false);
+      // A save without the key removes it; the row then reads back with no privateKey field.
+      const { privateKey: _removed, ...withoutKey } = app;
+      await s.saveDefinition(withoutKey);
+      const read = await s.getDefinition("gh");
+      expect(read?.privateKey ?? null).toBeNull();
+      expect(read).not.toHaveProperty("privateKey");
+    });
+
     it("runs locked work for one credential one at a time, and releases on error", async () => {
       const order: string[] = [];
       const work = (label: string) => async () => {

@@ -117,6 +117,19 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       ALTER TABLE $schema.audit_events ADD COLUMN tool_filter_enforced boolean, ADD COLUMN host text;
     `,
   },
+  {
+    version: 5,
+    name: "connector_private_keys",
+    // A connector's sealed private key (GitHub App, Google service account, Snowflake key pair), kept
+    // apart from the client secret so each has its own additional data and key id.
+    sql: `
+      ALTER TABLE $schema.connector_definitions
+        ADD COLUMN private_key_ciphertext text,
+        ADD COLUMN private_key_key_id text,
+        ADD CONSTRAINT connector_definitions_private_key_sealed
+          CHECK ((private_key_ciphertext IS NULL) = (private_key_key_id IS NULL));
+    `,
+  },
 ];
 
 /** A fixed key for the migration lock, so two processes never migrate at once. */

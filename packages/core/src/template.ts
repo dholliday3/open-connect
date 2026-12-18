@@ -139,7 +139,10 @@ export function fillRecord(
   check?: ValueCheck,
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(record ?? {}))
-    out[key] = fillTemplate(value, vars, `${where}.${key}`, check);
+  for (const [key, value] of Object.entries(record ?? {})) {
+    // The catalog has a few non-string values (twitch's force_verify: false); they go as text.
+    out[key] =
+      typeof value === "string" ? fillTemplate(value, vars, `${where}.${key}`, check) : String(value);
+  }
   return out;
 }

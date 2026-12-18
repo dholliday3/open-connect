@@ -397,13 +397,18 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       const provider = engine.providerFor(tool.connection);
       if (isGitHubApp(provider)) {
         const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
-        if (row?.status === "active" && github.missingPermissions(tool, row).length === 0) names.push(name);
+        if (
+          row?.status === "active" &&
+          engine.rowBelongs(tool.connection, row) &&
+          github.missingPermissions(tool, row).length === 0
+        )
+          names.push(name);
         continue;
       }
       const credentialOwner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : owner(tool, principal);
       const row = await engine.storage.getCredential(tool.connection, credentialOwner);
       // Client credentials mint a token on demand, with the consent scopes that cover every tool.
-      if (provider.auth_mode === "OAUTH2_CC" && !row) {
+      if (provider.auth_mode === "OAUTH2_CC" && (!row || !engine.rowBelongs(tool.connection, row))) {
         names.push(name);
         continue;
       }
@@ -437,10 +442,32 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
   ): Promise<{ status: "connected" | "not_connected" | "reconsent_required"; row?: CredentialRow }> {
     const tool = toolNamed(name);
     if (!tool) return { status: "not_connected" };
-    const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
+    // Signed providers store nothing: connected whenever the token can be signed for this principal.
+    if (engine.isSigned(tool.connection)) {
+      let usable = false;
+      try {
+        usable = await engine.signedUsable(tool.connection, owner(tool, principal), tool.token);
+      } catch (error) {
+        if (error instanceof Error) report(error);
+      }
+      return { status: usable ? "connected" : "not_connected" };
+    }
+    const provider = engine.providerFor(tool.connection);
+    // Client credentials: the app's row, minted on first use, so none yet still counts as connected.
+    const clientCredentials = provider.auth_mode === "OAUTH2_CC";
+    const row = await engine.storage.getCredential(
+      tool.connection,
+      clientCredentials ? APP_PRINCIPAL : owner(tool, principal),
+    );
     // A row made for another connector id is deleted on use, so it counts as none.
-    if (!row || !engine.rowBelongs(tool.connection, row)) return { status: "not_connected" };
-    const usable = row.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row);
+    if (!row || !engine.rowBelongs(tool.connection, row)) {
+      return { status: clientCredentials ? "connected" : "not_connected" };
+    }
+    const usable =
+      row.status === "active" &&
+      (isGitHubApp(provider)
+        ? github.missingPermissions(tool, row).length === 0
+        : missingScopes(tool, row).length === 0 && !deadEnd(row));
     return { status: usable ? "connected" : "reconsent_required", row };
   }
 

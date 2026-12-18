@@ -48,6 +48,8 @@ const POLL_MAX_MS = 1_000;
 
 /** Postgres' SQLSTATE for a table that doesn't exist. */
 const UNDEFINED_TABLE = "42P01";
+// PostgreSQL's undefined_column: a connector column a later migration adds (5: private keys) is missing.
+const UNDEFINED_COLUMN = "42703";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /*
@@ -119,7 +121,7 @@ function toRegistration(r: RegistrationRecord): RegistrationRow {
 }
 
 const DEFINITION_COLUMNS = `slug, id, version::text AS version, data::text AS data, ciphertext, key_id,
-  ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
+  private_key_ciphertext, private_key_key_id, ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
 
 interface DefinitionRecord {
   slug: string;
@@ -128,6 +130,8 @@ interface DefinitionRecord {
   data: string;
   ciphertext: string | null;
   key_id: string | null;
+  private_key_ciphertext: string | null;
+  private_key_key_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -137,13 +141,16 @@ function toDefinition(r: DefinitionRecord): ConnectorDefinition {
   return {
     ...(JSON.parse(r.data) as Omit<
       ConnectorDefinition,
-      "slug" | "id" | "version" | "clientSecret" | "createdAt" | "updatedAt"
+      "slug" | "id" | "version" | "clientSecret" | "privateKey" | "createdAt" | "updatedAt"
     >),
     slug: r.slug,
     id: r.id,
     version: Number(r.version),
     clientSecret:
       r.ciphertext !== null && r.key_id !== null ? { ciphertext: r.ciphertext, keyId: r.key_id } : null,
+    ...(r.private_key_ciphertext !== null && r.private_key_key_id !== null
+      ? { privateKey: { ciphertext: r.private_key_ciphertext, keyId: r.private_key_key_id } }
+      : {}),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -210,12 +217,16 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     return (await pool.query(text, values)).rows as R[];
   }
 
-  /** A statement on the connector tables: a missing table means migration 3 hasn't run. */
+  /**
+   * A statement on the connector tables: a missing table means migration 3 hasn't run, a missing
+   * column that migration 5 hasn't. Either way no stored connector is used until it does.
+   */
   async function onDefinitions<R>(run: () => Promise<R>): Promise<R> {
     try {
       return await run();
     } catch (error) {
-      throw (error as { code?: unknown }).code === UNDEFINED_TABLE ? new DefinitionsMissingError() : error;
+      const code = (error as { code?: unknown }).code;
+      throw code === UNDEFINED_TABLE || code === UNDEFINED_COLUMN ? new DefinitionsMissingError() : error;
     }
   }
 
@@ -665,7 +676,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
 
     async saveDefinition(row, options = {}) {
       checkSlug(row.slug);
-      const { slug, id, clientSecret, createdAt, updatedAt, ...data } = row;
+      const { slug, id, clientSecret, privateKey, createdAt, updatedAt, ...data } = row;
       const { version: _ignored, ...fields } = data as typeof data & { version?: number };
       return connectorWrite<SaveDefinitionResult>(async (client, revision) => {
         const refuse = (refused: "conflict" | "owner_limit") => ({ commit: false, result: { refused } });
@@ -692,11 +703,14 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         const next = revision + 1;
         await client.query(`UPDATE ${schema}.connector_revision SET revision = $1 WHERE only_row`, [next]);
         await client.query(
-          `INSERT INTO ${schema}.connector_definitions (slug, id, version, data, ciphertext, key_id, created_at, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
+          `INSERT INTO ${schema}.connector_definitions (slug, id, version, data, ciphertext, key_id,
+             private_key_ciphertext, private_key_key_id, created_at, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $9, $10, $7, $8)
            ON CONFLICT (slug) DO UPDATE SET
              id = EXCLUDED.id, version = EXCLUDED.version, data = EXCLUDED.data,
              ciphertext = EXCLUDED.ciphertext, key_id = EXCLUDED.key_id,
+             private_key_ciphertext = EXCLUDED.private_key_ciphertext,
+             private_key_key_id = EXCLUDED.private_key_key_id,
              created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
           [
             slug,
@@ -707,6 +721,8 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
             clientSecret?.keyId ?? null,
             time(createdAt),
             time(updatedAt),
+            privateKey?.ciphertext ?? null,
+            privateKey?.keyId ?? null,
           ],
         );
         return { commit: true, result: { revision: next } };
@@ -739,12 +755,15 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
       return Number(row.revision);
     },
 
-    async swapDefinitionSecret(slug, from, to) {
+    async swapDefinitionSecret(slug, from, to, field = "clientSecret") {
+      // Column names come from this fixed table, never from the caller.
+      const [text, keyId] =
+        field === "privateKey" ? ["private_key_ciphertext", "private_key_key_id"] : ["ciphertext", "key_id"];
       return connectorWrite(async (client, revision) => {
         const next = revision + 1;
         const { rows } = await client.query(
-          `UPDATE ${schema}.connector_definitions SET ciphertext = $4, key_id = $5, version = $6
-            WHERE slug = $1 AND ciphertext = $2 AND key_id = $3
+          `UPDATE ${schema}.connector_definitions SET ${text} = $4, ${keyId} = $5, version = $6
+            WHERE slug = $1 AND ${text} = $2 AND ${keyId} = $3
            RETURNING slug`,
           [slug, from.ciphertext, from.keyId, to.ciphertext, to.keyId, next],
         );

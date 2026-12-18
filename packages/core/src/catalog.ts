@@ -38,6 +38,10 @@ export interface FieldSchema {
   example?: string;
   default_value?: string;
   hidden?: boolean;
+  /** The value's kind, such as hostname, uri, uuid or email; connectors check the ones they know. */
+  format?: string;
+  prefix?: string;
+  suffix?: string;
   /** Learned per credential during auth (a GitHub installation id), not set in config. */
   automated?: boolean;
 }
@@ -142,11 +146,12 @@ export const catalog = {
     const check = checkAgainstSchema(name, merged.connection_config);
     const where = (field: string) => `Provider "${name}" field ${field}`;
     const resolved: ResolvedProvider = { ...merged, name };
+    const learned = learnedKeys(merged);
     for (const field of URL_FIELDS) {
       const value = merged[field];
       if (typeof value !== "string") continue;
       // A URL built from a value learned per credential can't be filled from config; leave it out.
-      if (needsAutomated(value, merged.connection_config, connectionConfig)) delete resolved[field];
+      if (needsAutomated(value, learned, connectionConfig)) delete resolved[field];
       else resolved[field] = fillUrl(value, vars, where(field), check);
     }
     if (merged.authorization_params) {
@@ -159,12 +164,19 @@ export const catalog = {
       );
     }
     if (merged.proxy?.base_url) {
-      resolved.proxy = {
-        ...merged.proxy,
-        base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
-      };
+      // An API base learned per credential (Salesforce's instance_url) is left out the same way.
+      const { base_url: base, ...rest } = merged.proxy;
+      resolved.proxy = needsAutomated(base, learned, connectionConfig)
+        ? rest
+        : { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
     }
     return resolved;
+  },
+
+  /** A copy of the provider's catalog entry, templates unfilled; undefined for an unknown name. */
+  spec(name: string): ProviderSpec | undefined {
+    const found = lookup(name);
+    return found ? (structuredClone(found) as unknown as ProviderSpec) : undefined;
   },
 
   /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
@@ -183,14 +195,23 @@ function lookup(name: string): object | null {
   return found && typeof found === "object" ? found : null;
 }
 
-function needsAutomated(
-  template: string,
-  schema: Record<string, FieldSchema> | undefined,
-  given: Record<string, string>,
-): boolean {
-  for (const [, key] of template.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_]+)\}/g)) {
-    if (key && !Object.hasOwn(given, key) && schema && Object.hasOwn(schema, key) && schema[key]?.automated)
-      return true;
+/**
+ * The connectionConfig keys a provider learns per credential rather than from config: those the
+ * catalog marks automated, and those it reads from the token response (token_response_metadata).
+ */
+export function learnedKeys(
+  spec: Pick<ProviderSpec, "connection_config" | "token_response_metadata">,
+): Set<string> {
+  const keys = new Set(spec.token_response_metadata ?? []);
+  for (const [key, field] of Object.entries(spec.connection_config ?? {})) {
+    if (field?.automated === true) keys.add(key);
+  }
+  return keys;
+}
+
+function needsAutomated(template: string, learned: Set<string>, given: Record<string, string>): boolean {
+  for (const [, key] of template.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_.]+)\}/g)) {
+    if (key && !Object.hasOwn(given, key) && learned.has(key)) return true;
   }
   return false;
 }
