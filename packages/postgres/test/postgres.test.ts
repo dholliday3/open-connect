@@ -724,6 +724,89 @@ describe.skipIf(!url)("postgres", () => {
     }
   });
 
+  it("serves a connector from Postgres with its client secret sealed, and rotate-key re-seals it", async () => {
+    const mcp = await startFakeMcpServer();
+    const SECRET = "PLANTED-connector-secret-42";
+    mcp.clients.set("pre-registered", {
+      authMethod: "client_secret_basic",
+      secret: SECRET,
+      redirectUris: ["https://app.example.com/connect/callback"],
+    });
+    try {
+      const schema = await freshSchema();
+      const p = pool();
+      const k1 = key();
+      const k2 = key();
+      const make = (keys: { current: string; keys: Record<string, string> }) =>
+        openConnect({
+          storage: postgresStorage(p, { schema }),
+          encryptionKeys: keys,
+          baseUrl: "https://app.example.com/connect",
+          connections: {},
+          grants: { "open-connect:admin": ["user:root"] },
+          groups: () => ["support"],
+          // The fake MCP server listens on 127.0.0.1; connectors reach it only because it is listed.
+          allowHosts: ["127.0.0.1"],
+          definitionsRefreshMs: 0,
+        });
+      const before = make({ current: "k1", keys: { k1 } });
+      await before.admin.saveConnector(
+        {
+          slug: "notes",
+          name: "Notes",
+          protocol: "mcp",
+          url: mcp.serverUrl,
+          authMode: "user",
+          clientId: "pre-registered",
+          clientSecret: SECRET,
+          allowedGroups: ["support"],
+        },
+        { type: "user", id: "root" },
+      );
+      const link = await before.connectUrl({ connection: "notes", principal: alice });
+      const begun = await before.engine.beginConnect(new URL(link).searchParams.get("session")!);
+      if (begun.kind !== "redirect") throw new Error("expected a redirect");
+      await before.engine.finishConnect(
+        new URL(await mcp.approve(begun.url)).searchParams,
+        begun.browserNonce,
+      );
+      const request = { connection: "notes", principal: alice, tool: "notes" };
+      const token = (await before.token(request)).token;
+
+      const raw = await p.query(`SELECT * FROM "${schema}".connector_definitions`);
+      expect(raw.rows).toHaveLength(1);
+      expect(raw.rows[0].key_id).toBe("k1");
+      expect(JSON.stringify(raw.rows)).not.toContain(SECRET);
+      expect(JSON.stringify(raw.rows)).toContain("pre-registered");
+
+      process.env.OPEN_CONNECT_ENCRYPTION_KEYS = JSON.stringify({ current: "k2", keys: { k1, k2 } });
+      let out = "";
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string) => {
+        out += chunk;
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        expect(await main(["rotate-key", "--database-url", url!, "--schema", schema])).toBe(0);
+      } finally {
+        process.stdout.write = write;
+        delete process.env.OPEN_CONNECT_ENCRYPTION_KEYS;
+      }
+      expect(out).toContain("1 connector client secrets");
+      const resealed = await p.query(`SELECT key_id FROM "${schema}".connector_definitions`);
+      expect(resealed.rows.map((r) => r.key_id)).toEqual(["k2"]);
+      // A process with only the new key still loads the connector, so the token still comes back.
+      const after = make({ current: "k2", keys: { k2 } });
+      expect((await after.token(request)).token).toBe(token);
+      expect((await after.admin.listConnectors()).connectors[0]).toMatchObject({
+        active: true,
+        hasClientSecret: true,
+      });
+    } finally {
+      await mcp.close();
+    }
+  });
+
   it("rejects a schema name that isn't a plain identifier", () => {
     expect(() => postgresStorage(pool(1), { schema: 'x"; DROP TABLE y; --' })).toThrow(/Schema/);
   });

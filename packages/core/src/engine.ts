@@ -316,6 +316,17 @@ export function createEngine(options: OpenConnectOptions) {
     if (fields.ownerScope === "user" && options.allowUserConnectors !== true) {
       throw fail("personal connectors are off. An operator turns them on with allowUserConnectors.");
     }
+    const unsafe = (field: string, value: string | undefined) => {
+      const why = value === undefined ? undefined : unsafeUrl(value, allowance);
+      if (why) {
+        throw fail(
+          `${field} ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
+        );
+      }
+    };
+    // The admin's own URLs first, so the reason names them rather than a catalog pattern they fail.
+    unsafe("url", fields.url);
+    unsafe("specUrl", fields.specUrl);
     const providerName = fields.provider ?? "mcp-generic";
     const mode = catalog.authMode(providerName);
     if (mode === undefined) throw fail("provider isn't in the catalog.");
@@ -349,19 +360,7 @@ export function createEngine(options: OpenConnectOptions) {
       throw fail("API-key and basic-auth credentials carry no scopes; leave scopes empty.");
     }
     if (hasSecret && fields.clientId === undefined) throw fail("clientSecret needs clientId.");
-    const urls: [string, string | undefined][] = [
-      ["url", fields.url],
-      ["specUrl", fields.specUrl],
-      ["the provider's MCP server URL", MCP_MODES.has(mode) ? mcpServerUrl(provider) : undefined],
-    ];
-    for (const [field, value] of urls) {
-      const why = value === undefined ? undefined : unsafeUrl(value, allowance);
-      if (why) {
-        throw fail(
-          `${field} ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
-        );
-      }
-    }
+    if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
   }
 
   function loadConnector(def: ConnectorDefinition) {

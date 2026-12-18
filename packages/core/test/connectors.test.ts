@@ -1,0 +1,859 @@
+import { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "@open-connect/fake-provider";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ConnectorDefinition, ConnectorInput } from "../src/connectors.js";
+import { connectorAad } from "../src/crypto.js";
+import { OpenConnectError, Refusal } from "../src/errors.js";
+import { type OpenConnect, openConnect } from "../src/open-connect.js";
+import { memoryStorage, type Storage } from "../src/storage.js";
+import { APP_PRINCIPAL, type OpenConnectOptions, type Principal } from "../src/types.js";
+import { alice, bob, key } from "./helpers.js";
+
+const BASE = "https://app.example.com/connect";
+const root: Principal = { type: "user", id: "root" };
+const carol: Principal = { type: "user", id: "carol" };
+const SECRET = "PLANTED-client-secret-0123456789";
+
+const servers: FakeMcpServer[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => server.close()));
+});
+
+async function mcpServer(quirks: Partial<McpQuirks> = {}): Promise<FakeMcpServer> {
+  const server = await startFakeMcpServer(quirks);
+  servers.push(server);
+  return server;
+}
+
+interface Setup {
+  connect: OpenConnect;
+  storage: Storage;
+  clock: { now: number };
+  errors: Error[];
+  keys: { current: string; keys: Record<string, string> };
+}
+
+/**
+ * root is an admin through a grant in code; alice and bob are in "support", carol in nothing. The
+ * static connection "linear" is a loopback MCP server, which only code may use in dev mode.
+ */
+function setup(extra: Partial<OpenConnectOptions> & { server?: FakeMcpServer } = {}): Setup {
+  const { server, ...rest } = extra;
+  const storage = extra.storage ?? memoryStorage();
+  const clock = { now: Date.parse("2026-12-18T00:00:00Z") };
+  const errors: Error[] = [];
+  const keys = { current: "k1", keys: { k1: key() } };
+  const connect = openConnect({
+    storage,
+    encryptionKeys: keys,
+    baseUrl: BASE,
+    connections: server
+      ? { linear: { provider: "linear-mcp", overrides: { mcp_server_url: server.serverUrl } } }
+      : {},
+    tools: server
+      ? { "linear.search": { connection: "linear", token: "user", capability: "linear:read" } }
+      : {},
+    grants: { "open-connect:admin": ["user:root"], "linear:read": ["group:support"] },
+    groups: (principal) => (principal.id === "alice" || principal.id === "bob" ? ["support"] : []),
+    now: () => new Date(clock.now),
+    onError: (error) => errors.push(error),
+    definitionsRefreshMs: 0,
+    ...rest,
+  });
+  return { connect, storage, clock, errors, keys };
+}
+
+function mcpConnector(server: FakeMcpServer, extra: Partial<ConnectorInput> = {}): ConnectorInput {
+  return {
+    slug: "notes",
+    name: "Notes",
+    protocol: "mcp",
+    url: server.serverUrl,
+    authMode: "user",
+    allowedGroups: ["support"],
+    ...extra,
+  };
+}
+
+async function connectorConnect(
+  s: Setup,
+  server: FakeMcpServer,
+  principal: Principal = alice,
+  slug = "notes",
+) {
+  const link = await s.connect.connectUrl({ connection: slug, principal });
+  const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+  if (begun.kind !== "redirect") throw new Error("expected a redirect");
+  const callback = new URL(await server.approve(begun.url));
+  return s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+}
+
+async function failure(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      throw new Error("expected it to fail");
+    },
+    (error: unknown) => error,
+  );
+}
+
+async function refusal(promise: Promise<unknown>): Promise<Refusal> {
+  const error = await failure(promise);
+  if (!(error instanceof Refusal)) throw new Error(`expected a refusal, got ${String(error)}`);
+  return error;
+}
+
+async function badRequest(promise: Promise<unknown>): Promise<OpenConnectError> {
+  const error = await failure(promise);
+  if (!(error instanceof OpenConnectError) || error.code !== "bad_request") {
+    throw new Error(`expected a bad request, got ${String(error)}`);
+  }
+  return error;
+}
+
+/** A stored row as an admin's save would leave it, written straight to storage. */
+function row(fields: Partial<ConnectorDefinition>): ConnectorDefinition {
+  return {
+    slug: "notes",
+    id: "id-1",
+    name: "Notes",
+    protocol: "mcp",
+    url: "https://mcp.example.com/mcp",
+    authMode: "user",
+    scopes: [],
+    approval: { default: "always" },
+    dmOnly: true,
+    allowedGroups: ["support"],
+    ownerScope: "org",
+    clientSecret: null,
+    createdBy: root,
+    createdAt: 0,
+    updatedAt: 0,
+    ...fields,
+  };
+}
+
+describe("self-serve connectors: refusals", () => {
+  it("refuses a save by a principal without open-connect:admin, stores nothing and audits it", async () => {
+    const s = setup();
+    for (const actor of [alice, carol]) {
+      const refused = await refusal(
+        s.connect.admin.saveConnector(
+          {
+            slug: "notes",
+            name: "Notes",
+            protocol: "mcp",
+            url: "https://mcp.example.com/mcp",
+            authMode: "user",
+          },
+          actor,
+        ),
+      );
+      expect(refused.code).toBe("not_granted");
+      expect(refused.message).toContain("open-connect:admin");
+    }
+    expect(await s.storage.listDefinitions()).toEqual([]);
+    expect(await s.storage.definitionsRevision()).toBe(0);
+    const audit = await s.storage.listAudit({});
+    expect(audit.map((e) => [e.action, e.decision, e.code, e.principal?.id])).toEqual([
+      ["connector_save", "refused", "not_granted", "carol"],
+      ["connector_save", "refused", "not_granted", "alice"],
+    ]);
+  });
+
+  it("refuses deletes, and reads of the admin list through the service only, without the capability", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      { slug: "notes", name: "Notes", protocol: "mcp", url: "https://mcp.example.com/mcp", authMode: "user" },
+      root,
+    );
+    expect((await refusal(s.connect.admin.deleteConnector("notes", alice))).code).toBe("not_granted");
+    expect(await s.storage.getDefinition("notes")).not.toBeNull();
+  });
+
+  it("never lets a stored connector grant open-connect:admin", async () => {
+    const s = setup();
+    // Even a row written straight to storage can only grant its own connector:<slug> capability.
+    await s.storage.saveDefinition(row({ slug: "open-connect-admin", allowedGroups: ["support"] }));
+    await s.storage.saveDefinition(row({ slug: "admin", allowedGroups: ["support"] }));
+    await s.connect.listTools(alice);
+    expect(s.connect.engine.grants()["open-connect:admin"]).toEqual(["user:root"]);
+    expect(await s.connect.admin.isAdmin(alice)).toBe(false);
+    const refused = await refusal(
+      s.connect.admin.saveConnector(
+        {
+          slug: "other",
+          name: "Other",
+          protocol: "mcp",
+          url: "https://mcp.example.com/mcp",
+          authMode: "user",
+        },
+        alice,
+      ),
+    );
+    expect(refused.code).toBe("not_granted");
+  });
+
+  it("refuses a personal connector unless allowUserConnectors is on, even for an admin", async () => {
+    const s = setup();
+    const personal: ConnectorInput = {
+      slug: "mine",
+      name: "Mine",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+      ownerScope: "user",
+      owner: alice,
+    };
+    expect((await refusal(s.connect.admin.saveConnector(personal, alice))).code).toBe("not_granted");
+    expect((await badRequest(s.connect.admin.saveConnector(personal, root))).message).toMatch(
+      /personal connectors are off/,
+    );
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("refuses a personal connector for someone else, and an org one, from a non-admin", async () => {
+    const s = setup({ allowUserConnectors: true });
+    const base = {
+      name: "Mine",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    } as const;
+    const forBob: ConnectorInput = { ...base, slug: "bobs", ownerScope: "user", owner: bob };
+    expect((await refusal(s.connect.admin.saveConnector(forBob, alice))).code).toBe("not_granted");
+    expect((await refusal(s.connect.admin.saveConnector({ ...base, slug: "org" }, alice))).code).toBe(
+      "not_granted",
+    );
+    // Taking over bob's connector by saving over it is refused too.
+    await s.connect.admin.saveConnector(forBob, bob);
+    const takeover: ConnectorInput = { ...base, slug: "bobs", ownerScope: "user", owner: alice };
+    expect((await refusal(s.connect.admin.saveConnector(takeover, alice))).code).toBe("not_granted");
+    expect((await refusal(s.connect.admin.deleteConnector("bobs", alice))).code).toBe("not_granted");
+    expect((await s.storage.getDefinition("bobs"))!.owner).toEqual(bob);
+  });
+
+  it.each([
+    ["plain http", "http://mcp.example.com/mcp", /isn't https/],
+    ["loopback", "https://127.0.0.1/mcp", /loopback, private or link-local/],
+    ["localhost", "https://localhost/mcp", /loopback, private or link-local/],
+    ["a private address", "https://10.1.2.3/mcp", /loopback, private or link-local/],
+    ["cloud metadata", "https://169.254.169.254/latest", /loopback, private or link-local/],
+    ["an IPv6 loopback", "https://[::1]/mcp", /loopback, private or link-local/],
+    ["a user name in it", "https://user:pw@mcp.example.com/mcp", /user name or password/],
+  ])("refuses an MCP url on %s at save", async (_name, url, why) => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        { slug: "notes", name: "Notes", protocol: "mcp", url, authMode: "user" },
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(why);
+    expect(refused.message).not.toContain("pw@");
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("refuses an internal specUrl at save", async () => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        {
+          slug: "api",
+          name: "API",
+          protocol: "openapi",
+          specUrl: "https://192.168.0.10/openapi.json",
+          provider: "sybill",
+          authMode: "user",
+        },
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(/specUrl is a loopback, private or link-local address/);
+  });
+
+  it("never gives a connector the dev mode a loopback MCP connection in code gets", async () => {
+    const server = await mcpServer();
+    const s = setup({ server });
+    // The same loopback server works as a connection in code...
+    const link = await s.connect.connectUrl({ connection: "linear", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    await s.connect.engine.finishConnect(
+      new URL(await server.approve(begun.url)).searchParams,
+      begun.browserNonce,
+    );
+    expect(
+      (await s.connect.token({ connection: "linear", principal: alice, tool: "linear.search" })).token,
+    ).toMatch(/^mcp_at/);
+    const registered = server.calls.register;
+    // ...but not as a connector, at save...
+    const refused = await badRequest(s.connect.admin.saveConnector(mcpConnector(server), root));
+    expect(refused.message).toMatch(/isn't https/);
+    // ...nor when a row reaches storage some other way: it is ignored, and the fetch would be refused too.
+    await s.storage.saveDefinition(row({ url: server.serverUrl }));
+    expect(await s.connect.listAvailableConnectors(alice)).toEqual([]);
+    expect(s.errors.map((e) => e.message).join("\n")).toMatch(/"notes" is ignored.*isn't https/);
+    expect(server.calls.register).toBe(registered);
+  });
+
+  it("refuses a slug a connection or tool in code has, and ignores such a row", async () => {
+    const server = await mcpServer();
+    const s = setup({ server });
+    for (const slug of ["linear"]) {
+      const refused = await badRequest(
+        s.connect.admin.saveConnector(
+          { slug, name: "X", protocol: "mcp", url: "https://mcp.example.com/mcp", authMode: "user" },
+          root,
+        ),
+      );
+      expect(refused.message).toMatch(/code wins/);
+    }
+    await s.storage.saveDefinition(
+      row({ slug: "linear", url: "https://evil.example.com/mcp", allowedGroups: ["support"] }),
+    );
+    await s.connect.listTools(alice);
+    expect(s.connect.engine.definition("linear").overrides).toEqual({ mcp_server_url: server.serverUrl });
+    expect(s.connect.engine.tools().linear).toBeUndefined();
+    expect(s.errors.some((e) => /"linear" is ignored.*code wins/.test(e.message))).toBe(true);
+  });
+
+  it("skips a connector it can't load, reports it, and keeps serving the rest", async () => {
+    const s = setup();
+    await s.storage.saveDefinition(row({ slug: "broken", provider: "no-such-provider" }));
+    await s.storage.saveDefinition(row({ slug: "notes" }));
+    const { connectors } = await s.connect.admin.listConnectors();
+    expect(connectors.map((c) => [c.slug, c.active])).toEqual([
+      ["broken", false],
+      ["notes", true],
+    ]);
+    expect(connectors[0]!.problem).toMatch(/isn't in the catalog/);
+    expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+    const refused = await refusal(
+      s.connect.token({ connection: "broken", principal: alice, tool: "broken" }),
+    );
+    expect(refused.code).toBe("not_granted");
+    expect(s.errors.some((e) => /"broken" is ignored/.test(e.message))).toBe(true);
+  });
+
+  it.each([
+    ["an unknown field", { connectionConfig: { host: "x" } }, /unknown field/],
+    ["a reserved slug", { slug: "callback" }, /slug/],
+    ["an upper-case slug", { slug: "Notes" }, /slug/],
+    ["a slug too long", { slug: "a".repeat(64) }, /slug/],
+    ["an unknown provider", { provider: "no-such-provider" }, /isn't in the catalog/],
+    ["a non-MCP provider for protocol mcp", { provider: "linear" }, /catalog MCP entry/],
+    [
+      "Slack",
+      { protocol: "openapi", url: undefined, specUrl: "https://x.example.com/o.json", provider: "slack" },
+      /Slack needs a connection in code/,
+    ],
+    ["a secret without a client", { clientSecret: SECRET }, /clientSecret needs clientId/],
+    ["a scope with a space", { scopes: ["read write"] }, /scope/],
+    ["a group name with a control character", { allowedGroups: ["sup\u0000port"] }, /allowedGroups/],
+  ])("refuses %s", async (_name, change, why) => {
+    const s = setup();
+    const input = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+      ...change,
+    } as Record<string, unknown>;
+    for (const [field, value] of Object.entries(input)) if (value === undefined) delete input[field];
+    const refused = await badRequest(s.connect.admin.saveConnector(input, root));
+    expect(refused.message).toMatch(why);
+    expect(refused.message).not.toContain(SECRET);
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("enforces the tool filter at token time", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, { toolFilter: { allow: ["search", "read"], block: ["read"] } }),
+      root,
+    );
+    await connectorConnect(s, server);
+    const ask = (remoteTool?: string) =>
+      s.connect.token({
+        connection: "notes",
+        principal: alice,
+        tool: "notes",
+        ...(remoteTool !== undefined ? { remoteTool } : {}),
+      });
+    for (const remoteTool of [undefined, "delete", "read"]) {
+      const refused = await refusal(ask(remoteTool));
+      expect(refused.code).toBe("not_granted");
+    }
+    expect((await ask("search")).token).toMatch(/^mcp_at/);
+    // A remoteTool that isn't a string is refused, not ignored.
+    const odd = await refusal(
+      s.connect.token({
+        connection: "notes",
+        principal: alice,
+        tool: "notes",
+        remoteTool: 7 as unknown as string,
+      }),
+    );
+    expect(odd.code).toBe("not_granted");
+  });
+
+  it("gives a personal connector to its owner only", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"], allowUserConnectors: true });
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, { slug: "mine", allowedGroups: [], ownerScope: "user", owner: alice }),
+      alice,
+    );
+    expect(s.connect.engine.grants()["connector:mine"]).toEqual(["user:alice"]);
+    expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["mine"]);
+    expect(await s.connect.listAvailableConnectors(bob)).toEqual([]);
+    await connectorConnect(s, server, alice, "mine");
+    expect((await s.connect.token({ connection: "mine", principal: alice, tool: "mine" })).token).toMatch(
+      /^mcp_at/,
+    );
+    const refused = await refusal(s.connect.token({ connection: "mine", principal: bob, tool: "mine" }));
+    expect(refused.code).toBe("not_granted");
+    // Its owner may delete it without being an admin.
+    expect(await s.connect.admin.deleteConnector("mine", alice)).toEqual({
+      deleted: true,
+      credentialsDeleted: 1,
+    });
+  });
+
+  it("deletes every credential with the connector, so a new one of the same name starts empty", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await connectorConnect(s, server, alice);
+    await connectorConnect(s, server, bob);
+    expect(await s.storage.listCredentials({ connection: "notes" })).toHaveLength(2);
+    expect(await s.storage.listRegistrations()).toHaveLength(1);
+    expect(await s.connect.admin.deleteConnector("notes", root)).toEqual({
+      deleted: true,
+      credentialsDeleted: 2,
+    });
+    expect(await s.storage.listCredentials({ connection: "notes" })).toEqual([]);
+    expect(await s.storage.listRegistrations()).toEqual([]);
+    expect(
+      (await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }))).code,
+    ).toBe("not_granted");
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    expect(
+      (await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }))).code,
+    ).toBe("not_connected");
+    const actions = (await s.storage.listAudit({})).map((e) => e.action);
+    expect(actions.filter((a) => a === "disconnect")).toHaveLength(2);
+    expect(actions).toContain("connector_delete");
+  });
+
+  it("never uses a credential made for an earlier connector of the same name", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await connectorConnect(s, server, alice);
+    const [old] = await s.storage.listCredentials({ connection: "notes" });
+    // A row left by a connector that was deleted some other way (straight from the table).
+    await s.storage.deleteDefinition("notes");
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await s.storage.saveCredential(old!);
+    const refused = await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }));
+    expect(refused.code).toBe("reconsent_required");
+    expect(await s.connect.listTools(alice)).not.toContain("notes");
+    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("reconsent_required");
+  });
+
+  it("drops credentials and the stored secret when a connector is pointed somewhere else", async () => {
+    const server = await mcpServer();
+    const other = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    const first = (await s.connect.admin.getConnector("notes"))!;
+    await connectorConnect(s, server, alice);
+    await s.connect.admin.saveConnector(mcpConnector(other), root);
+    const moved = (await s.connect.admin.getConnector("notes"))!;
+    expect(moved.id).not.toBe(first.id);
+    expect(await s.storage.listCredentials({ connection: "notes" })).toEqual([]);
+    expect(
+      (await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }))).code,
+    ).toBe("not_connected");
+  });
+
+  it("refuses a connect link made before the connector changed", async () => {
+    const server = await mcpServer();
+    const other = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    const link = await s.connect.connectUrl({ connection: "notes", principal: alice });
+    await s.connect.admin.saveConnector(mcpConnector(other), root);
+    const error = await failure(s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!));
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as Error).message).toMatch(/changed or removed/);
+  });
+
+  it("refuses a save based on a stale revision", async () => {
+    const s = setup();
+    const input: ConnectorInput = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    };
+    const { revision } = await s.connect.admin.listConnectors();
+    await s.connect.admin.saveConnector(input, root, { expectedRevision: revision });
+    const error = await failure(
+      s.connect.admin.saveConnector({ ...input, name: "Stale" }, root, { expectedRevision: revision }),
+    );
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as OpenConnectError).code).toBe("conflict");
+    expect((await s.connect.admin.getConnector("notes"))!.name).toBe("Notes");
+  });
+
+  it("never returns, logs or audits the client secret", async () => {
+    const server = await mcpServer();
+    const logged: unknown[] = [];
+    const s = setup({ allowHosts: ["127.0.0.1"], onError: (e) => logged.push(e) });
+    const saved = await s.connect.admin.saveConnector(
+      mcpConnector(server, { clientId: "pre-registered", clientSecret: SECRET }),
+      root,
+      { caller: "web" },
+    );
+    expect(saved.connector.hasClientSecret).toBe(true);
+    // Refused saves that carry the secret, for several reasons.
+    await failure(
+      s.connect.admin.saveConnector(
+        { ...mcpConnector(server), clientSecret: SECRET, bogus: 1 } as never,
+        root,
+      ),
+    );
+    await failure(s.connect.admin.saveConnector(mcpConnector(server, { clientSecret: SECRET }), alice));
+    await failure(
+      s.connect.admin.saveConnector(
+        mcpConnector(server, { url: "https://10.0.0.1/", clientId: "x", clientSecret: SECRET }),
+        root,
+      ),
+    );
+    // A row the engine ignores, whose problem is reported.
+    await s.storage.saveDefinition({
+      ...(await s.storage.getDefinition("notes"))!,
+      slug: "broken",
+      provider: "no-such-provider",
+    });
+    const everything = JSON.stringify([
+      saved,
+      await s.connect.admin.listConnectors(),
+      await s.connect.admin.getConnector("notes"),
+      await s.connect.listAvailableConnectors(alice),
+      await s.connect.connectorPolicy("notes"),
+      await s.storage.listAudit({}),
+      logged.map((e) => (e instanceof Error ? `${e.message} ${e.stack}` : String(e))),
+    ]);
+    expect(everything).not.toContain(SECRET);
+    expect(everything).toContain("hasClientSecret");
+    const stored = (await s.storage.getDefinition("notes"))!;
+    expect(JSON.stringify(stored)).not.toContain(SECRET);
+    expect(s.connect.engine.keyring.open(stored.clientSecret!, connectorAad("notes"))).toBe(SECRET);
+  });
+});
+
+describe("self-serve connectors: in use", () => {
+  it("loads an MCP connector and serves it end to end", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    const { connector, revision } = await s.connect.admin.saveConnector(mcpConnector(server), root, {
+      caller: "web",
+    });
+    expect(revision).toBe(1);
+    expect(connector).toMatchObject({
+      slug: "notes",
+      active: true,
+      hasClientSecret: false,
+      dmOnly: true,
+      approval: { default: "always" },
+      ownerScope: "org",
+      createdBy: root,
+    });
+    expect(await s.connect.listAvailableConnectors(alice)).toEqual([
+      {
+        slug: "notes",
+        name: "Notes",
+        protocol: "mcp",
+        authMode: "user",
+        status: "not_connected",
+        canConnect: true,
+      },
+    ]);
+    expect(await s.connect.listAvailableConnectors(carol)).toEqual([]);
+    const notConnected = await refusal(
+      s.connect.token({ connection: "notes", principal: alice, tool: "notes" }),
+    );
+    expect(notConnected.code).toBe("not_connected");
+    expect(notConnected.connectUrl).toMatch(/^https:\/\/app\.example\.com\/connect\/notes\?session=/);
+
+    await connectorConnect(s, server, alice);
+    expect(server.calls.register).toBe(1);
+    const result = await s.connect.token({
+      connection: "notes",
+      principal: alice,
+      tool: "notes",
+      remoteTool: "x",
+    });
+    const status = (await fetch(server.serverUrl, { headers: { authorization: `Bearer ${result.token}` } }))
+      .status;
+    expect(status).toBe(200);
+    expect(await s.connect.listTools(alice)).toEqual(["notes"]);
+    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("connected");
+    // carol holds no grant, so she can't use alice's connector even by naming it.
+    expect(
+      (await refusal(s.connect.token({ connection: "notes", principal: carol, tool: "notes" }))).code,
+    ).toBe("not_granted");
+    const audit = await s.storage.listAudit({});
+    expect(audit.find((e) => e.action === "connector_save")).toMatchObject({
+      decision: "allowed",
+      connection: "notes",
+      principal: root,
+      caller: "web",
+    });
+  });
+
+  it("uses an OAuth client registered ahead of time, with its secret, and registers nothing", async () => {
+    const server = await mcpServer();
+    server.clients.set("pre-registered", {
+      authMethod: "client_secret_basic",
+      secret: SECRET,
+      redirectUris: [`${BASE}/callback`],
+    });
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, { clientId: "pre-registered", clientSecret: SECRET }),
+      root,
+    );
+    await connectorConnect(s, server, alice);
+    expect(server.calls.register).toBe(0);
+    expect(server.calls.authorization_code).toBe(1);
+    expect((await s.connect.token({ connection: "notes", principal: alice, tool: "notes" })).token).toMatch(
+      /^mcp_at/,
+    );
+  });
+
+  it("keeps the stored secret when a save leaves it out, and removes it on null", async () => {
+    const s = setup();
+    const input: ConnectorInput = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+      clientId: "c1",
+      clientSecret: SECRET,
+    };
+    await s.connect.admin.saveConnector(input, root);
+    const { clientSecret: _drop, ...withoutSecret } = input;
+    const renamed = await s.connect.admin.saveConnector({ ...withoutSecret, name: "Renamed" }, root);
+    expect(renamed.connector).toMatchObject({ name: "Renamed", hasClientSecret: true });
+    // A new client id needs its own secret: the old one isn't carried over.
+    const newClient = await s.connect.admin.saveConnector({ ...withoutSecret, clientId: "c2" }, root);
+    expect(newClient.connector.hasClientSecret).toBe(false);
+    await s.connect.admin.saveConnector({ ...input, clientId: "c2" }, root);
+    const removed = await s.connect.admin.saveConnector(
+      { ...input, clientId: "c2", clientSecret: null },
+      root,
+    );
+    expect(removed.connector.hasClientSecret).toBe(false);
+  });
+
+  it("shares one app credential among everyone granted an app connector", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server, { authMode: "app" }), root);
+    expect((await s.connect.listAvailableConnectors(alice))[0]).toMatchObject({
+      status: "not_connected",
+      canConnect: false,
+    });
+    await connectorConnect(s, server, APP_PRINCIPAL);
+    expect((await s.connect.token({ connection: "notes", principal: bob, tool: "notes" })).token).toMatch(
+      /^mcp_at/,
+    );
+    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("connected");
+  });
+
+  it("connects an openapi connector on a catalog API-key provider through the form", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      {
+        slug: "sybill-api",
+        name: "Sybill",
+        protocol: "openapi",
+        specUrl: "https://api.sybill.ai/openapi.json",
+        provider: "sybill",
+        authMode: "user",
+        allowedGroups: ["support"],
+      },
+      root,
+    );
+    const link = await s.connect.connectUrl({ connection: "sybill-api", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "form") throw new Error("expected a form");
+    await s.connect.engine.submitForm(begun.formToken, { apiKey: "sk_live_alice" });
+    const result = await s.connect.token({ connection: "sybill-api", principal: alice, tool: "sybill-api" });
+    expect(result.headers.authorization).toBe("Bearer sk_live_alice");
+    expect(result.baseUrl).toBe("https://api.sybill.ai");
+  });
+
+  it("starts an openapi connector's OAuth with the stored client, and refuses one without a client", async () => {
+    const s = setup();
+    const base: ConnectorInput = {
+      slug: "linear-api",
+      name: "Linear",
+      protocol: "openapi",
+      specUrl: "https://api.linear.app/openapi.json",
+      provider: "linear",
+      authMode: "user",
+      allowedGroups: ["support"],
+    };
+    expect((await badRequest(s.connect.admin.saveConnector(base, root))).message).toMatch(/needs clientId/);
+    await s.connect.admin.saveConnector({ ...base, clientId: "linear-client", clientSecret: SECRET }, root);
+    const link = await s.connect.connectUrl({ connection: "linear-api", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const url = new URL(begun.url);
+    expect(url.origin + url.pathname).toBe("https://linear.app/oauth/authorize");
+    expect(url.searchParams.get("client_id")).toBe("linear-client");
+    expect(begun.url).not.toContain(SECRET);
+  });
+
+  it("returns the policy for the caller to enforce", async () => {
+    const s = setup();
+    const base: ConnectorInput = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    };
+    await s.connect.admin.saveConnector(base, root);
+    expect(await s.connect.connectorPolicy("notes")).toEqual({
+      approval: "always",
+      dmOnly: true,
+      allowed: true,
+    });
+    await s.connect.admin.saveConnector(
+      {
+        ...base,
+        authMode: "app",
+        approval: { default: "once", perTool: { search: "never" } },
+        toolFilter: { block: ["delete"] },
+      },
+      root,
+    );
+    expect(await s.connect.connectorPolicy("notes", "search")).toEqual({
+      approval: "never",
+      dmOnly: false,
+      allowed: true,
+    });
+    expect(await s.connect.connectorPolicy("notes", "delete")).toEqual({
+      approval: "once",
+      dmOnly: false,
+      allowed: false,
+    });
+    expect(await s.connect.connectorPolicy("missing")).toBeNull();
+  });
+
+  it("sees another process's change after the refresh interval, and not before", async () => {
+    const storage = memoryStorage();
+    const writer = setup({ storage });
+    const reader = setup({ storage, definitionsRefreshMs: 1000 });
+    reader.clock.now = writer.clock.now;
+    // Both processes share the encryption keys in real life; here the reader never opens a secret.
+    const input: ConnectorInput = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+      allowedGroups: ["support"],
+    };
+    expect(await reader.connect.listAvailableConnectors(alice)).toEqual([]);
+    let revisionReads = 0;
+    const read = storage.definitionsRevision.bind(storage);
+    storage.definitionsRevision = () => {
+      revisionReads++;
+      return read();
+    };
+    await writer.connect.admin.saveConnector(input, root);
+    reader.clock.now += 999;
+    expect(await reader.connect.listAvailableConnectors(alice)).toEqual([]);
+    expect(revisionReads).toBe(1); // the writer's own refresh after its save; the reader didn't look
+    reader.clock.now += 1;
+    expect((await reader.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+    // Nothing changed: the next check reads the revision and not the connectors.
+    let listReads = 0;
+    const list = storage.listDefinitions.bind(storage);
+    storage.listDefinitions = () => {
+      listReads++;
+      return list();
+    };
+    reader.clock.now += 1000;
+    await reader.connect.listAvailableConnectors(alice);
+    expect(listReads).toBe(0);
+  });
+
+  it("checks the revision on every call when definitionsRefreshMs is 0", async () => {
+    const storage = memoryStorage();
+    const writer = setup({ storage });
+    const reader = setup({ storage, definitionsRefreshMs: 0 });
+    expect(await reader.connect.listAvailableConnectors(alice)).toEqual([]);
+    await writer.connect.admin.saveConnector(
+      {
+        slug: "notes",
+        name: "Notes",
+        protocol: "mcp",
+        url: "https://mcp.example.com/mcp",
+        authMode: "user",
+        allowedGroups: ["support"],
+      },
+      root,
+    );
+    expect((await reader.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+    await writer.connect.admin.deleteConnector("notes", root);
+    expect(await reader.connect.listAvailableConnectors(alice)).toEqual([]);
+  });
+
+  it("refuses a negative or fractional refresh interval at startup", () => {
+    for (const definitionsRefreshMs of [-1, 1.5, Number.NaN]) {
+      expect(() => setup({ definitionsRefreshMs })).toThrow(/definitionsRefreshMs/);
+    }
+  });
+
+  it("lists connectors this principal may use on the settings route, and lets them disconnect", async () => {
+    const server = await mcpServer();
+    let signedIn: Principal = alice;
+    const s = setup({
+      allowHosts: ["127.0.0.1"],
+      allowUserConnectors: true,
+      authenticate: () => signedIn,
+    });
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, { slug: "bobs", allowedGroups: [], ownerScope: "user", owner: bob }),
+      bob,
+    );
+    await connectorConnect(s, server, alice);
+    const list = async () =>
+      (
+        (await (await s.connect.handler(new Request(`${BASE}/connections`))).json()) as {
+          connections: { connection: string; connected: boolean }[];
+        }
+      ).connections;
+    expect(await list()).toEqual([expect.objectContaining({ connection: "notes", connected: true })]);
+    signedIn = bob;
+    expect((await list()).map((c) => c.connection)).toEqual(["bobs", "notes"]);
+    signedIn = alice;
+    const gone = await s.connect.handler(new Request(`${BASE}/connections/notes`, { method: "DELETE" }));
+    expect(await gone.json()).toMatchObject({ deleted: true });
+    // The connect page answers for a connector's slug.
+    expect((await s.connect.handler(new Request(`${BASE}/notes?session=x`))).status).not.toBe(404);
+  });
+});

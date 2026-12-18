@@ -1,5 +1,9 @@
 import {
+  type AvailableConnector,
   type ConnectionInfo,
+  type ConnectorInfo,
+  type ConnectorInput,
+  type ConnectorPolicy,
   type ConnectSessionInput,
   OpenConnectError,
   type Principal,
@@ -42,6 +46,9 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
   "provider_error",
   "unavailable",
 ]);
+
+/** A connector read found nothing; get() and policy() turn it into null. */
+class NotFound extends Error {}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -110,6 +117,8 @@ export function createClient(options: ClientOptions) {
     body: unknown,
     callOptions: CallOptions,
   ): Promise<unknown> {
+    // Only the connector reads answer "none of that name" with a 404; anywhere else it means a wrong URL.
+    const notFoundOk = method === "GET" && path.startsWith("/v1/connectors/");
     const signal = signalFor(callOptions);
     let response: Response;
     try {
@@ -140,6 +149,17 @@ export function createClient(options: ClientOptions) {
     if (response.status === 400 && isObject(parsed) && typeof parsed.message === "string") {
       throw new OpenConnectError("bad_request", parsed.message);
     }
+    if (response.status === 409 && isObject(parsed) && parsed.error === "conflict") {
+      throw new OpenConnectError(
+        "conflict",
+        typeof parsed.message === "string"
+          ? parsed.message
+          : "The connectors changed since this edit was loaded.",
+      );
+    }
+    if (response.status === 404 && isObject(parsed) && parsed.error === "not_found" && notFoundOk) {
+      throw new NotFound();
+    }
     if (response.status === 401) {
       throw unavailable(`The open-connect service at ${origin} didn't accept this client's service token.`);
     }
@@ -165,6 +185,7 @@ export function createClient(options: ClientOptions) {
           tool: request.tool,
           ...(request.repositories !== undefined ? { repositories: request.repositories } : {}),
           ...(request.permissions !== undefined ? { permissions: request.permissions } : {}),
+          ...(request.remoteTool !== undefined ? { remoteTool: request.remoteTool } : {}),
         },
         callOptions,
       );
@@ -234,6 +255,120 @@ export function createClient(options: ClientOptions) {
           throw shapeError("a revoke result");
         }
         return { deleted: body.deleted, revokedAtProvider: body.revokedAtProvider };
+      },
+    },
+
+    /**
+     * Self-serve connectors (docs/self-serve.md). The admin calls need `manageConnectors` on this
+     * caller and name the person acting, who must hold open-connect:admin (or own the personal
+     * connector). `available` and `policy` need `connectors`.
+     */
+    connectors: {
+      async list(
+        actor: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<{ revision: number; connectors: ConnectorInfo[] }> {
+        const query = new URLSearchParams({ actor: principalKey(actor) });
+        const body = await call("GET", `/v1/connectors?${query}`, undefined, callOptions);
+        if (!isObject(body) || typeof body.revision !== "number" || !Array.isArray(body.connectors)) {
+          throw shapeError("a connector list");
+        }
+        return { revision: body.revision, connectors: body.connectors as ConnectorInfo[] };
+      },
+      /** The connector, or null when there is none of that name. */
+      async get(
+        slug: string,
+        actor: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<ConnectorInfo | null> {
+        const query = new URLSearchParams({ actor: principalKey(actor) });
+        try {
+          const body = await call(
+            "GET",
+            `/v1/connectors/${encodeURIComponent(slug)}?${query}`,
+            undefined,
+            callOptions,
+          );
+          if (!isObject(body) || !isObject(body.connector)) throw shapeError("a connector");
+          return body.connector as unknown as ConnectorInfo;
+        } catch (error) {
+          if (error instanceof NotFound) return null;
+          throw error;
+        }
+      },
+      /** Creates or replaces a connector. A clientSecret left out keeps the stored one. */
+      async save(
+        connector: ConnectorInput,
+        actor: Principal,
+        saveOptions: { expectedRevision?: number } & CallOptions = {},
+      ): Promise<{ revision: number; connector: ConnectorInfo }> {
+        const { expectedRevision, ...callOptions } = saveOptions;
+        const body = await call(
+          "PUT",
+          `/v1/connectors/${encodeURIComponent(connector.slug)}`,
+          { actor, connector, ...(expectedRevision !== undefined ? { expectedRevision } : {}) },
+          callOptions,
+        );
+        if (!isObject(body) || typeof body.revision !== "number" || !isObject(body.connector)) {
+          throw shapeError("a saved connector");
+        }
+        return { revision: body.revision, connector: body.connector as unknown as ConnectorInfo };
+      },
+      /** Deletes the connector and every credential stored for it. */
+      async delete(
+        slug: string,
+        actor: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<{ deleted: boolean; credentialsDeleted: number }> {
+        const query = new URLSearchParams({ actor: principalKey(actor) });
+        const body = await call(
+          "DELETE",
+          `/v1/connectors/${encodeURIComponent(slug)}?${query}`,
+          undefined,
+          callOptions,
+        );
+        if (
+          !isObject(body) ||
+          typeof body.deleted !== "boolean" ||
+          typeof body.credentialsDeleted !== "number"
+        ) {
+          throw shapeError("a delete result");
+        }
+        return { deleted: body.deleted, credentialsDeleted: body.credentialsDeleted };
+      },
+      /** The connectors this principal may use, each with where the principal stands with it. */
+      async available(principal: Principal, callOptions: CallOptions = {}): Promise<AvailableConnector[]> {
+        const body = await call("POST", "/v1/connectors/available", { principal }, callOptions);
+        if (!isObject(body) || !Array.isArray(body.connectors)) throw shapeError("a connector list");
+        return body.connectors as AvailableConnector[];
+      },
+      /** The approval and DM-only rules to enforce for one remote tool; null for no active connector. */
+      async policy(
+        slug: string,
+        remoteTool?: string,
+        callOptions: CallOptions = {},
+      ): Promise<ConnectorPolicy | null> {
+        const query = new URLSearchParams(remoteTool !== undefined ? { remoteTool } : {});
+        try {
+          const body = await call(
+            "GET",
+            `/v1/connectors/${encodeURIComponent(slug)}/policy${query.size ? `?${query}` : ""}`,
+            undefined,
+            callOptions,
+          );
+          if (
+            !isObject(body) ||
+            typeof body.approval !== "string" ||
+            typeof body.dmOnly !== "boolean" ||
+            typeof body.allowed !== "boolean"
+          ) {
+            throw shapeError("a connector policy");
+          }
+          return body as unknown as ConnectorPolicy;
+        } catch (error) {
+          if (error instanceof NotFound) return null;
+          throw error;
+        }
       },
     },
   };

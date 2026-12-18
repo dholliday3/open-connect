@@ -63,16 +63,22 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     return def.ownerScope === "user" && !!def.owner && principalKey(def.owner) === principalKey(actor);
   }
 
-  /** Refuses unless the actor may write this connector, as it is now and as it would become. */
+  /**
+   * Refuses unless the actor may write this connector, as it is now and as it would become (null
+   * for a delete). A non-admin may delete only a connector that exists and is theirs, so the
+   * answer doesn't tell them whether someone else's slug exists.
+   */
   async function authorize(
     actor: Principal,
     next: Pick<ConnectorFields, "ownerScope" | "owner"> | null,
     existing: ConnectorDefinition | null,
   ): Promise<void> {
     if (await isAdmin(actor)) return;
-    const personal = (def: Pick<ConnectorFields, "ownerScope" | "owner"> | null) =>
-      def === null || owns(actor, def);
-    if (options.allowUserConnectors === true && personal(next) && personal(existing)) return;
+    const mine =
+      next === null
+        ? existing !== null && owns(actor, existing)
+        : owns(actor, next) && (existing === null || owns(actor, existing));
+    if (options.allowUserConnectors === true && mine) return;
     throw new Refusal(
       "not_granted",
       options.allowUserConnectors === true
