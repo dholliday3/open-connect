@@ -8,7 +8,7 @@ A checklist, start to finish, for giving an eve agent its connection tokens from
 
 [packages/eve/README.md](../packages/eve/README.md) is the package reference: every option, the principal mapping and the error table. This page is the walkthrough.
 
-**Status.** The adapter is built against eve 1.9.0 and tested against the fake provider. Nobody has run it against real Linear or real Slack yet (PLAN.md M6's manual check is still to do). Read [Not yet run against real providers](setup.md#not-yet-run-against-real-providers) before you start.
+**Status.** The adapter is built for eve 1.9.0 and later; CI tests it with eve 1.16.0 and the fake provider. Nobody has run it against real Linear or real Slack yet (PLAN.md M6's manual check is still to do). Read [Not yet run against real providers](setup.md#not-yet-run-against-real-providers) before you start.
 
 ## Checklist
 
@@ -246,10 +246,14 @@ import { defineDynamic } from "eve/connections";
 import { connect } from "../lib/open-connect.js";
 import { slackUser } from "../lib/slack-user.js"; // step 8
 
-export default defineDynamic((ctx) => connectorConnections(connect, ctx, { principal: slackUser }));
+export default defineDynamic((ctx) =>
+  connectorConnections(connect, ctx, { principal: slackUser, connectionName: (c) => `oc-${c.slug}` }),
+);
 ```
 
-`connectorConnections` returns an eve connection set keyed by slug (eve names the tools `<slug>__<tool>`), built with eve's own `defineMcpClientConnection` or `defineOpenAPIConnection`:
+**Name connectors apart from your static connections.** eve lets a dynamic connection replace a static one with the same name, so with the default naming (the slug) an admin who saves a connector slugged `linear` would replace an agent's own `linear` connection for that turn. `connectionName` gives connectors their own space; `oc-<slug>` above is one choice. eve's names are lowercase letters, digits and dashes, start with a letter and run to 64 characters (`EVE_CONNECTION_NAME`); a connector whose name doesn't fit (a slug like `1password` under the default), or that another connector already took this turn, is left out and reported to `onError`. With `oc-`, a slug over 61 characters no longer fits and is left out the same way.
+
+`connectorConnections` returns an eve connection set keyed by `connectionName` (the slug by default; eve names the tools `<name>__<tool>`), built with eve's own `defineMcpClientConnection` or `defineOpenAPIConnection`:
 
 | Connector | eve connection |
 |---|---|
