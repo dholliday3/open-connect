@@ -77,8 +77,9 @@ export interface ConnectorFields {
 /** A connector as storage keeps it. The client secret is ciphertext. */
 export interface ConnectorDefinition extends ConnectorFields {
   /**
-   * A random id, new whenever the connector is created, points somewhere else or changes its identity or exactScopes. Credentials and
-   * connect flows record it, so a re-created slug never inherits an old connector's tokens.
+   * A random id, new whenever the connector is created, points somewhere else, or changes its identity
+   * or exactScopes. Credentials and connect flows record it, so a re-created slug never inherits an
+   * old connector's tokens.
    */
   id: string;
   clientSecret: Sealed | null;
