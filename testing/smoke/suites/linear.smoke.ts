@@ -75,7 +75,14 @@ describe.skipIf(!env)("Linear (live)", () => {
         headers: { ...refreshed.result.headers, "content-type": "application/json" },
         body: JSON.stringify({ query: "{ viewer { id } }" }),
       });
-      expect(answer.errors).toBeUndefined();
+      // Only the count is printed: a GraphQL error's text could quote the request.
+      const errors = Array.isArray(answer.errors)
+        ? answer.errors.length
+        : answer.errors === undefined
+          ? 0
+          : 1;
+      if (errors > 0) smoke.redactor.say(`[linear] viewer query answered ${errors} GraphQL error(s)`);
+      expect(answer.errors === undefined).toBe(true);
       const viewer = (answer.data as { viewer?: { id?: unknown } } | undefined)?.viewer;
       expect(typeof viewer?.id).toBe("string");
       smoke.redactor.say("[linear] viewer query answered");

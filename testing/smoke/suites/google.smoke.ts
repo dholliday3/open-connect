@@ -43,7 +43,7 @@ describe.skipIf(!env)("Google (live)", () => {
   let carried: string[] = [];
 
   async function tokenScopes(accessToken: string): Promise<{ scopes: string[]; azp: unknown }> {
-    // Google documents tokeninfo with the token in the query; it is redacted from every message.
+    // Google documents tokeninfo for access tokens only as GET with the token in the query; it is redacted from every message.
     const info = await readJson(
       smoke,
       "Google tokeninfo",
@@ -120,7 +120,7 @@ describe.skipIf(!env)("Google (live)", () => {
       smoke.redactor.say(`[google] tool ${emailTool} declares: ${JSON.stringify([EMAIL])}`);
       smoke.redactor.say(`[google] its access token carries: ${JSON.stringify(info.scopes)}`);
       smoke.redactor.say(
-        `[google] token limited to the tool's scope: ${exact}; same as recorded scopes: ${sameSet(info.scopes, refreshed.scopesAfter)}`,
+        `[google] token limited to the tool's scope: ${exact}; same as recorded scopes: ${sameSet(info.scopes, refreshed.scopesAfter)}${refreshed.answerHadScopes ? "" : " (answer had no scope; kept stored scopes)"}`,
       );
     },
     TEST_TIMEOUT_MS,
@@ -154,7 +154,9 @@ describe.skipIf(!env)("Google (live)", () => {
       }
       const info = await tokenScopes(narrowed.result.token);
       smoke.redactor.say(
-        `[google] refresh answer's scope (recorded): ${JSON.stringify(narrowed.scopesAfter)}`,
+        narrowed.answerHadScopes
+          ? `[google] refresh answer's scope (recorded): ${JSON.stringify(narrowed.scopesAfter)}`
+          : `[google] answer had no scope; kept stored scopes ${JSON.stringify(narrowed.scopesAfter)}`,
       );
       smoke.redactor.say(`[google] narrowed access token carries: ${JSON.stringify(info.scopes)}`);
       smoke.redactor.say(`[google] Google honoured the narrower scope: ${sameSet(info.scopes, narrow)}`);

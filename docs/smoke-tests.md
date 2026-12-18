@@ -4,18 +4,18 @@
 
 Every call it makes is a read: a token refresh, then one identity or introspection call per provider. It creates, changes and deletes nothing at the provider. The provider accounts it needs are free (developer accounts, test workspaces, a Google project in Testing).
 
-It never prints a token, refresh token, client secret or connect link. Everything it prints goes through `Redactor` (`testing/smoke/src/redact.ts`), which masks every secret the run has seen and stops the run rather than print a line that still holds one. Failed assertions compare only booleans and scope names. `testing/smoke/test/redact.test.ts` and `harness.test.ts` run in normal CI.
+It never prints a token, refresh token, client secret or connect link. Everything it prints goes through `Redactor` (`testing/smoke/src/redact.ts`), which masks every secret the run has seen and stops the run rather than print a line that still holds one. Assertions compare only booleans, numbers, scope names, type names and ids that aren't secrets (a client id, a Slack team id, a HubSpot hub id); a provider's error text is counted, never compared or printed. `testing/smoke/test/redact.test.ts` and `harness.test.ts` run in normal CI.
 
 ## How a run works
 
 For each provider whose variables are set:
 
 1. **Get a credential**, in this order:
-   - **Interactive** (`OPEN_CONNECT_SMOKE_INTERACTIVE=1`): the run serves open-connect's own connect routes on `127.0.0.1`, prints `http://localhost:8765/start`, and waits up to 10 minutes (`FLOW_TTL_MS`) for you to open it and approve. That page mints a fresh single-use link, so no link is printed. This runs the real consent, code exchange and callback.
+   - **Interactive** (`OPEN_CONNECT_SMOKE_INTERACTIVE=1`): the run serves open-connect's own connect routes on `127.0.0.1`, prints `http://localhost:<port>/start`, and waits up to 10 minutes (`FLOW_TTL_MS`) for you to open it and approve. That page mints a fresh single-use link, so no link is printed. It answers only when the request's Host is `localhost:<port>` or `127.0.0.1:<port>`, so a public tunnel or a rebound DNS name can't mint one; open it on the machine running the run. The run ends when the `/done` page finds an active credential saved since the run started, or with the error if the connect failed or `/start` couldn't make a link. This runs the real consent, code exchange and callback.
    - **Stored**: a credential an earlier run left in Postgres (see [Keep credentials between runs](#keep-credentials-between-runs)). It holds the latest rotated refresh token.
    - **From the environment**: the refresh token in `SMOKE_<PROVIDER>_REFRESH_TOKEN`, sealed into storage through open-connect's own encryption, already expired.
 2. **Force a refresh.** It marks the credential expired and calls `token()`, so open-connect's own refresh path runs: the catalog's token URL, client authentication and body format, response parsing, the credential lock, and the audit event.
-3. **Check what was stored**: the refresh was audited as allowed, the access token changed, a refresh token is still held, a rotated one was saved where the provider rotates, the expiry, and the scopes recorded from the provider's answer. It prints the scopes before and after.
+3. **Check what was stored**: the refresh was audited as allowed for this connection and principal during this call, the access token changed, a refresh token is still held, a rotated one was saved where the provider rotates, the expiry, and the scopes recorded from the provider's answer. It prints the scopes before and after. When the answer carries no scope, open-connect keeps the stored scopes; the run tells the two apart (it adds a marker scope before the refresh and removes it after), prints "answer had no scope; kept stored scopes", and skips the scope comparison, which would prove nothing.
 4. **Call `token()` for every tool again** (one tool per scope), without a refresh. This is the scope check reading the recorded scopes: a scope string parsed wrong fails here.
 5. **Make one read-only call** with the token, using the headers `token()` returned.
 
@@ -34,7 +34,7 @@ OPEN_CONNECT_SMOKE=1 pnpm smoke linear    # one provider (a file-name filter)
 | `OPEN_CONNECT_SMOKE` | `1` turns the suites on. Anything else skips them all |
 | `OPEN_CONNECT_SMOKE_INTERACTIVE` | `1` connects through the browser first instead of starting from a refresh token |
 | `OPEN_CONNECT_SMOKE_PORT` | the local port for interactive mode. Default 8765, an arbitrary free port; the redirect URI must match it |
-| `OPEN_CONNECT_SMOKE_BASE_URL` | the public connect URL when a provider won't take `http://localhost` (an https tunnel to the port above). Default `http://localhost:<port>/connect` |
+| `OPEN_CONNECT_SMOKE_BASE_URL` | the public connect URL when a provider won't take `http://localhost` (an https tunnel to the port above). Default `http://localhost:<port>/connect`. Still open `http://localhost:<port>/start` locally: `/start` refuses the tunnel's host |
 | `OPEN_CONNECT_TEST_DATABASE_URL` | use Postgres storage instead of memory |
 | `OPEN_CONNECT_SMOKE_KEY` | with the database URL: a fixed 32-byte base64 key (`openssl rand -base64 32`). Credentials then persist in schema `open_connect_smoke` |
 | `OPEN_CONNECT_SMOKE_RESEED` | `1` replaces a stored credential with the refresh token from the environment |
@@ -64,7 +64,7 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 
 **Scopes.** Default `openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile`: non-sensitive, so a Testing app needs no review. open-connect always adds `openid`, `access_type=offline` and `include_granted_scopes=true`.
 
-**Refresh token by hand.** Authorize at `https://accounts.google.com/o/oauth2/v2/auth` with `access_type=offline&prompt=consent`; exchange at `https://oauth2.googleapis.com/token`. In Testing, "authorizations by a test user will expire seven days from the time of consent", and the refresh token with them ([Manage app audience](https://support.google.com/cloud/answer/15549945)). Expect to reconnect weekly.
+**Refresh token by hand.** Authorize at `https://accounts.google.com/o/oauth2/v2/auth` with `access_type=offline&prompt=consent`; exchange at `https://oauth2.googleapis.com/token`. In Testing, a refresh token expires in 7 days "unless the only OAuth scopes requested are a subset of name, email address, and user profile" ([OAuth 2.0 overview, "Refresh token expiration"](https://developers.google.com/identity/protocols/oauth2)). The default scopes (`openid`, `userinfo.email`, `userinfo.profile`) are that subset, so the 7-day limit applies only when `SMOKE_GOOGLE_SCOPES` adds another scope; then expect to reconnect weekly.
 
 **Variables.** `SMOKE_GOOGLE_CLIENT_ID`, `SMOKE_GOOGLE_CLIENT_SECRET`, `SMOKE_GOOGLE_REFRESH_TOKEN`, optional `SMOKE_GOOGLE_SCOPES` and `SMOKE_GOOGLE_NARROW_SCOPES` (default `openid https://www.googleapis.com/auth/userinfo.email`).
 
@@ -72,7 +72,7 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 - Refresh: audited, new access token, refresh token kept (Google's refresh answer carries none), an expiry, and the recorded scopes contain every scope in `SMOKE_GOOGLE_SCOPES`.
 - Every tool gets a token from those scopes.
 - `GET https://openidconnect.googleapis.com/v1/userinfo` answers with a `sub`.
-- **Exact scope.** `GET https://oauth2.googleapis.com/tokeninfo` ([token types](https://docs.cloud.google.com/docs/authentication/token-types)) for the token handed to the `userinfo.email` tool: `azp` is your client, and it prints the scopes the token actually carries next to the one the tool declared.
+- **Exact scope.** `GET https://oauth2.googleapis.com/tokeninfo?access_token=…` ([token types](https://docs.cloud.google.com/docs/authentication/token-types)) for the token handed to the `userinfo.email` tool: `azp` is your client, and it prints the scopes the token actually carries next to the one the tool declared. The token goes in the URL because that is the only form Google documents for an access token: the OpenID Connect reference lists POST for tokeninfo, but only with an `id_token` and without saying where the parameter goes. The URL is never printed, and the token is redacted from every message.
 - **Narrowing on refresh (observation).** A second connection on the same client and grant adds `scope=<SMOKE_GOOGLE_NARROW_SCOPES>` to the refresh request through a catalog override (`refresh_params`), without changing open-connect. It prints whether Google refused that, what scope the answer reported, and what tokeninfo says the new token carries. Then it refreshes the main connection again and checks the full grant is intact. This case passes either way; read its output.
 
 ### What we know about exact-scope tokens on Google
@@ -93,9 +93,9 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 
 **Variables.** `SMOKE_LINEAR_CLIENT_ID`, `SMOKE_LINEAR_CLIENT_SECRET`, `SMOKE_LINEAR_REFRESH_TOKEN`, optional `SMOKE_LINEAR_SCOPES`.
 
-**Checks.** Refresh audited, new access token, refresh token rotated and saved, an expiry, the recorded scopes contain each granted scope; every tool gets a token; `POST https://api.linear.app/graphql` with `{ viewer { id } }` answers a viewer and no errors.
+**Checks.** Refresh audited, new access token, refresh token rotated and saved, an expiry, the recorded scopes contain each granted scope; every tool gets a token; `POST https://api.linear.app/graphql` with `{ viewer { id } }` answers a viewer and no errors (only their count is printed).
 
-**Likely bug to confirm.** Linear's docs show the token answer's `scope` as a space-separated string (`"read write"`), but the catalog's `scope_separator` for Linear is `,`, which open-connect also uses to split the answer. If Linear really answers that way, a grant of two or more scopes is recorded as one scope named `read write`, and every tool is refused `missing_scope`. With one scope it works. Run with `SMOKE_LINEAR_SCOPES="read write"`: the refresh check fails if it happens. Apps made before 1 December 2023 get `scope` as a list, which parses correctly.
+**Scope format.** Linear takes `scope` comma-separated in the authorize URL (the catalog's `scope_separator`), but its docs show the token answer's `scope` space-separated (`"read write"`), and "OAuth apps created prior to Dec 1, 2023 will instead return `scope` as an array of strings". open-connect reads an answer's `scope` the way RFC 6749 §3.3 defines it, splitting on whitespace and then on the catalog separator, and also takes a list of strings, so both forms record `read` and `write` (`packages/core/test/catalog.test.ts` pins this against the real catalog entry). Run with `SMOKE_LINEAR_SCOPES="read write"` to confirm against a real Linear app.
 
 ## Notion
 
@@ -142,4 +142,4 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 - The MCP providers (`linear-mcp`, `notion-mcp`), Slack's manifest sync and configuration token, GitHub Apps, Google service accounts, Snowflake, client credentials and API-key providers.
 - eve and the service: the suites call the library directly.
 - Two processes refreshing at once against a real provider.
-- Interactive mode was run only against the fake provider while building it, never against a real one.
+- Interactive mode is tested only against the fake provider (`testing/smoke/test/harness.test.ts`), never against a real one.

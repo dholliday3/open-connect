@@ -4,13 +4,15 @@ const MASK = "[redacted]";
 // Shorter values can't be credentials and would mask ordinary words.
 const MIN_SECRET_LENGTH = 8;
 
-/** The forms a secret can take in text: as is, URL-encoded, and base64 (a Basic header). */
+const formEncode = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
+
+/** The forms a secret can take in text: as is, URL-encoded, form-encoded and base64. */
 function forms(secret: string): string[] {
   return [
     ...new Set([
       secret,
       encodeURIComponent(secret),
-      new URLSearchParams({ v: secret }).toString().slice(2),
+      formEncode(secret),
       Buffer.from(secret).toString("base64"),
     ]),
   ];
@@ -29,6 +31,16 @@ export class Redactor {
       if (typeof value !== "string" || value.length < MIN_SECRET_LENGTH) continue;
       for (const form of forms(value)) if (form.length >= MIN_SECRET_LENGTH) this.#secrets.add(form);
     }
+  }
+
+  /**
+   * Registers a client's Basic header value as core's postTokenEndpoint builds it (RFC 6749 §2.3.1):
+   * base64 of the form-encoded id, a colon and the form-encoded secret. base64 of the secret alone
+   * doesn't appear inside it.
+   */
+  addBasic(clientId: string | undefined, clientSecret: string | undefined): void {
+    if (!clientId || !clientSecret || clientSecret.length < MIN_SECRET_LENGTH) return;
+    this.add(Buffer.from(`${formEncode(clientId)}:${formEncode(clientSecret)}`).toString("base64"));
   }
 
   /** The text with every registered secret masked. Longest first, so a secret inside another is masked whole. */

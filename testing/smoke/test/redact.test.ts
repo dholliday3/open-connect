@@ -19,6 +19,16 @@ describe("Redactor", () => {
     expect(out.match(/\[redacted\]/g)).toHaveLength(4);
   });
 
+  it("masks a client's Basic header as core builds it, form-encoding id and secret", () => {
+    const redactor = new Redactor();
+    redactor.add(SECRET);
+    redactor.addBasic("client id/é", SECRET);
+    // Core's encoding (provider-http.ts), checked independently: form-encode each part, then base64.
+    const form = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
+    const header = `Basic ${Buffer.from(`${form("client id/é")}:${form(SECRET)}`).toString("base64")}`;
+    expect(redactor.redact(header)).toBe("Basic [redacted]");
+  });
+
   it("refuses to print a line that still holds a secret, without quoting it", () => {
     const redactor = new Redactor();
     redactor.add(SECRET);

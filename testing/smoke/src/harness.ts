@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { type ServerType, serve } from "@hono/node-server";
 import {
+  type AuditEvent,
   type ConnectionDefinition,
   FLOW_TTL_MS,
   type Grants,
@@ -9,6 +10,7 @@ import {
   openConnect,
   PROVIDER_TIMEOUT_MS,
   type Principal,
+  principalKey,
   type Storage,
   type TokenResult,
   type ToolDefinition,
@@ -87,6 +89,8 @@ export interface Smoke {
   redactor: Redactor;
   /** Where the connect routes live; register `${baseUrl}/callback` with the provider for interactive mode. */
   baseUrl: string;
+  /** The local port the interactive server listens on. */
+  port: number;
   close(): Promise<void>;
 }
 
@@ -96,44 +100,55 @@ export async function startSmoke(input: {
   grants?: Grants;
   /** Keep credentials in the shared schema between runs. Default: when the database URL and key are set. */
   persist?: boolean;
+  /** The interactive server's port. Default OPEN_CONNECT_SMOKE_PORT, else 8765. */
+  port?: number;
 }): Promise<Smoke> {
   const redactor = new Redactor();
-  for (const def of Object.values(input.connections)) redactor.add(def.clientSecret);
+  for (const def of Object.values(input.connections)) {
+    redactor.add(def.clientSecret);
+    redactor.addBasic(def.clientId, def.clientSecret);
+  }
   const persist = (input.persist ?? true) && PERSISTENT;
   const key = (persist ? env.OPEN_CONNECT_SMOKE_KEY : undefined) ?? randomBytes(32).toString("base64");
   redactor.add(key);
   let storage: Storage = memoryStorage();
   let pool: pg.Pool | undefined;
   let dropSchema: string | undefined;
-  if (DATABASE_URL) {
-    pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4 });
-    const schema = persist ? PERSISTENT_SCHEMA : `oc_smoke_${randomBytes(6).toString("hex")}`;
-    if (!persist) dropSchema = schema;
-    await migrate(pool, { schema });
-    storage = postgresStorage(pool, { schema });
-  }
-  const port = Number(env.OPEN_CONNECT_SMOKE_PORT ?? DEFAULT_PORT);
-  const baseUrl = (env.OPEN_CONNECT_SMOKE_BASE_URL ?? `http://localhost:${port}/connect`).replace(/\/+$/, "");
-  const connect = openConnect({
-    storage,
-    encryptionKeys: { current: "smoke", keys: { smoke: key } },
-    baseUrl,
-    // The interactive server listens on loopback only, and each link is opened by the person running it.
-    allowBearerLinks: true,
-    connections: input.connections,
-    tools: input.tools,
-    grants: input.grants ?? { smoke: ["user:smoke", "app:app"] },
-  });
-  return {
-    connect,
-    storage,
-    redactor,
-    baseUrl,
-    async close() {
+  async function release(): Promise<void> {
+    try {
       if (pool && dropSchema) await pool.query(`DROP SCHEMA IF EXISTS "${dropSchema}" CASCADE`);
+    } finally {
       await pool?.end();
-    },
-  };
+    }
+  }
+  try {
+    if (DATABASE_URL) {
+      pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4 });
+      const schema = persist ? PERSISTENT_SCHEMA : `oc_smoke_${randomBytes(6).toString("hex")}`;
+      if (!persist) dropSchema = schema;
+      await migrate(pool, { schema });
+      storage = postgresStorage(pool, { schema });
+    }
+    const port = input.port ?? Number(env.OPEN_CONNECT_SMOKE_PORT ?? DEFAULT_PORT);
+    const baseUrl = (env.OPEN_CONNECT_SMOKE_BASE_URL ?? `http://localhost:${port}/connect`).replace(
+      /\/+$/,
+      "",
+    );
+    const connect = openConnect({
+      storage,
+      encryptionKeys: { current: "smoke", keys: { smoke: key } },
+      baseUrl,
+      // The interactive server listens on loopback only, and each link is opened by the person running it.
+      allowBearerLinks: true,
+      connections: input.connections,
+      tools: input.tools,
+      grants: input.grants ?? { smoke: ["user:smoke", "app:app"] },
+    });
+    return { connect, storage, redactor, baseUrl, port, close: release };
+  } catch (error) {
+    await release().catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Adds every secret a stored credential holds to the redactor. */
@@ -217,12 +232,34 @@ export interface Refreshed {
   result: TokenResult;
   scopesBefore: string[];
   scopesAfter: string[];
-  /** A refresh was audited as allowed for this connection. */
+  /** The refresh answer carried scopes; false means open-connect kept the stored ones. */
+  answerHadScopes: boolean;
+  /** A refresh was audited as allowed for this connection and principal during this call. */
   refreshAudited: boolean;
   accessTokenChanged: boolean;
   hasRefreshToken: boolean;
   refreshTokenRotated: boolean;
   expiresAt: number | null;
+}
+
+// Added to the stored scopes before a refresh: it survives only when the answer carries no scope.
+const SCOPE_SENTINEL = "open-connect-smoke:no-scope-in-answer";
+
+/** True when the events hold an allowed refresh of this connection for this principal at or after `since`. */
+export function refreshAuditedSince(
+  events: AuditEvent[],
+  input: { connection: string; principal: Principal; since: number },
+): boolean {
+  const key = principalKey(input.principal);
+  return events.some(
+    (event) =>
+      event.action === "refresh" &&
+      event.decision === "allowed" &&
+      event.connection === input.connection &&
+      event.principal !== undefined &&
+      principalKey(event.principal) === key &&
+      event.at >= input.since,
+  );
 }
 
 /** Marks the credential expired, then asks token() for a tool, so open-connect's own refresh runs. */
@@ -235,8 +272,26 @@ export async function forceRefresh(
   if (!before) throw new Error(`No stored ${connection} credential to refresh.`);
   const beforeSecret = smoke.connect.engine.openSecret(before);
   smoke.redactor.add(beforeSecret.accessToken, beforeSecret.refreshToken);
-  await smoke.storage.saveCredential({ ...before, expiresAt: Date.now() - 1 });
-  const result = await token(smoke, input);
+  const since = Date.now();
+  await smoke.storage.saveCredential({
+    ...before,
+    scopes: [...before.scopes, SCOPE_SENTINEL],
+    expiresAt: since - 1,
+  });
+  let result: TokenResult;
+  let answerHadScopes = false;
+  try {
+    result = await token(smoke, input);
+  } finally {
+    const current = await smoke.storage.getCredential(connection, principal);
+    answerHadScopes = current !== null && !current.scopes.includes(SCOPE_SENTINEL);
+    if (current && !answerHadScopes) {
+      await smoke.storage.saveCredential({
+        ...current,
+        scopes: current.scopes.filter((scope) => scope !== SCOPE_SENTINEL),
+      });
+    }
+  }
   const after = await smoke.storage.getCredential(connection, principal);
   if (!after) throw new Error(`The ${connection} credential disappeared during the refresh.`);
   const afterSecret = smoke.connect.engine.openSecret(after);
@@ -246,10 +301,8 @@ export async function forceRefresh(
     result,
     scopesBefore: before.scopes,
     scopesAfter: after.scopes,
-    refreshAudited: audit.some(
-      (event) =>
-        event.action === "refresh" && event.decision === "allowed" && event.connection === connection,
-    ),
+    answerHadScopes,
+    refreshAudited: refreshAuditedSince(audit, { connection, principal, since }),
     accessTokenChanged: afterSecret.accessToken !== beforeSecret.accessToken,
     hasRefreshToken: Boolean(afterSecret.refreshToken),
     refreshTokenRotated:
@@ -311,37 +364,67 @@ function escapeHtml(value: string): string {
 
 /**
  * Serves open-connect's connect routes on loopback, prints a local start URL (it mints a fresh
- * single-use link when opened, so no link is ever printed), and waits for the provider's callback.
+ * single-use link when opened, so no link is ever printed), and waits until a credential is saved.
  */
-async function interactiveConnect(smoke: Smoke, connection: string, principal: Principal): Promise<void> {
+export async function interactiveConnect(
+  smoke: Smoke,
+  connection: string,
+  principal: Principal,
+  options: { timeoutMs?: number } = {},
+): Promise<void> {
   const base = new URL(smoke.baseUrl);
-  const port = Number(env.OPEN_CONNECT_SMOKE_PORT ?? DEFAULT_PORT);
+  const port = smoke.port;
+  const startUrl = `http://localhost:${port}/start`;
+  // Only the person at this machine may mint a link: not a tunnel, and not a rebound DNS name.
+  const localHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
+  const startedAt = Date.now();
   let finish: (outcome: { error?: string }) => void = () => {};
   const finished = new Promise<{ error?: string }>((resolve) => {
     finish = resolve;
   });
+  const page = (status: number, note: string) =>
+    new Response(`<!doctype html><p>${escapeHtml(note)}</p>`, {
+      status,
+      headers: { "content-type": "text/html" },
+    });
+  const saved = async () => {
+    const row = await smoke.storage.getCredential(connection, principal);
+    return row?.status === "active" && row.updatedAt >= startedAt;
+  };
   const server: ServerType = serve({
     hostname: "127.0.0.1",
     port,
     fetch: async (request) => {
       const path = new URL(request.url).pathname;
       if (path === "/start") {
-        const link = await smoke.connect.connectUrl({
-          connection,
-          principal,
-          returnTo: `${base.origin}/done`,
-        });
-        return new Response(null, {
-          status: 303,
-          headers: { location: link, "referrer-policy": "no-referrer" },
-        });
+        if (!localHosts.has(request.headers.get("host") ?? "")) {
+          return page(403, `Open ${startUrl} on the machine running the smoke tests.`);
+        }
+        try {
+          const link = await smoke.connect.connectUrl({
+            connection,
+            principal,
+            returnTo: `${base.origin}/done`,
+          });
+          return new Response(null, {
+            status: 303,
+            headers: { location: link, "referrer-policy": "no-referrer" },
+          });
+        } catch (error) {
+          const message = smoke.redactor.safeError(error, "/start").message;
+          finish({ error: message });
+          return page(500, `Couldn't start: ${message}`);
+        }
       }
       if (path === "/done") {
-        const query = new URL(request.url).searchParams;
-        const error = query.get("connect_error") ?? undefined;
-        finish(error ? { error } : {});
-        const note = error ? `Couldn't connect: ${escapeHtml(error)}.` : "Connected. You can close this tab.";
-        return new Response(`<!doctype html><p>${note}</p>`, { headers: { "content-type": "text/html" } });
+        const error = new URL(request.url).searchParams.get("connect_error");
+        if (error) {
+          finish({ error });
+          return page(200, `Couldn't connect: ${error}.`);
+        }
+        if (!(await saved())) return page(409, `No ${connection} credential was saved. Open ${startUrl}.`);
+        finish({});
+        return page(200, "Connected. You can close this tab.");
       }
       if (path === base.pathname || path.startsWith(`${base.pathname}/`))
         return smoke.connect.handler(request);
@@ -352,12 +435,13 @@ async function interactiveConnect(smoke: Smoke, connection: string, principal: P
     smoke.redactor.say(
       `[${connection}] Register this redirect URI with the provider: ${smoke.connect.engine.callbackUrl}`,
     );
+    const waitMs = options.timeoutMs ?? FLOW_TTL_MS;
     smoke.redactor.say(
-      `[${connection}] Open ${base.origin}/start in a browser and approve. Waiting up to ${FLOW_TTL_MS / 60_000} minutes.`,
+      `[${connection}] Open ${startUrl} in a browser on this machine and approve. Waiting up to ${Math.round(waitMs / 1000)} s.`,
     );
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<{ error: string }>((resolve) => {
-      timer = setTimeout(() => resolve({ error: "timed out waiting for the callback" }), FLOW_TTL_MS);
+      timer = setTimeout(() => resolve({ error: "timed out waiting for the callback" }), waitMs);
     });
     const outcome = await Promise.race([finished, timeout]);
     clearTimeout(timer);

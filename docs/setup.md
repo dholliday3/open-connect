@@ -465,7 +465,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 **Live smoke tests.** [smoke-tests.md](smoke-tests.md) runs open-connect's refresh path and one read-only call against real Google, Linear, Notion, Slack and HubSpot accounts, when you give it credentials (`OPEN_CONNECT_SMOKE=1 pnpm smoke`). It covers the refresh and scope items below for those five, and an optional browser connect. It has not been run against a real provider yet.
 
 **Linear OAuth and eve** (PLAN.md M6 manual check)
-- A real Linear OAuth app accepts the callback URL, the `read` and `write` scope names, and PKCE.
+- A real Linear OAuth app accepts the callback URL and the `read` and `write` scope names. Linear supports PKCE, but open-connect doesn't send it for Linear: the pinned catalog's `linear` entry sets `disable_pkce: true`.
 - Whether Linear's token response reports the granted `scope`. If a provider doesn't, open-connect records the scopes it asked for, so the scope check trusts the consent.
 - Whether a refresh token comes back and refresh works. An expired credential with no refresh token drops out of `listTools()`.
 - Whether `mcp.linear.app` accepts an access token from your own Linear OAuth app (the `linear` provider), or needs one registered through `linear-mcp`.
