@@ -5,12 +5,14 @@ import {
   type ConnectorInput,
   type ConnectorPolicy,
   type ConnectSessionInput,
+  type McpProbe,
   OpenConnectError,
   type Principal,
   principalKey,
   Refusal,
   type RefusalCode,
   type RefusalDetails,
+  type RemoteToolList,
   type TokenRequest,
   type TokenResult,
 } from "@open-connect/core";
@@ -340,6 +342,60 @@ export function createClient(options: ClientOptions) {
         const body = await call("POST", "/v1/connectors/available", { principal }, callOptions);
         if (!isObject(body) || !Array.isArray(body.connectors)) throw shapeError("a connector list");
         return body.connectors as AvailableConnector[];
+      },
+      /**
+       * What an MCP server's sign-in needs, for an admin filling in a connector: whether it asks for
+       * auth, its authorization server, whether it takes dynamic client registration, and a
+       * suggested connector shape. Stores nothing. Refused (not_granted) unless the actor is an
+       * admin, or allowUserConnectors is on and the probe is for a personal connector.
+       */
+      async probe(
+        url: string,
+        actor: Principal,
+        probeOptions: { ownerScope?: "org" | "user" } & CallOptions = {},
+      ): Promise<McpProbe> {
+        const { ownerScope, ...callOptions } = probeOptions;
+        const body = await call(
+          "POST",
+          "/v1/connectors/probe",
+          { url, actor, ...(ownerScope !== undefined ? { ownerScope } : {}) },
+          callOptions,
+        );
+        if (
+          !isObject(body) ||
+          typeof body.authRequired !== "boolean" ||
+          !Array.isArray(body.authorizationServers) ||
+          !isObject(body.suggestion)
+        ) {
+          throw shapeError("a probe result");
+        }
+        return body as unknown as McpProbe;
+      },
+      /**
+       * The tools the connector's server offers (MCP tools/list, or an OpenAPI spec's operations),
+       * each marked usable and allowed by the tool filter. The token stays in the service. Refused
+       * (not_granted) unless the principal may use the connector, the same as for none of that name.
+       */
+      async tools(
+        slug: string,
+        principal: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<RemoteToolList> {
+        const body = await call(
+          "POST",
+          `/v1/connectors/${encodeURIComponent(slug)}/tools`,
+          { principal },
+          callOptions,
+        );
+        if (
+          !isObject(body) ||
+          typeof body.slug !== "string" ||
+          !Array.isArray(body.tools) ||
+          typeof body.truncated !== "boolean"
+        ) {
+          throw shapeError("a remote tool list");
+        }
+        return body as unknown as RemoteToolList;
       },
       /**
        * The approval and DM-only rules to enforce for one remote tool. Refused (not_granted) unless

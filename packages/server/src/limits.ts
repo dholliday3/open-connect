@@ -31,7 +31,8 @@ const REVISION_MAX = Number.MAX_SAFE_INTEGER;
 
 /**
  * The largest legitimate /v1 body, in bytes: every field of /v1/token, /v1/connect-url,
- * /v1/tools/list and /v1/connectors/available at its largest, as @open-connect/client sends it
+ * /v1/tools/list, /v1/connectors/available, /v1/connectors/probe and /v1/connectors/:slug/tools at
+ * its largest, as @open-connect/client sends it
  * (compact JSON). A self-serve connector can be any slug and hold any scopes within
  * CONNECTOR_LIMITS, so those bound its connection, tool and scopes.
  */
@@ -58,6 +59,10 @@ export function jsonBodyLimit(
     connection: longest([...connections, "x".repeat(CONNECTOR_SLUG_MAX)]),
     // An ASCII control character becomes a six-byte \u escape in JSON, the most an ASCII character grows.
     principal: { type: "agent", id: "\u0001".repeat(PRINCIPAL_ID_MAX) },
+    // The probe's: its actor, the URL (any string may arrive) and ownerScope.
+    actor: { type: "agent", id: "\u0001".repeat(PRINCIPAL_ID_MAX) },
+    url: "\u0001".repeat(CONNECTOR_LIMITS.url),
+    ownerScope: "user",
     tool: longest([...Object.keys(config.tools ?? {}), "x".repeat(CONNECTOR_SLUG_MAX)]),
     // Any string may arrive as remoteTool (only the filter's names pass), so count control characters.
     remoteTool: "\u0001".repeat(CONNECTOR_LIMITS.toolName),

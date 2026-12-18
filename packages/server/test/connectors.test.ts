@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createClient, type OpenConnectClient } from "@open-connect/client";
 import {
+  CONNECTOR_LIMITS,
   type ConnectorInput,
   largestConnectorInput,
   memoryStorage,
@@ -191,16 +192,21 @@ describe("connectors through the service and the client", () => {
       notes({ toolFilter: { block: ["delete"] }, approval: { default: "once" } }),
       root,
     );
-    expect(await web.connectors.available(alice)).toEqual([
-      {
-        slug: "notes",
-        name: "Notes",
-        protocol: "mcp",
-        authMode: "user",
-        status: "not_connected",
-        canConnect: true,
-      },
-    ]);
+    const [listed] = await web.connectors.available(alice);
+    expect(listed).toMatchObject({
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      authMode: "user",
+      status: "not_connected",
+      canConnect: true,
+      ownerScope: "org",
+      url: mcp.serverUrl,
+      toolFilter: { block: ["delete"] },
+      approval: { default: "once" },
+      dmOnly: true,
+    });
+    expect(listed!.credential).toBeUndefined();
     await connectAlice();
     expect((await web.connectors.available(alice))[0]!.status).toBe("connected");
     const token = await web.token({
@@ -217,6 +223,18 @@ describe("connectors through the service and the client", () => {
         )
       ).code,
     ).toBe("not_granted");
+    // toolFilterEnforced is library-only: the service never forwards it, so naming no tool is refused.
+    const unnamed = await raw("/v1/token", {
+      method: "POST",
+      body: JSON.stringify({
+        connection: "notes",
+        principal: alice,
+        tool: "notes",
+        toolFilterEnforced: true,
+      }),
+    });
+    expect(unnamed.status).toBe(403);
+    expect(await unnamed.text()).not.toMatch(/mcp_at/);
     expect(await web.listTools(alice)).toEqual(["notes"]);
     expect(await web.connectors.policy("notes", alice, "search")).toEqual({
       approval: "once",
@@ -250,6 +268,106 @@ describe("connectors through the service and the client", () => {
 
     expect(await web.connectors.delete("notes", root)).toEqual({ deleted: true, credentialsDeleted: 1 });
     expect(await service.connect.connections.list({ connection: "notes" })).toEqual([]);
+  });
+
+  it("refuses the probe and tool routes without their caller flag, and audits it", async () => {
+    const probe = await refusal(bot.connectors.probe(mcp.serverUrl, root));
+    expect(probe.message).toMatch(/manageConnectors/);
+    const tools = await refusal(bot.connectors.tools("notes", alice));
+    expect(tools.message).toMatch(/Set connectors/);
+    const audit = await service.connect.audit.list({ limit: 2 });
+    expect(audit.map((e) => [e.action, e.decision, e.caller])).toEqual([
+      ["list_remote_tools", "refused", "bot"],
+      ["connector_probe", "refused", "bot"],
+    ]);
+  });
+
+  it("refuses a probe from a non-admin for an org connector, and bad bodies, before fetching anything", async () => {
+    const before = mcp.calls.unauthenticated;
+    expect((await refusal(web.connectors.probe(mcp.serverUrl, bob, { ownerScope: "org" }))).code).toBe(
+      "not_granted",
+    );
+    // bob may probe for a personal connector, which never reaches a private address.
+    const personal = await failure(web.connectors.probe(mcp.serverUrl, bob));
+    expect(personal).toBeInstanceOf(OpenConnectError);
+    expect((personal as OpenConnectError).code).toBe("bad_request");
+    const post = (body: unknown) =>
+      raw("/v1/connectors/probe", { method: "POST", body: JSON.stringify(body) });
+    expect((await post({ url: mcp.serverUrl })).status).toBe(400);
+    expect((await post({ url: mcp.serverUrl, actor: root, ownerScope: "team" })).status).toBe(400);
+    expect((await post({ url: "not a url", actor: root })).status).toBe(400);
+    expect((await post({ url: 7, actor: root })).status).toBe(400);
+    // The largest probe body is within the route's bound: refused for what it says, not its size.
+    const largest = await post({
+      url: "\u0001".repeat(CONNECTOR_LIMITS.url),
+      actor: { type: "agent", id: "\u0001".repeat(255) },
+      ownerScope: "user",
+    });
+    expect(largest.status).not.toBe(413);
+    expect(mcp.calls.unauthenticated).toBe(before);
+  });
+
+  it("probes an MCP server for an admin and stores nothing", async () => {
+    const result = await web.connectors.probe(mcp.serverUrl, root);
+    expect(result).toMatchObject({
+      url: mcp.serverUrl,
+      authRequired: true,
+      authorizationServers: [mcp.url],
+      dynamicRegistration: true,
+      suggestion: { kind: "dcr" },
+    });
+    expect(await service.connect.engine.storage.listDefinitions()).toEqual([]);
+    const [event] = await service.connect.audit.list({ limit: 1 });
+    expect(event).toMatchObject({
+      action: "connector_probe",
+      decision: "allowed",
+      principal: root,
+      caller: "web",
+    });
+  });
+
+  it("lists a connector's remote tools for someone who may use it, and disconnects one person", async () => {
+    mcp.quirks.tools = [
+      { name: "search", description: "Search notes", annotations: { readOnlyHint: true } },
+      { name: "delete", description: "Delete a note" },
+      { name: "bad name", description: "Not a tool name" },
+    ];
+    try {
+      await web.connectors.save(notes({ slug: "listed", toolFilter: { block: ["delete"] } }), root);
+      const carol: Principal = { type: "user", id: "carol" };
+      const refused = [
+        await refusal(web.connectors.tools("listed", carol)),
+        await refusal(web.connectors.tools("missing", alice)),
+      ];
+      expect(refused.map((r) => [r.code, r.message])).toEqual([
+        ["not_granted", refused[1]!.message],
+        ["not_granted", refused[1]!.message],
+      ]);
+      expect((await raw("/v1/connectors/listed/tools", { method: "POST", body: "{}" })).status).toBe(400);
+      // Not connected: the refusal says so, with no token.
+      expect((await refusal(web.connectors.tools("listed", alice))).code).toBe("not_connected");
+      await connectAlice("listed");
+      const list = await web.connectors.tools("listed", alice);
+      expect(list).toMatchObject({ slug: "listed", protocol: "mcp", truncated: false });
+      expect(list.tools.map((t) => [t.name, t.usable, t.allowed])).toEqual([
+        ["search", true, true],
+        ["delete", true, false],
+        ["bad name", false, false],
+      ]);
+      expect(JSON.stringify(list)).not.toMatch(/mcp_at|mcp_rt/);
+
+      // The settings page: alice's own status, then her disconnect, which leaves bob's alone.
+      const [mine] = await web.connectors.available(alice);
+      expect(mine).toMatchObject({ slug: "listed", status: "connected" });
+      expect(mine!.credential).toMatchObject({ refreshedAt: null });
+      expect(await web.connections.revoke("listed", alice)).toMatchObject({ deleted: true });
+      expect((await web.connectors.available(alice))[0]).toMatchObject({ status: "not_connected" });
+      expect((await web.connectors.available(alice))[0]!.credential).toBeUndefined();
+      expect((await refusal(web.connectors.tools("listed", alice))).code).toBe("not_connected");
+    } finally {
+      mcp.quirks.tools = [];
+      await web.connectors.delete("listed", root);
+    }
   });
 
   it("lets a person manage, and read, only their own personal connector", async () => {
