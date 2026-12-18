@@ -159,12 +159,17 @@ export const TOOLS: OwnedCatalog = {
       authorization_url: "https://www.canva.com/api/oauth/authorize",
       token_url: "https://api.canva.com/rest/v1/oauth/token",
       token_request_auth_method: "basic",
+      // A form body with token, Basic client auth ("recommended") or client_id and client_secret in the body.
+      revoke_url: "https://api.canva.com/rest/v1/oauth/revoke",
       scope_separator: " ",
       proxy: { base_url: "https://api.canva.com" },
     },
-    source: ["https://www.canva.dev/docs/connect/authentication/"],
+    source: [
+      "https://www.canva.dev/docs/connect/authentication/",
+      "https://www.canva.dev/docs/connect/api-reference/authentication/revoke-token/",
+    ],
     verified: true,
-    note: "Canva Connect requires PKCE. The API base is the token endpoint's /rest/v1 root. Revocation is a separate reference page not read here. API paths are under /rest/v1.",
+    note: "Canva Connect requires PKCE. The API base is the token endpoint's /rest/v1 root. API paths are under /rest/v1. The revoke page lists token, not token_type_hint, which open-connect also sends (RFC 7009 §2.1 lets a server ignore it).",
   },
   aircall: {
     spec: {

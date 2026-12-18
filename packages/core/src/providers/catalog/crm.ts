@@ -161,6 +161,8 @@ export const CRM: OwnedCatalog = {
       authorization_url: "https://oauth.pipedrive.com/oauth/authorize",
       token_url: "https://oauth.pipedrive.com/oauth/token",
       token_request_auth_method: "basic",
+      // RFC 7009: a form body with token and token_type_hint, Basic client auth (app-uninstallation page).
+      revoke_url: "https://oauth.pipedrive.com/oauth/revoke",
       // "The base URL path, including the company_domain, where the requests can be sent to."
       token_response_metadata: ["api_domain"],
       proxy: { base_url: "${connectionConfig.api_domain}/api" },
@@ -175,9 +177,12 @@ export const CRM: OwnedCatalog = {
         },
       },
     },
-    source: ["https://pipedrive.readme.io/docs/marketplace-oauth-authorization"],
+    source: [
+      "https://pipedrive.readme.io/docs/marketplace-oauth-authorization",
+      "https://pipedrive.readme.io/docs/app-uninstallation",
+    ],
     verified: true,
-    note: "No revoke_url on the page read. The API base URL is the token response's api_domain plus /api (paths under /v1 or /v2), filled per credential.",
+    note: "Revoking the refresh token marks the app uninstalled for that user. The API base URL is the token response's api_domain plus /api (paths under /v1 or /v2), filled per credential.",
   },
   zoho: zoho("Zoho", ["https://www.zoho.com/crm/developer/docs/api/v8/multi-dc.html"]),
   "zoho-crm": zoho("Zoho CRM", [
