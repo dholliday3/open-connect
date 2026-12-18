@@ -1,5 +1,5 @@
 import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed } from "./connectors.js";
-import type { AccessResult, Engine } from "./engine.js";
+import type { AccessResult, ConnectSessionInput, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
 import type { CredentialRow } from "./storage.js";
@@ -418,5 +418,44 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     return usable ? "connected" : "reconsent_required";
   }
 
-  return { token, listTools, holdsStatic, mayUse, asRefusal, holders, credentialStatus, validPrincipal };
+  /**
+   * A connect link. For a self-serve connector, only for a principal that may use it (never for
+   * someone else's personal connector, or one not granted to it), or for an org app connector's
+   * shared credential, which the app principal holds for everyone granted it.
+   */
+  async function connectUrl(input: ConnectSessionInput): Promise<string> {
+    await engine.ensureDefinitions();
+    const connection = input?.connection;
+    const loaded =
+      typeof connection === "string" && !engine.isStatic(connection)
+        ? engine.connectors().get(connection)
+        : undefined;
+    if (loaded) {
+      const principal = input.principal;
+      const shared =
+        loaded.def.authMode === "app" &&
+        loaded.def.ownerScope === "org" &&
+        principal?.type === "app" &&
+        principal.id === APP_PRINCIPAL.id;
+      if (!shared && (!validPrincipal(principal) || !mayUse(await holders(principal), loaded.def.slug))) {
+        throw new Refusal(
+          "not_granted",
+          "This principal may not use this connector, so it gets no link to connect it.",
+        );
+      }
+    }
+    return engine.connectUrl(input);
+  }
+
+  return {
+    token,
+    listTools,
+    holdsStatic,
+    mayUse,
+    asRefusal,
+    holders,
+    credentialStatus,
+    validPrincipal,
+    connectUrl,
+  };
 }

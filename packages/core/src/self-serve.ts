@@ -333,17 +333,30 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   /**
-   * What the caller must enforce for one remote tool of a connector: approval and DM-only. Null for
-   * a name that isn't an active connector. open-connect never runs tools, so it can't enforce these.
+   * What the caller must enforce for one remote tool of a connector: approval and DM-only. Refused
+   * (not_granted) unless the principal may use the connector, with the same answer whether or not
+   * one of that name exists. open-connect never runs tools, so it can't enforce these.
    */
-  async function connectorPolicy(slug: string, remoteTool?: string): Promise<ConnectorPolicy | null> {
+  async function connectorPolicy(
+    slug: string,
+    principal: Principal,
+    remoteTool?: string,
+  ): Promise<ConnectorPolicy> {
     if (remoteTool !== undefined && typeof remoteTool !== "string") {
       throw new OpenConnectError("bad_request", "remoteTool must be a string.");
     }
-    await engine.ensureDefinitions();
-    const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
-    if (!loaded || loaded.problem !== undefined) return null;
-    return policyFor(loaded.def, remoteTool);
+    try {
+      checkActor(principal);
+      await engine.ensureDefinitions();
+      const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
+      if (loaded && loaded.problem === undefined && checks.mayUse(await checks.holders(principal), slug)) {
+        return policyFor(loaded.def, remoteTool);
+      }
+    } catch (error) {
+      if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
+      throw checks.asRefusal(error);
+    }
+    throw new Refusal("not_granted", `This ${principal.type} may not use a connector of that name.`);
   }
 
   return {

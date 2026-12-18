@@ -60,7 +60,7 @@ export function openConnect(options: OpenConnectOptions) {
     /** The approval and DM-only rules the caller enforces for a connector's remote tool. */
     connectorPolicy: selfServe.connectorPolicy,
     /** A single-use link that starts connecting this principal to a connection. */
-    connectUrl: (input: ConnectSessionInput): Promise<string> => engine.connectUrl(input),
+    connectUrl: (input: ConnectSessionInput): Promise<string> => checks.connectUrl(input),
     connections: {
       async list(filter: { principal?: Principal; connection?: string } = {}): Promise<ConnectionInfo[]> {
         await engine.ensureDefinitions();

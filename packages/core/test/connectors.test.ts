@@ -373,6 +373,27 @@ describe("self-serve connectors: refusals", () => {
     expect((await s.storage.getDefinition("bobs"))!.owner).toEqual(bob);
   });
 
+  it("makes no connect link for a connector the principal can't use", async () => {
+    const s = setup({ allowUserConnectors: true });
+    const base = {
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    } as const;
+    await s.connect.admin.saveConnector({ ...base, slug: "org", allowedGroups: ["support"] }, root);
+    await s.connect.admin.saveConnector({ ...base, slug: "bobs", ownerScope: "user", owner: bob }, bob);
+    for (const [connection, principal] of [
+      ["bobs", alice],
+      ["org", carol],
+    ] as const) {
+      expect((await refusal(s.connect.connectUrl({ connection, principal }))).code).toBe("not_granted");
+    }
+    expect(await s.connect.connectUrl({ connection: "org", principal: alice })).toContain("/org?session=");
+    expect(await s.connect.connectUrl({ connection: "bobs", principal: bob })).toContain("/bobs?session=");
+    expect(await s.storage.listCredentials({})).toEqual([]);
+  });
+
   it("refuses a personal create that raced an admin's create of the same slug, leaving the admin's", async () => {
     const storage = memoryStorage();
     const s = setup({ allowUserConnectors: true, storage });
@@ -758,7 +779,7 @@ describe("self-serve connectors: refusals", () => {
       await s.connect.admin.listConnectors(),
       await s.connect.admin.getConnector("notes"),
       await s.connect.listAvailableConnectors(alice),
-      await s.connect.connectorPolicy("notes"),
+      await s.connect.connectorPolicy("notes", alice),
       await s.storage.listAudit({}),
       logged.map((e) => (e instanceof Error ? `${e.message} ${e.stack}` : String(e))),
     ]);
@@ -1045,9 +1066,10 @@ describe("self-serve connectors: in use", () => {
       protocol: "mcp",
       url: "https://mcp.example.com/mcp",
       authMode: "user",
+      allowedGroups: ["support"],
     };
     await s.connect.admin.saveConnector(base, root);
-    expect(await s.connect.connectorPolicy("notes")).toEqual({
+    expect(await s.connect.connectorPolicy("notes", alice)).toEqual({
       approval: "always",
       dmOnly: true,
       allowed: true,
@@ -1056,22 +1078,27 @@ describe("self-serve connectors: in use", () => {
       {
         ...base,
         authMode: "app",
+        allowedGroups: ["support"],
         approval: { default: "once", perTool: { search: "never" } },
         toolFilter: { block: ["delete"] },
       },
       root,
     );
-    expect(await s.connect.connectorPolicy("notes", "search")).toEqual({
+    expect(await s.connect.connectorPolicy("notes", alice, "search")).toEqual({
       approval: "never",
       dmOnly: false,
       allowed: true,
     });
-    expect(await s.connect.connectorPolicy("notes", "delete")).toEqual({
+    expect(await s.connect.connectorPolicy("notes", alice, "delete")).toEqual({
       approval: "once",
       dmOnly: false,
       allowed: false,
     });
-    expect(await s.connect.connectorPolicy("missing")).toBeNull();
+    // No policy for a principal that can't use the connector, told apart from none of that name.
+    const unusable = await refusal(s.connect.connectorPolicy("notes", carol));
+    const missing = await refusal(s.connect.connectorPolicy("missing", alice));
+    expect([unusable.code, missing.code]).toEqual(["not_granted", "not_granted"]);
+    expect(unusable.message).toBe(missing.message);
   });
 
   it("sees another process's change after the refresh interval, and not before", async () => {

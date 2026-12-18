@@ -150,6 +150,9 @@ describe("connectors through the service and the client", () => {
     const listed = await web.connectors.list(root);
     expect(listed.revision).toBe(saved.revision);
     expect(await web.connectors.get("missing", root)).toBeNull();
+    expect(await (await raw("/v1/connectors/missing?actor=user:root")).json()).toMatchObject({
+      error: "connector_not_found",
+    });
     const bodies = [
       JSON.stringify([saved, got, listed]),
       await (await raw("/v1/connectors?actor=user:root")).text(),
@@ -215,13 +218,18 @@ describe("connectors through the service and the client", () => {
       ).code,
     ).toBe("not_granted");
     expect(await web.listTools(alice)).toEqual(["notes"]);
-    expect(await web.connectors.policy("notes", "search")).toEqual({
+    expect(await web.connectors.policy("notes", alice, "search")).toEqual({
       approval: "once",
       dmOnly: true,
       allowed: true,
     });
-    expect(await web.connectors.policy("notes", "delete")).toMatchObject({ allowed: false });
-    expect(await web.connectors.policy("missing")).toBeNull();
+    expect(await web.connectors.policy("notes", alice, "delete")).toMatchObject({ allowed: false });
+    // carol isn't in support: no policy for her, the same answer as for a connector that doesn't exist.
+    const carol: Principal = { type: "user", id: "carol" };
+    const unusable = await refusal(web.connectors.policy("notes", carol));
+    const missing = await refusal(web.connectors.policy("missing", alice));
+    expect([unusable.code, missing.code]).toEqual(["not_granted", "not_granted"]);
+    expect((await raw("/v1/connectors/notes/policy")).status).toBe(400);
     expect((await web.connections.list({ principal: alice })).map((c) => c.connection)).toEqual(["notes"]);
 
     // The bot's token names no connectors: it gets none of this.
@@ -235,7 +243,7 @@ describe("connectors through the service and the client", () => {
     expect(await bot.listTools(alice)).toEqual([]);
     expect(await bot.connections.list({ principal: alice })).toEqual([]);
     expect((await refusal(bot.connectors.available(alice))).code).toBe("not_granted");
-    expect((await refusal(bot.connectors.policy("notes"))).code).toBe("not_granted");
+    expect((await refusal(bot.connectors.policy("notes", alice))).code).toBe("not_granted");
     expect((await refusal(bot.connectUrl({ connection: "notes", principal: alice }))).code).toBe(
       "not_granted",
     );
@@ -257,6 +265,9 @@ describe("connectors through the service and the client", () => {
     expect((await web.connectors.get("alices", alice))!.owner).toEqual(alice);
     expect((await refusal(web.connectors.get("alices", bob))).code).toBe("not_granted");
     expect((await refusal(web.connectors.delete("alices", bob))).code).toBe("not_granted");
+    // A slug that can't be one gets the same answer as someone else's: a non-admin can't tell them apart.
+    expect((await raw("/v1/connectors/Not_A_Slug?actor=user:bob")).status).toBe(403);
+    expect((await raw("/v1/connectors/Not_A_Slug?actor=user:root")).status).toBe(400);
     expect((await web.connectors.available(bob)).map((c) => c.slug)).toEqual([]);
     expect(await web.connectors.delete("alices", alice)).toMatchObject({ deleted: true });
   });

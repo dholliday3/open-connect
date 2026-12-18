@@ -47,7 +47,7 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set<RefusalCode>([
   "unavailable",
 ]);
 
-/** A connector read found nothing; get() and policy() turn it into null. */
+/** The admin read found no connector of that name; get() turns it into null. */
 class NotFound extends Error {}
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -117,8 +117,6 @@ export function createClient(options: ClientOptions) {
     body: unknown,
     callOptions: CallOptions,
   ): Promise<unknown> {
-    // Only the connector reads answer "none of that name" with a 404; anywhere else it means a wrong URL.
-    const notFoundOk = method === "GET" && path.startsWith("/v1/connectors/");
     const signal = signalFor(callOptions);
     let response: Response;
     try {
@@ -157,7 +155,8 @@ export function createClient(options: ClientOptions) {
           : "The connectors changed since this edit was loaded.",
       );
     }
-    if (response.status === 404 && isObject(parsed) && parsed.error === "not_found" && notFoundOk) {
+    // Only the connector read's own code: any other 404 (a wrong URL, an older server) is no answer.
+    if (response.status === 404 && isObject(parsed) && parsed.error === "connector_not_found") {
       throw new NotFound();
     }
     if (response.status === 401) {
@@ -342,33 +341,35 @@ export function createClient(options: ClientOptions) {
         if (!isObject(body) || !Array.isArray(body.connectors)) throw shapeError("a connector list");
         return body.connectors as AvailableConnector[];
       },
-      /** The approval and DM-only rules to enforce for one remote tool; null for no active connector. */
+      /**
+       * The approval and DM-only rules to enforce for one remote tool. Refused (not_granted) unless
+       * the principal may use the connector, the same as for none of that name.
+       */
       async policy(
         slug: string,
+        principal: Principal,
         remoteTool?: string,
         callOptions: CallOptions = {},
-      ): Promise<ConnectorPolicy | null> {
-        const query = new URLSearchParams(remoteTool !== undefined ? { remoteTool } : {});
-        try {
-          const body = await call(
-            "GET",
-            `/v1/connectors/${encodeURIComponent(slug)}/policy${query.size ? `?${query}` : ""}`,
-            undefined,
-            callOptions,
-          );
-          if (
-            !isObject(body) ||
-            typeof body.approval !== "string" ||
-            typeof body.dmOnly !== "boolean" ||
-            typeof body.allowed !== "boolean"
-          ) {
-            throw shapeError("a connector policy");
-          }
-          return body as unknown as ConnectorPolicy;
-        } catch (error) {
-          if (error instanceof NotFound) return null;
-          throw error;
+      ): Promise<ConnectorPolicy> {
+        const query = new URLSearchParams({
+          principal: principalKey(principal),
+          ...(remoteTool !== undefined ? { remoteTool } : {}),
+        });
+        const body = await call(
+          "GET",
+          `/v1/connectors/${encodeURIComponent(slug)}/policy?${query}`,
+          undefined,
+          callOptions,
+        );
+        if (
+          !isObject(body) ||
+          typeof body.approval !== "string" ||
+          typeof body.dmOnly !== "boolean" ||
+          typeof body.allowed !== "boolean"
+        ) {
+          throw shapeError("a connector policy");
         }
+        return body as unknown as ConnectorPolicy;
       },
     },
   };

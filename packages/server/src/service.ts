@@ -1,5 +1,6 @@
 import {
   type AuditEvent,
+  CONNECTOR_SLUG,
   type ConnectionInfo,
   type GroupResolver,
   isRefusal,
@@ -444,7 +445,8 @@ export function createService(options: ServiceOptions): Service {
     if (!actor) return badRequest(c, "Name who is asking with ?actor=user:alice.");
     try {
       if (await connect.admin.isAdmin(actor)) return actor;
-      if (slug !== undefined) {
+      // A slug that can't be one is refused below like someone else's, so the two look the same.
+      if (slug !== undefined && CONNECTOR_SLUG.test(slug)) {
         const found = await connect.admin.getConnector(slug);
         if (
           found?.ownerScope === "user" &&
@@ -502,14 +504,15 @@ export function createService(options: ServiceOptions): Service {
 
   app.get("/v1/connectors/:slug/policy", async (c) => {
     const slug = c.req.param("slug");
+    const raw = c.req.query("principal");
+    const principal = raw === undefined ? null : parsePrincipal(raw);
     if (!c.get("caller").connectors)
-      return connectorsRefused(c, "connector_policy", slug, undefined, "connectors");
+      return connectorsRefused(c, "connector_policy", slug, principal, "connectors");
+    if (!principal) return badRequest(c, "Name whose policy this is with ?principal=user:alice.");
     const remoteTool = c.req.query("remoteTool");
     try {
-      const policy = await connect.connectorPolicy(slug, remoteTool);
-      if (!policy)
-        return c.json({ error: "not_found", message: `No active connector named "${slug}".` }, 404);
-      return c.json(policy);
+      // Refused not_granted unless the principal may use it, whether or not it exists.
+      return c.json(await connect.connectorPolicy(slug, principal, remoteTool));
     } catch (error) {
       return failed(c, error);
     }
@@ -521,7 +524,9 @@ export function createService(options: ServiceOptions): Service {
     if (actor instanceof Response) return actor;
     try {
       const connector = await connect.admin.getConnector(slug);
-      if (!connector) return c.json({ error: "not_found", message: `No connector named "${slug}".` }, 404);
+      // Its own error code, so a client can tell it from a server's catch-all 404.
+      if (!connector)
+        return c.json({ error: "connector_not_found", message: "No connector of that name." }, 404);
       return c.json({ connector });
     } catch (error) {
       return failed(c, error);

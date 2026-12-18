@@ -85,6 +85,14 @@ describe("client", () => {
     for (const client of cases) await unavailable(client.token(search));
   });
 
+  it("reads null only from a connector route's own 404, never from another server's catch-all one", async () => {
+    const own = answering(404, JSON.stringify({ error: "connector_not_found", message: "No connector." }));
+    expect(await own.connectors.get("notes", alice)).toBeNull();
+    const catchAll = answering(404, JSON.stringify({ error: "not_found", message: "No such endpoint." }));
+    await unavailable(catchAll.connectors.get("notes", alice));
+    await unavailable(catchAll.connectors.policy("notes", alice));
+  });
+
   it("refuses to follow a redirect, so the service token never goes elsewhere", async () => {
     const client = createClient({ url: base, token: "oc_test" });
     await unavailable(client.token(search));

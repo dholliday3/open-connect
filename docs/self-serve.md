@@ -105,12 +105,13 @@ await connect.admin.isAdmin({ type: "user", id: "admin-1" });
 // A person's side.
 await connect.listAvailableConnectors({ type: "user", id: "alice" });
 // [{ slug, name, description?, protocol, authMode, status: "connected" | "not_connected" | "reconsent_required", canConnect }]
-await connect.connectUrl({ connection: "notes", principal: alice }); // the usual connect link
+await connect.connectUrl({ connection: "notes", principal: alice }); // the usual connect link; not_granted unless alice may use it
 await connect.connections.revoke("notes", alice); // the usual disconnect
 
 // Each tool call.
 await connect.token({ connection: "notes", principal: alice, tool: "notes", remoteTool: "search_notes" });
-await connect.connectorPolicy("notes", "search_notes"); // { approval, dmOnly, allowed } | null
+await connect.connectorPolicy("notes", alice, "search_notes"); // { approval, dmOnly, allowed }
+// connectorPolicy refuses not_granted unless alice may use "notes", the same answer as for no such connector.
 ```
 
 `canConnect` is false for an `app` connector: an admin connects the shared credential with `connectUrl({ principal: APP_PRINCIPAL })`. The library's settings route (`GET /connect/connections`, with `authenticate`) lists the connectors the signed-in person may use beside the connections in code.
@@ -120,11 +121,11 @@ await connect.connectorPolicy("notes", "search_notes"); // { approval, dmOnly, a
 | Endpoint | Caller flag | Body or query | Answer |
 |---|---|---|---|
 | `GET /v1/connectors` | `manageConnectors` | `?actor=user:admin-1` (an admin) | `{ revision, connectors }` |
-| `GET /v1/connectors/:slug` | `manageConnectors` | `?actor=` (an admin, or the personal connector's owner) | `{ connector }`, or 404 |
+| `GET /v1/connectors/:slug` | `manageConnectors` | `?actor=` (an admin, or the personal connector's owner) | `{ connector }`; 404 `{ error: "connector_not_found" }` for an admin; 403 for anyone else, whatever the slug |
 | `PUT /v1/connectors/:slug` | `manageConnectors` | `{ actor, connector, expectedRevision? }`; `connector.slug` must be the path's | `{ revision, connector }`; 409 `{ error: "conflict" }` for a stale revision |
 | `DELETE /v1/connectors/:slug` | `manageConnectors` | `?actor=` | `{ deleted, credentialsDeleted }` |
 | `POST /v1/connectors/available` | `connectors` | `{ principal }` | `{ connectors }` |
-| `GET /v1/connectors/:slug/policy` | `connectors` | `?remoteTool=` | `{ approval, dmOnly, allowed }`, or 404 |
+| `GET /v1/connectors/:slug/policy` | `connectors` | `?principal=user:alice&remoteTool=` | `{ approval, dmOnly, allowed }`; 403 `not_granted` unless the principal may use the connector, whether or not it exists |
 | `POST /v1/token` | | `remoteTool?` added | |
 
 Caller config:
@@ -148,7 +149,7 @@ Caller config:
 - A refused call is `403 not_granted` and audited with the caller.
 - `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 614,381 bytes. Every other `/v1` route keeps the smaller bound (design §7).
 
-The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null for 404), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, remoteTool?)` (null for 404), and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
+The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null only for the route's own `connector_not_found` 404: another 404, such as an older server's, is `unavailable`), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, principal, remoteTool?)`, and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
 
 ## Storage
 

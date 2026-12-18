@@ -162,7 +162,7 @@ describe.skipIf(!url)("postgres", () => {
     expect((await connect.token(request)).token).toBeDefined();
     expect(await connect.listTools(alice)).toEqual(["linear.search"]);
     expect(await connect.listAvailableConnectors(alice)).toEqual([]);
-    expect(await connect.connectorPolicy("notes")).toBeNull();
+    await expect(connect.connectorPolicy("notes", alice)).rejects.toMatchObject({ code: "not_granted" });
     expect((await connect.audit.list({ limit: 1 }))[0]).toMatchObject({
       action: "token",
       decision: "allowed",
