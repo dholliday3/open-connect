@@ -20,6 +20,7 @@ import {
   createMcp,
   MCP_MODES,
   type McpBinding,
+  type McpProbe,
   mcpBinding,
   mcpServerMatches,
   mcpServerUrl,
@@ -407,6 +408,23 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
+  }
+
+  /**
+   * Probes an MCP server's sign-in for an admin. Org connectors' rules (allowHosts applies) unless
+   * `personal`, where only public https addresses pass. Never dev mode: the URL comes from a person.
+   */
+  async function probeMcp(url: string, personal: boolean): Promise<McpProbe> {
+    const why = unsafeUrl(url, personal ? NO_ALLOWANCE : allowance);
+    if (why) {
+      throw new OpenConnectError(
+        "bad_request",
+        personal
+          ? `url ${why}. Personal connectors reach only https URLs on public addresses; allowHosts doesn't apply to them.`
+          : `url ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
+      );
+    }
+    return (personal ? personalMcp : connectorMcp).probe(url);
   }
 
   function loadConnector(def: ConnectorDefinition) {
@@ -1797,6 +1815,7 @@ export function createEngine(options: OpenConnectOptions) {
     report,
     ensureDefinitions,
     checkConnector,
+    probeMcp,
     connectorIdOf,
     rowBelongs,
     isStatic,

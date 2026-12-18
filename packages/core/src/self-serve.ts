@@ -2,6 +2,7 @@ import type { createChecks } from "./checks.js";
 import {
   ADMIN_CAPABILITY,
   type AvailableConnector,
+  CONNECTOR_LIMITS,
   type ConnectorDefinition,
   type ConnectorFields,
   type ConnectorInfo,
@@ -14,6 +15,7 @@ import {
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import type { McpProbe } from "./mcp.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
 import { type Principal, principalKey } from "./types.js";
 
@@ -23,6 +25,27 @@ type Checks = ReturnType<typeof createChecks>;
 export interface AdminCallOptions {
   /** The service caller's name, recorded with the audit event. */
   caller?: string;
+}
+
+export interface ProbeOptions extends AdminCallOptions {
+  /** Who asks: an admin, or (with allowUserConnectors) anyone, for a personal connector. */
+  actor: Principal;
+  /** Probe with a personal connector's URL rules (no allowHosts). Default: org for an admin, user for anyone else. */
+  ownerScope?: "org" | "user";
+}
+
+function parseUrl(value: unknown): string {
+  if (typeof value !== "string" || value === "" || value.length > CONNECTOR_LIMITS.url) {
+    throw new OpenConnectError(
+      "bad_request",
+      `url must be a URL of at most ${CONNECTOR_LIMITS.url} characters.`,
+    );
+  }
+  try {
+    return new URL(value).href;
+  } catch {
+    throw new OpenConnectError("bad_request", "url isn't a valid URL.");
+  }
 }
 
 export interface SaveConnectorOptions extends AdminCallOptions {
@@ -156,12 +179,12 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   async function audited<T>(
-    event: { action: string; connection: string; actor: Principal; caller?: string },
+    event: { action: string; connection?: string; actor: Principal; caller?: string },
     run: () => Promise<T>,
   ): Promise<T> {
     const base = {
       action: event.action,
-      connection: event.connection,
+      ...(event.connection !== undefined ? { connection: event.connection } : {}),
       ...(storable(event.actor) ? { principal: event.actor } : {}),
       ...(event.caller !== undefined ? { caller: event.caller } : {}),
     };
@@ -305,6 +328,38 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     );
   }
 
+  /**
+   * Probes an MCP server's sign-in, for an admin setting up a connector: whether it needs auth, its
+   * authorization server, whether it takes dynamic registration or client ID metadata documents, its
+   * scopes, and how to shape the connector. Stores nothing. Admins probe with org connectors' URL rules
+   * (allowHosts applies) unless `ownerScope` is "user"; anyone else only for a personal connector, and
+   * only while allowUserConnectors is on. Audited (action connector_probe), without the URL.
+   */
+  async function probeMcp(url: unknown, opts: ProbeOptions): Promise<McpProbe> {
+    const actor = opts?.actor;
+    return audited({ action: "connector_probe", actor, caller: opts?.caller }, async () => {
+      checkActor(actor);
+      if (opts.ownerScope !== undefined && opts.ownerScope !== "org" && opts.ownerScope !== "user") {
+        throw new OpenConnectError("bad_request", 'ownerScope must be "org" or "user".');
+      }
+      const admin = await isAdmin(actor);
+      if (!admin && options.allowUserConnectors !== true) {
+        throw new Refusal(
+          "not_granted",
+          `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", which probing an MCP server needs. Ask an operator to grant it in code.`,
+        );
+      }
+      if (!admin && opts.ownerScope === "org") {
+        throw new Refusal(
+          "not_granted",
+          `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", so it may only probe for a personal connector.`,
+        );
+      }
+      const href = parseUrl(url);
+      return engine.probeMcp(href, !admin || opts.ownerScope === "user");
+    });
+  }
+
   /** The connectors this principal may use, each with where the principal stands with it. */
   async function listAvailableConnectors(principal: Principal): Promise<AvailableConnector[]> {
     try {
@@ -365,6 +420,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       getConnector,
       saveConnector,
       deleteConnector,
+      probeMcp,
       /** Whether the principal holds open-connect:admin, through a grant in code. */
       isAdmin,
     },
