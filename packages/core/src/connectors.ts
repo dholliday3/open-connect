@@ -1,6 +1,6 @@
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
-import type { ConnectionDefinition, Principal, ToolDefinition } from "./types.js";
+import type { ConnectionDefinition, IdentityRule, Principal, ToolDefinition } from "./types.js";
 import { principalKey } from "./types.js";
 
 /** A self-serve connector's name: a path segment of the connect routes, and its tool's name. */
@@ -39,11 +39,7 @@ export interface ApprovalPolicy {
   perTool?: Record<string, ApprovalMode>;
 }
 
-/** Stored for the next step (an identity check at connect time); nothing checks it yet. */
-export interface IdentityRule {
-  emailDomains?: string[];
-  matchEmail?: boolean;
-}
+export type { IdentityRule } from "./types.js";
 
 /** Every field an admin sets on a connector, after defaults. */
 export interface ConnectorFields {
@@ -72,7 +68,10 @@ export interface ConnectorFields {
   ownerScope: ConnectorOwnerScope;
   /** The one principal a personal (`ownerScope: "user"`) connector is for. */
   owner?: Principal;
+  /** Which account may connect, checked at the callback (Google providers only). */
   identity?: IdentityRule;
+  /** Refuse tokens carrying scopes the connector doesn't ask for (OAuth and MCP providers). */
+  exactScopes?: boolean;
 }
 
 /** A connector as storage keeps it. The client secret is ciphertext. */
@@ -201,6 +200,7 @@ const INPUT_KEYS = new Set([
   "ownerScope",
   "owner",
   "identity",
+  "exactScopes",
 ]);
 // RFC 6749 §3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
@@ -420,28 +420,33 @@ export function parseConnectorInput(value: unknown): {
   }
   let identity: IdentityRule | undefined;
   if (v.identity !== undefined) {
-    if (!isRecord(v.identity)) throw bad("identity must be { emailDomains?, matchEmail? }.");
-    onlyKeys(v.identity, ["emailDomains", "matchEmail"], "identity");
+    if (!isRecord(v.identity)) throw bad("identity must be { emailDomains?, hostedDomains?, matchEmail? }.");
+    onlyKeys(v.identity, ["emailDomains", "hostedDomains", "matchEmail"], "identity");
     if (v.identity.matchEmail !== undefined && typeof v.identity.matchEmail !== "boolean") {
       throw bad("identity.matchEmail must be true or false.");
     }
-    identity = {
-      ...(v.identity.emailDomains !== undefined
-        ? {
-            emailDomains: list(
-              v.identity.emailDomains,
-              "identity.emailDomains",
-              CONNECTOR_LIMITS.domains,
-              (d, at) => {
-                if (typeof d !== "string" || !HOSTNAME.test(d))
-                  throw bad(`${at} must be a lower-case domain name.`);
-                return d;
-              },
-            ),
-          }
-        : {}),
-      ...(v.identity.matchEmail !== undefined ? { matchEmail: v.identity.matchEmail } : {}),
+    const domains = (key: "emailDomains" | "hostedDomains") => {
+      const value = (v.identity as Record<string, unknown>)[key];
+      if (value === undefined) return {};
+      const items = list(value, `identity.${key}`, CONNECTOR_LIMITS.domains, (d, at) => {
+        if (typeof d !== "string" || !HOSTNAME.test(d)) throw bad(`${at} must be a lower-case domain name.`);
+        return d;
+      });
+      if (items.length === 0)
+        throw bad(`identity.${key} must name at least one domain; leave it out instead.`);
+      return { [key]: items };
     };
+    identity = {
+      ...domains("emailDomains"),
+      ...domains("hostedDomains"),
+      ...(v.identity.matchEmail === true ? { matchEmail: true } : {}),
+    };
+    if (Object.keys(identity).length === 0) {
+      throw bad("identity sets no rule; leave it out, or set emailDomains, hostedDomains or matchEmail.");
+    }
+  }
+  if (v.exactScopes !== undefined && typeof v.exactScopes !== "boolean") {
+    throw bad("exactScopes must be true or false.");
   }
   const fields: ConnectorFields = {
     slug: v.slug,
@@ -466,6 +471,7 @@ export function parseConnectorInput(value: unknown): {
     ownerScope,
     ...(owner ? { owner } : {}),
     ...(identity ? { identity } : {}),
+    ...(v.exactScopes === true ? { exactScopes: true } : {}),
   };
   return { fields, clientSecret };
 }
@@ -491,6 +497,8 @@ export function synthesize(
       ...(def.clientId !== undefined ? { clientId: def.clientId } : {}),
       ...(def.authorizationServer !== undefined ? { authorizationServer: def.authorizationServer } : {}),
       ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(def.identity ? { identity: def.identity } : {}),
+      ...(def.exactScopes ? { exactScopes: true } : {}),
     },
     tool: {
       connection: def.slug,
@@ -571,7 +579,9 @@ export function largestConnectorInput(): Record<string, unknown> {
     owner: { type: "agent", id: quoted(L.principalId) },
     identity: {
       emailDomains: Array.from({ length: L.domains }, () => "x".repeat(L.domain)),
+      hostedDomains: Array.from({ length: L.domains }, () => "x".repeat(L.domain)),
       matchEmail: false,
     },
+    exactScopes: false,
   };
 }

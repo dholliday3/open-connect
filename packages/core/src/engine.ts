@@ -37,9 +37,12 @@ import {
 } from "./provider-http.js";
 import {
   GOOGLE_ACCOUNT_KEY,
+  GOOGLE_EMAIL_SCOPE,
   GOOGLE_OPENID_SCOPE,
-  googleAccount,
+  type GoogleClaims,
   googleAuthorizationParams,
+  googleClaims,
+  IDENTITY_SCOPES,
   isGoogleOAuth,
 } from "./providers/google.js";
 import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
@@ -206,7 +209,12 @@ export interface FlowTarget {
 }
 
 function withTarget(error: unknown, target: FlowTarget): unknown {
-  if (error && typeof error === "object") (error as { [FLOW_TARGET]?: FlowTarget })[FLOW_TARGET] = target;
+  if (error && typeof error === "object") {
+    const holder = error as { [FLOW_TARGET]?: FlowTarget };
+    // A reason set where the error was made (identity_mismatch, say) survives the outer wrap.
+    const reason = target.reason ?? holder[FLOW_TARGET]?.reason;
+    holder[FLOW_TARGET] = { ...target, ...(reason !== undefined ? { reason } : {}) };
+  }
   return error;
 }
 
@@ -228,6 +236,63 @@ function publicMetadata(metadata: Record<string, unknown>): Record<string, unkno
   const out: Record<string, unknown> = {};
   for (const key of PUBLIC_METADATA) if (Object.hasOwn(metadata, key)) out[key] = metadata[key];
   return out;
+}
+
+const IDENTITY_KEYS = new Set(["emailDomains", "hostedDomains", "matchEmail"]);
+
+function isDomainList(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((item) => typeof item === "string" && /^[a-z0-9.-]{1,253}$/.test(item))
+  );
+}
+
+/**
+ * Why a connection's identity rule or exactScopes can't be enforced, or undefined. Only Google's ID
+ * token gives open-connect a verified email and `hd`; no other catalog provider has a source it reads.
+ */
+function connectRuleProblem(
+  def: Pick<ConnectionDefinition, "identity" | "exactScopes">,
+  provider: ResolvedProvider | undefined,
+  hasEmailOf: boolean,
+): string | undefined {
+  if (def.exactScopes !== undefined && typeof def.exactScopes !== "boolean") {
+    return "exactScopes must be true or false.";
+  }
+  if (
+    def.exactScopes === true &&
+    (provider === undefined || !(CONSENT_MODES.has(provider.auth_mode) || MCP_MODES.has(provider.auth_mode)))
+  ) {
+    return "exactScopes works with OAuth and MCP providers only: other credentials carry no granted scopes.";
+  }
+  const identity = def.identity as unknown;
+  if (identity === undefined) return undefined;
+  if (typeof identity !== "object" || identity === null || Array.isArray(identity)) {
+    return "identity must be { emailDomains?, hostedDomains?, matchEmail? }.";
+  }
+  const rule = identity as Record<string, unknown>;
+  if (Object.keys(rule).some((key) => !IDENTITY_KEYS.has(key))) {
+    return "identity has a field other than emailDomains, hostedDomains and matchEmail.";
+  }
+  for (const key of ["emailDomains", "hostedDomains"]) {
+    if (rule[key] !== undefined && !isDomainList(rule[key])) {
+      return `identity.${key} must be a non-empty list of lower-case domain names.`;
+    }
+  }
+  if (rule.matchEmail !== undefined && typeof rule.matchEmail !== "boolean") {
+    return "identity.matchEmail must be true or false.";
+  }
+  if (rule.emailDomains === undefined && rule.hostedDomains === undefined && rule.matchEmail !== true) {
+    return "identity sets no rule: set emailDomains, hostedDomains or matchEmail.";
+  }
+  if (provider === undefined || !isGoogleOAuth(provider)) {
+    return "identity can be checked only on Google OAuth providers, whose ID token says the account's verified email and Workspace domain. open-connect has no identity source for this provider, so it won't pretend to check one.";
+  }
+  if (rule.matchEmail === true && !hasEmailOf) {
+    return "identity.matchEmail needs the emailOf option, which says each principal's email.";
+  }
+  return undefined;
 }
 
 export function createEngine(options: OpenConnectOptions) {
@@ -267,6 +332,19 @@ export function createEngine(options: OpenConnectOptions) {
         "config_error",
         `Connection "${name}": auth mode APP is supported only for provider "github-app", with its catalog auth mode.`,
       );
+    }
+    if (def.identity !== undefined || def.exactScopes !== undefined) {
+      let provider: ResolvedProvider | undefined;
+      try {
+        provider = catalog.get(def.provider, {
+          ...(def.connectionConfig ? { connectionConfig: def.connectionConfig } : {}),
+          ...(def.overrides ? { overrides: def.overrides } : {}),
+        });
+      } catch {
+        provider = undefined;
+      }
+      const problem = connectRuleProblem(def, provider, typeof options.emailOf === "function");
+      if (problem) throw new OpenConnectError("config_error", `Connection "${name}": ${problem}`);
     }
   }
   const refreshMs = options.definitionsRefreshMs ?? DEFAULT_DEFINITIONS_REFRESH_MS;
@@ -409,6 +487,8 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
+    const rules = connectRuleProblem(fields, provider, typeof options.emailOf === "function");
+    if (rules) throw fail(rules);
   }
 
   /**
@@ -876,9 +956,15 @@ export function createEngine(options: OpenConnectOptions) {
             : undefined;
         incremental = account !== undefined;
         if (!scopes.includes(GOOGLE_OPENID_SCOPE)) scopes = [...scopes, GOOGLE_OPENID_SCOPE];
+        // An identity rule reads the ID token's email and email_verified, which only the email scope adds.
+        if (def.identity && !scopes.includes(GOOGLE_EMAIL_SCOPE)) scopes = [...scopes, GOOGLE_EMAIL_SCOPE];
         consentProvider = {
           ...provider,
-          authorization_params: googleAuthorizationParams(provider.authorization_params, account),
+          authorization_params: googleAuthorizationParams(
+            provider.authorization_params,
+            account,
+            def.exactScopes === true,
+          ),
         };
       }
       url = authorizeUrl(
@@ -1011,6 +1097,186 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     return hubId;
+  }
+
+  /** Best effort: revokes a token that was just issued and won't be stored, where the catalog names a revoke URL. */
+  async function revokeIssued(
+    provider: ResolvedProvider,
+    def: ConnectionDefinition,
+    tokens: ParsedTokens,
+  ): Promise<void> {
+    const token = tokens.refreshToken ?? tokens.accessToken;
+    if (!provider.revoke_url || !token) return;
+    try {
+      await postTokenEndpoint(
+        fetchImpl,
+        provider,
+        provider.revoke_url,
+        { token, token_type_hint: tokens.refreshToken ? "refresh_token" : "access_token" },
+        client(def),
+        tokenVars(def),
+      );
+    } catch (error) {
+      if (!(error instanceof ProviderCallError)) report(error);
+    }
+  }
+
+  /** Scopes a token carries beyond what exactScopes allows: `allowed` plus the identity scopes. */
+  function extraScopes(granted: string[] | undefined, allowed: Iterable<string>): string[] {
+    // RFC 6749 §5.1: a response without scope means "identical to the scope requested".
+    if (granted === undefined) return [];
+    const ok = new Set([...allowed, ...IDENTITY_SCOPES]);
+    return granted.filter((scope) => !ok.has(scope));
+  }
+
+  /** Which identity rule the connected account fails, or undefined when every rule holds. Never the email. */
+  async function identityProblem(
+    rule: NonNullable<ConnectionDefinition["identity"]>,
+    claims: GoogleClaims | undefined,
+    principal: Principal,
+  ): Promise<string | undefined> {
+    if (!claims) return "The provider didn't say which account was signed in.";
+    const needsEmail = rule.emailDomains !== undefined || rule.matchEmail === true;
+    const email = claims.email?.toLowerCase();
+    if (needsEmail && (email === undefined || claims.emailVerified !== true)) {
+      return "The provider didn't confirm that the account's email address is verified.";
+    }
+    if (
+      rule.hostedDomains !== undefined &&
+      (claims.hd === undefined || !rule.hostedDomains.includes(claims.hd.toLowerCase()))
+    ) {
+      return "The account isn't in a Google Workspace organization this connection accepts.";
+    }
+    if (rule.emailDomains !== undefined) {
+      const domain = email!.slice(email!.lastIndexOf("@") + 1);
+      if (!email!.includes("@") || !rule.emailDomains.includes(domain)) {
+        return "The account's email isn't at a domain this connection accepts.";
+      }
+    }
+    if (rule.matchEmail === true) {
+      let known: unknown;
+      try {
+        known = options.emailOf ? await options.emailOf(principal) : null;
+      } catch (error) {
+        report(error);
+        throw new Refusal(
+          "unavailable",
+          "open-connect couldn't look up your email to check the account. Try again.",
+        );
+      }
+      if (typeof known !== "string" || known === "") {
+        return "The app doesn't know your email address, which this connection needs to check the account.";
+      }
+      if (known.toLowerCase() !== email) {
+        return "The account's email isn't the one the app knows for you.";
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The checks a callback makes before anything is stored: exactScopes, the identity rule, then the
+   * host's verifyConnect. A refusal revokes the new token where the catalog can and is audited.
+   */
+  async function admit(
+    flow: FlowRow,
+    def: ConnectionDefinition,
+    provider: ResolvedProvider,
+    tokens: ParsedTokens,
+    claims: GoogleClaims | undefined,
+  ): Promise<void> {
+    const requested = stringList(flow.data.scopes) ?? [];
+    const refuse = async (code: string, error: Error): Promise<never> => {
+      await revokeIssued(provider, def, tokens);
+      await audit({
+        action: "connect",
+        decision: "refused",
+        connection: flow.connection,
+        principal: flow.principal,
+        code,
+      });
+      throw error;
+    };
+    if (def.exactScopes === true) {
+      const extra = extraScopes(tokens.scopes, requested);
+      if (extra.length > 0) {
+        await refuse(
+          "unexpected_scopes",
+          withTarget(
+            new OpenConnectError(
+              "flow_error",
+              `${provider.display_name} granted more access than this connection asks for (${extra.join(", ")}), so nothing was stored. An operator can give this connection its own OAuth client.`,
+            ),
+            { connection: flow.connection, reason: "unexpected_scopes" },
+          ) as Error,
+        );
+      }
+    }
+    if (def.identity) {
+      let problem: string | undefined;
+      try {
+        problem = await identityProblem(def.identity, claims, flow.principal);
+      } catch (error) {
+        await refuse("unavailable", error as Error);
+      }
+      if (problem !== undefined) {
+        await refuse(
+          "identity_mismatch",
+          withTarget(
+            new OpenConnectError(
+              "flow_error",
+              `${problem} Nothing was stored. Connect again with the account this connection is for.`,
+            ),
+            { connection: flow.connection, reason: "identity_mismatch" },
+          ) as Error,
+        );
+      }
+    }
+    if (options.verifyConnect) {
+      let verdict: unknown;
+      try {
+        verdict = await options.verifyConnect({
+          connection: flow.connection,
+          principal: flow.principal,
+          provider: provider.name,
+          scopes: tokens.scopes ?? requested,
+          ...(claims
+            ? {
+                identity: {
+                  subject: claims.sub,
+                  ...(claims.email !== undefined ? { email: claims.email } : {}),
+                  ...(claims.emailVerified !== undefined ? { emailVerified: claims.emailVerified } : {}),
+                  ...(claims.hd !== undefined ? { hostedDomain: claims.hd } : {}),
+                },
+              }
+            : {}),
+        });
+      } catch (error) {
+        report(error);
+        await refuse(
+          "unavailable",
+          new Refusal(
+            "unavailable",
+            "The app couldn't check this connection. Nothing was stored; try again.",
+          ),
+        );
+      }
+      if (verdict !== true) {
+        const said = (verdict as { refuse?: unknown } | null)?.refuse;
+        const message =
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
+          typeof said === "string" && said !== "" && said.length <= 500 && !/[\u0000-\u001F\u007F]/.test(said)
+            ? said
+            : "The app refused this connection.";
+        await refuse(
+          "connect_refused",
+          withTarget(new OpenConnectError("flow_error", `${message} Nothing was stored.`), {
+            connection: flow.connection,
+            reason: "connect_refused",
+          }) as Error,
+        );
+      }
+    }
   }
 
   /** Finishes an OAuth flow: checks the state against this browser, exchanges the code, stores the tokens. */
@@ -1189,7 +1455,8 @@ export function createEngine(options: OpenConnectOptions) {
         );
       }
       const google = isGoogleOAuth(provider);
-      const account = google ? googleAccount(body, def.clientId, now()) : undefined;
+      const claims = google ? googleClaims(body, def.clientId, now()) : undefined;
+      const account = claims?.sub;
       if (google && account === undefined) {
         await audit({
           action: "connect",
@@ -1205,6 +1472,7 @@ export function createEngine(options: OpenConnectOptions) {
       }
       // Google reports the scopes it granted, which may be fewer than asked for: record only those.
       const scopes = google ? [] : (stringList(flow.data.scopes) ?? []);
+      await admit(flow, def, provider, tokens, claims);
       // A reconnect replaces the old tokens whole: the new grant may be another provider account.
       await storage.withCredentialLock(flow.connection, flow.principal, async () => {
         const previous = await storage.getCredential(flow.connection, flow.principal);
@@ -1633,6 +1901,27 @@ export function createEngine(options: OpenConnectOptions) {
     const tokens = parseTokenResponse(provider, body, now());
     if (!tokens)
       throw new Refusal("provider_error", `${provider.display_name} answered the refresh without a token.`);
+    if (def.exactScopes === true) {
+      // What the connection asks for now, and what it was granted at connect (which passed this check).
+      const extra = extraScopes(tokens.scopes, [...consentScopes(connection, provider), ...row.scopes]);
+      if (extra.length > 0) {
+        await revokeIssued(provider, def, tokens);
+        await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
+        await audit({
+          action: "refresh",
+          decision: "refused",
+          connection,
+          principal,
+          code: "unexpected_scopes",
+        });
+        throw await reconsentRefusal(
+          connection,
+          principal,
+          `${provider.display_name} refreshed the token with more access than this connection asks for (${extra.join(", ")}), so it wasn't kept.`,
+          links,
+        );
+      }
+    }
     const saved = await storeTokens(
       connection,
       principal,
