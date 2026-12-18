@@ -159,3 +159,16 @@ describe("credentials at rest", () => {
     await expect(h.engine.access("linear", bob)).rejects.toThrow(/failed to decrypt/);
   });
 });
+
+describe("credentials left by a connector", () => {
+  it("deletes one on disconnect without revoking it: this connection's client may not have issued it", async () => {
+    h = await harness();
+    await h.connect(alice);
+    const row = (await h.storage.getCredential("linear", alice))!;
+    // A row a self-serve connector of the same name stored before the connection moved into code.
+    await h.storage.saveCredential({ ...row, metadata: { ...row.metadata, connectorId: "an-earlier-one" } });
+    expect(await h.engine.disconnect("linear", alice)).toEqual({ deleted: true, revokedAtProvider: false });
+    expect(h.fake.calls.revoke).toBe(0);
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+  });
+});

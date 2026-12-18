@@ -103,3 +103,8 @@ export function credentialAad(connection: string, principal: Principal): string 
 export function registrationAad(connection: string, issuer: string): string {
   return `registration\u0000${connection}\u0000${issuer}`;
 }
+
+/** Associated data for a self-serve connector's sealed client secret. */
+export function connectorAad(slug: string): string {
+  return `connector\u0000${slug}`;
+}

@@ -1,0 +1,306 @@
+import { randomBytes } from "node:crypto";
+import { createClient, type OpenConnectClient } from "@open-connect/client";
+import {
+  type ConnectorInput,
+  largestConnectorInput,
+  memoryStorage,
+  OpenConnectError,
+  type Principal,
+  Refusal,
+} from "@open-connect/core";
+import { type FakeMcpServer, startFakeMcpServer } from "@open-connect/fake-provider";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { checkConfig, createService, type Service } from "../src/index.ts";
+import { adminBodyLimit } from "../src/limits.ts";
+
+const ORIGIN = "https://connect.example.com";
+const WEB_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
+const BOT_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
+const SECRET = "PLANTED-connector-client-secret-77";
+const root: Principal = { type: "user", id: "root" };
+const alice: Principal = { type: "user", id: "alice" };
+const bob: Principal = { type: "user", id: "bob" };
+
+async function failure(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      throw new Error("expected it to fail");
+    },
+    (error: unknown) => error,
+  );
+}
+
+async function refusal(promise: Promise<unknown>): Promise<Refusal> {
+  const error = await failure(promise);
+  expect(error).toBeInstanceOf(Refusal);
+  return error as Refusal;
+}
+
+describe("connectors through the service and the client", () => {
+  let mcp: FakeMcpServer;
+  let service: Service;
+  /** A web UI: may manage connectors and use them. */
+  let web: OpenConnectClient;
+  /** A bot whose token names connections only: no connectors. */
+  let bot: OpenConnectClient;
+  const errors: Error[] = [];
+
+  const raw = (path: string, init: RequestInit = {}, token = WEB_TOKEN) =>
+    service.fetch(
+      new Request(`${ORIGIN}${path}`, {
+        ...init,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      }),
+    );
+
+  function notes(extra: Partial<ConnectorInput> = {}): ConnectorInput {
+    return {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: mcp.serverUrl,
+      authMode: "user",
+      allowedGroups: ["support"],
+      ...extra,
+    };
+  }
+
+  async function connectAlice(slug = "notes"): Promise<void> {
+    const link = await web.connectUrl({ connection: slug, principal: alice });
+    const begun = await service.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    await service.connect.engine.finishConnect(
+      new URL(await mcp.approve(begun.url)).searchParams,
+      begun.browserNonce,
+    );
+  }
+
+  beforeAll(async () => {
+    mcp = await startFakeMcpServer();
+    service = createService({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: ORIGIN,
+      connections: {},
+      grants: { "open-connect:admin": ["user:root"] },
+      groups: { "user:alice": ["support"], "user:bob": ["support"] },
+      // The fake MCP server listens on 127.0.0.1, which connectors reach only when it is listed.
+      allowHosts: ["127.0.0.1"],
+      allowUserConnectors: true,
+      definitionsRefreshMs: 0,
+      callers: {
+        web: { token: WEB_TOKEN, connections: [], connectors: true, manageConnectors: true },
+        bot: { token: BOT_TOKEN, connections: [], connectors: false },
+      },
+      onError: (error) => errors.push(error),
+    });
+    const fetchVia = (input: RequestInfo | URL, init?: RequestInit) =>
+      service.fetch(new Request(input, init));
+    web = createClient({ url: ORIGIN, token: WEB_TOKEN, fetch: fetchVia });
+    bot = createClient({ url: ORIGIN, token: BOT_TOKEN, fetch: fetchVia });
+  });
+
+  afterAll(async () => {
+    await mcp.close();
+  });
+
+  it("refuses the admin routes to a caller without manageConnectors, and audits it", async () => {
+    for (const call of [
+      () => bot.connectors.list(root),
+      () => bot.connectors.get("notes", root),
+      () => bot.connectors.save(notes(), root),
+      () => bot.connectors.delete("notes", root),
+    ]) {
+      const refused = await refusal(call());
+      expect(refused.code).toBe("not_granted");
+      expect(refused.message).toMatch(/manageConnectors/);
+    }
+    const audit = await service.connect.audit.list({ limit: 4 });
+    expect(audit.every((e) => e.decision === "refused" && e.caller === "bot")).toBe(true);
+    expect(await service.connect.engine.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("refuses admin calls by an actor without open-connect:admin", async () => {
+    for (const call of [
+      () => web.connectors.list(alice),
+      () => web.connectors.save(notes(), alice),
+      () => web.connectors.delete("notes", alice),
+    ]) {
+      expect((await refusal(call())).code).toBe("not_granted");
+    }
+  });
+
+  it("refuses a body whose slug isn't the path's, and a missing actor", async () => {
+    const mismatch = await raw("/v1/connectors/other", {
+      method: "PUT",
+      body: JSON.stringify({ actor: root, connector: notes() }),
+    });
+    expect(mismatch.status).toBe(400);
+    const noActor = await raw("/v1/connectors");
+    expect(noActor.status).toBe(400);
+  });
+
+  it("saves, reads, lists and deletes a connector, never returning its secret", async () => {
+    const saved = await web.connectors.save(
+      notes({ clientId: "pre", clientSecret: SECRET, authorizationServer: mcp.url }),
+      root,
+    );
+    expect(saved.connector).toMatchObject({ slug: "notes", hasClientSecret: true, active: true });
+    const got = await web.connectors.get("notes", root);
+    const listed = await web.connectors.list(root);
+    expect(listed.revision).toBe(saved.revision);
+    expect(await web.connectors.get("missing", root)).toBeNull();
+    expect(await (await raw("/v1/connectors/missing?actor=user:root")).json()).toMatchObject({
+      error: "connector_not_found",
+    });
+    const bodies = [
+      JSON.stringify([saved, got, listed]),
+      await (await raw("/v1/connectors?actor=user:root")).text(),
+      await (await raw("/v1/connectors/notes?actor=user:root")).text(),
+      JSON.stringify(await service.connect.audit.list({ limit: 100 })),
+      errors.map((e) => `${e.message} ${e.stack}`).join("\n"),
+    ];
+    for (const body of bodies) expect(body).not.toContain(SECRET);
+    expect(await web.connectors.delete("notes", root)).toEqual({ deleted: true, credentialsDeleted: 0 });
+    expect(await web.connectors.get("notes", root)).toBeNull();
+  });
+
+  it("answers a stale revision with a conflict the client rebuilds", async () => {
+    const { revision } = await web.connectors.list(root);
+    await web.connectors.save(notes({ slug: "race" }), root, { expectedRevision: revision });
+    const error = await failure(
+      web.connectors.save(notes({ slug: "race" }), root, { expectedRevision: revision }),
+    );
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as OpenConnectError).code).toBe("conflict");
+    await web.connectors.delete("race", root);
+  });
+
+  it("answers an invalid connector with a bad request naming the field, never its value", async () => {
+    const error = await failure(
+      web.connectors.save(notes({ url: "https://10.0.0.1/mcp", clientId: "c", clientSecret: SECRET }), root),
+    );
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as OpenConnectError).code).toBe("bad_request");
+    expect((error as Error).message).toMatch(/url is a loopback, private or link-local address/);
+    expect((error as Error).message).not.toContain(SECRET);
+  });
+
+  it("serves tokens, the tool list, available connectors and the policy to a caller with connectors", async () => {
+    await web.connectors.save(
+      notes({ toolFilter: { block: ["delete"] }, approval: { default: "once" } }),
+      root,
+    );
+    expect(await web.connectors.available(alice)).toEqual([
+      {
+        slug: "notes",
+        name: "Notes",
+        protocol: "mcp",
+        authMode: "user",
+        status: "not_connected",
+        canConnect: true,
+      },
+    ]);
+    await connectAlice();
+    expect((await web.connectors.available(alice))[0]!.status).toBe("connected");
+    const token = await web.token({
+      connection: "notes",
+      principal: alice,
+      tool: "notes",
+      remoteTool: "search",
+    });
+    expect(token.token).toMatch(/^mcp_at/);
+    expect(
+      (
+        await refusal(
+          web.token({ connection: "notes", principal: alice, tool: "notes", remoteTool: "delete" }),
+        )
+      ).code,
+    ).toBe("not_granted");
+    expect(await web.listTools(alice)).toEqual(["notes"]);
+    expect(await web.connectors.policy("notes", alice, "search")).toEqual({
+      approval: "once",
+      dmOnly: true,
+      allowed: true,
+    });
+    expect(await web.connectors.policy("notes", alice, "delete")).toMatchObject({ allowed: false });
+    // carol isn't in support: no policy for her, the same answer as for a connector that doesn't exist.
+    const carol: Principal = { type: "user", id: "carol" };
+    const unusable = await refusal(web.connectors.policy("notes", carol));
+    const missing = await refusal(web.connectors.policy("missing", alice));
+    expect([unusable.code, missing.code]).toEqual(["not_granted", "not_granted"]);
+    expect((await raw("/v1/connectors/notes/policy")).status).toBe(400);
+    expect((await web.connections.list({ principal: alice })).map((c) => c.connection)).toEqual(["notes"]);
+
+    // The bot's token names no connectors: it gets none of this.
+    expect(
+      (
+        await refusal(
+          bot.token({ connection: "notes", principal: alice, tool: "notes", remoteTool: "search" }),
+        )
+      ).code,
+    ).toBe("not_granted");
+    expect(await bot.listTools(alice)).toEqual([]);
+    expect(await bot.connections.list({ principal: alice })).toEqual([]);
+    expect((await refusal(bot.connectors.available(alice))).code).toBe("not_granted");
+    expect((await refusal(bot.connectors.policy("notes", alice))).code).toBe("not_granted");
+    expect((await refusal(bot.connectUrl({ connection: "notes", principal: alice }))).code).toBe(
+      "not_granted",
+    );
+
+    expect(await web.connectors.delete("notes", root)).toEqual({ deleted: true, credentialsDeleted: 1 });
+    expect(await service.connect.connections.list({ connection: "notes" })).toEqual([]);
+  });
+
+  it("lets a person manage, and read, only their own personal connector", async () => {
+    // allowHosts never applies to a personal connector, so it names a public URL.
+    const mine = notes({
+      slug: "alices",
+      url: "https://mcp.example.com/mcp",
+      allowedGroups: [],
+      ownerScope: "user",
+      owner: alice,
+    });
+    await web.connectors.save(mine, alice);
+    expect((await web.connectors.get("alices", alice))!.owner).toEqual(alice);
+    expect((await refusal(web.connectors.get("alices", bob))).code).toBe("not_granted");
+    expect((await refusal(web.connectors.delete("alices", bob))).code).toBe("not_granted");
+    // A slug that can't be one gets the same answer as someone else's: a non-admin can't tell them apart.
+    expect((await raw("/v1/connectors/Not_A_Slug?actor=user:bob")).status).toBe(403);
+    expect((await raw("/v1/connectors/Not_A_Slug?actor=user:root")).status).toBe(400);
+    expect((await web.connectors.available(bob)).map((c) => c.slug)).toEqual([]);
+    expect(await web.connectors.delete("alices", alice)).toMatchObject({ deleted: true });
+  });
+
+  it("takes the largest valid connector body and refuses a larger one with 413", async () => {
+    const largest = JSON.stringify({ actor: root, connector: largestConnectorInput() });
+    expect(Buffer.byteLength(largest)).toBeLessThanOrEqual(adminBodyLimit());
+    const fits = await raw(`/v1/connectors/${"x".repeat(63)}`, { method: "PUT", body: largest });
+    // Not too large; refused for what it says (its slug doesn't match, its values aren't real).
+    expect(fits.status).toBe(400);
+    const over = await raw("/v1/connectors/notes", {
+      method: "PUT",
+      body: JSON.stringify({ actor: root, connector: { slug: "notes", pad: "x".repeat(adminBodyLimit()) } }),
+    });
+    expect(over.status).toBe(413);
+    // The other routes keep their own, smaller bound.
+    const token = await raw("/v1/token", {
+      method: "POST",
+      body: JSON.stringify({ pad: "x".repeat(adminBodyLimit()) }),
+    });
+    expect(token.status).toBe(413);
+  });
+
+  it("needs connections on a caller unless it has connectors", () => {
+    const base = { connections: {}, callers: {} as Record<string, unknown> };
+    expect(() => checkConfig({ ...base, callers: { a: { token: WEB_TOKEN, connections: [] } } })).toThrow(
+      /connections/,
+    );
+    expect(() =>
+      checkConfig({ ...base, callers: { a: { token: WEB_TOKEN, connections: [], connectors: true } } }),
+    ).not.toThrow();
+    expect(() =>
+      checkConfig({ ...base, callers: { a: { token: WEB_TOKEN, connections: ["x"] } }, allowHosts: "x" }),
+    ).toThrow(/allowHosts/);
+  });
+});

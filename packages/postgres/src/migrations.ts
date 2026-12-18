@@ -83,6 +83,33 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       );
     `,
   },
+  {
+    version: 3,
+    name: "connector_definitions",
+    // Self-serve connectors. Every write bumps the one revision row in the same transaction, so a
+    // process sees a change by reading one integer (docs/self-serve.md).
+    sql: `
+      CREATE TABLE $schema.connector_definitions (
+        slug text PRIMARY KEY CHECK (slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
+        id text NOT NULL,
+        version bigint NOT NULL,
+        data jsonb NOT NULL,
+        ciphertext text,
+        key_id text,
+        created_at timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL,
+        CHECK ((ciphertext IS NULL) = (key_id IS NULL))
+      );
+
+      CREATE TABLE $schema.connector_revision (
+        only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+        revision bigint NOT NULL
+      );
+      INSERT INTO $schema.connector_revision (only_row, revision) VALUES (true, 0);
+
+      ALTER TABLE $schema.audit_events ADD COLUMN remote_tool text;
+    `,
+  },
 ];
 
 /** A fixed key for the migration lock, so two processes never migrate at once. */

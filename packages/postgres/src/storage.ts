@@ -2,7 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   type AuditEvent,
+  type ConnectorDefinition,
   type CredentialRow,
+  checkSlug,
+  DefinitionsMissingError,
   type FlowKind,
   type FlowRow,
   nestedLockError,
@@ -11,9 +14,10 @@ import {
   type Principal,
   principalKey,
   type RegistrationRow,
+  type SaveDefinitionResult,
   type Storage,
 } from "@open-connect/core";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 
 /** setTimeout's longest delay; the heartbeat runs every third of the lease. */
@@ -42,6 +46,8 @@ export interface PostgresStorageOptions {
 const POLL_FIRST_MS = 25;
 const POLL_MAX_MS = 1_000;
 
+/** Postgres' SQLSTATE for a table that doesn't exist. */
+const UNDEFINED_TABLE = "42P01";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /*
@@ -112,6 +118,37 @@ function toRegistration(r: RegistrationRecord): RegistrationRow {
   };
 }
 
+const DEFINITION_COLUMNS = `slug, id, version::text AS version, data::text AS data, ciphertext, key_id,
+  ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
+
+interface DefinitionRecord {
+  slug: string;
+  id: string;
+  version: string;
+  data: string;
+  ciphertext: string | null;
+  key_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Columns hold what is looked up or sealed; the rest of the connector is one JSON value. */
+function toDefinition(r: DefinitionRecord): ConnectorDefinition {
+  return {
+    ...(JSON.parse(r.data) as Omit<
+      ConnectorDefinition,
+      "slug" | "id" | "version" | "clientSecret" | "createdAt" | "updatedAt"
+    >),
+    slug: r.slug,
+    id: r.id,
+    version: Number(r.version),
+    clientSecret:
+      r.ciphertext !== null && r.key_id !== null ? { ciphertext: r.ciphertext, keyId: r.key_id } : null,
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
+
 /** A credential lease this call chain holds, while the locked work runs. */
 interface Lease {
   connection: string;
@@ -145,8 +182,9 @@ function keyedQueue() {
  * Storage in your Postgres. Run `migrate()` (or `open-connect migrate`) first, as the role this
  * pool connects with.
  *
- * Every statement stands alone, so the pool can be a direct connection or any pooler, including
- * transaction mode (PgBouncer, Supabase's and Neon's pooled URLs). Credential locks are leases:
+ * Every statement stands alone, except connector writes, which are short transactions; so the pool
+ * can be a direct connection or any pooler, including transaction mode (PgBouncer, Supabase's and
+ * Neon's pooled URLs). Credential locks are leases:
  * rows in `credential_leases` with an expiry set by the database clock and renewed while the
  * locked work runs, so they hold across processes and lapse if the holder dies.
  */
@@ -170,6 +208,58 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
 
   async function query<R>(text: string, values: unknown[] = []): Promise<R[]> {
     return (await pool.query(text, values)).rows as R[];
+  }
+
+  /** A statement on the connector tables: a missing table means migration 3 hasn't run. */
+  async function onDefinitions<R>(run: () => Promise<R>): Promise<R> {
+    try {
+      return await run();
+    } catch (error) {
+      throw (error as { code?: unknown }).code === UNDEFINED_TABLE ? new DefinitionsMissingError() : error;
+    }
+  }
+
+  /**
+   * A connector write: one short transaction that first locks the revision row, so connector
+   * writes run one at a time and each statement after the lock sees every write before it. fn
+   * returns whether to commit; the result is what it found.
+   */
+  async function connectorWrite<R>(
+    fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
+  ): Promise<R> {
+    return onDefinitions(() => connectorTransaction(fn));
+  }
+
+  async function connectorTransaction<R>(
+    fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
+  ): Promise<R> {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+    // A client whose ROLLBACK failed may still be mid-transaction: destroy it, never pool it.
+    let broken = false;
+    try {
+      const { rows } = await client.query<{ revision: string }>(
+        `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row FOR UPDATE`,
+      );
+      if (!rows[0]) {
+        throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");
+      }
+      const { commit, result } = await fn(client, Number(rows[0].revision));
+      await client.query(commit ? "COMMIT" : "ROLLBACK");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {
+        broken = true;
+      });
+      throw error;
+    } finally {
+      client.release(broken);
+    }
   }
 
   /** The lease this call chain holds on (connection, principal), if any. */
@@ -439,10 +529,12 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     },
 
     async appendAudit(event) {
+      // remote_tool is named only when set, so audits work before migration 3 adds the column.
+      const remote = event.remoteTool !== undefined;
       await query(
         `INSERT INTO ${schema}.audit_events
-           (at, action, decision, connection, principal_type, principal_id, tool, code, caller)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+           (at, action, decision, connection, principal_type, principal_id, tool, code, caller${remote ? ", remote_tool" : ""})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9${remote ? ", $10" : ""})`,
         [
           time(event.at),
           event.action,
@@ -453,6 +545,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           event.tool ?? null,
           event.code ?? null,
           event.caller ?? null,
+          ...(remote ? [event.remoteTool] : []),
         ],
       );
     },
@@ -469,9 +562,11 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         tool: string | null;
         code: string | null;
         caller: string | null;
+        remote_tool: string | null;
       }>(
-        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller
-         FROM ${schema}.audit_events ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
+        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller,
+                to_jsonb(e) ->> 'remote_tool' AS remote_tool
+         FROM ${schema}.audit_events e ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
         limited ? [options.limit] : [],
       );
       return rows.map((r) => ({
@@ -483,6 +578,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           ? { principal: { type: r.principal_type, id: r.principal_id } }
           : {}),
         ...(r.tool !== null ? { tool: r.tool } : {}),
+        ...(r.remote_tool !== null ? { remoteTool: r.remote_tool } : {}),
         ...(r.code !== null ? { code: r.code } : {}),
         ...(r.caller !== null ? { caller: r.caller } : {}),
       }));
@@ -536,6 +632,116 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         [connection, issuer, from.ciphertext, from.keyId, to.ciphertext, to.keyId],
       );
       return rows.length > 0;
+    },
+
+    async listDefinitions() {
+      const rows = await onDefinitions(() =>
+        query<DefinitionRecord>(
+          `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions ORDER BY slug COLLATE "C"`,
+        ),
+      );
+      return rows.map(toDefinition);
+    },
+
+    async getDefinition(slug) {
+      const [row] = await onDefinitions(() =>
+        query<DefinitionRecord>(
+          `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions WHERE slug = $1`,
+          [slug],
+        ),
+      );
+      return row ? toDefinition(row) : null;
+    },
+
+    async saveDefinition(row, options = {}) {
+      checkSlug(row.slug);
+      const { slug, id, clientSecret, createdAt, updatedAt, ...data } = row;
+      const { version: _ignored, ...fields } = data as typeof data & { version?: number };
+      return connectorWrite<SaveDefinitionResult>(async (client, revision) => {
+        const refuse = (refused: "conflict" | "owner_limit") => ({ commit: false, result: { refused } });
+        if (options.expectedRevision !== undefined && options.expectedRevision !== revision) {
+          return refuse("conflict");
+        }
+        if (options.expectedVersion !== undefined) {
+          const { rows } = await client.query<{ version: string }>(
+            `SELECT version::text AS version FROM ${schema}.connector_definitions WHERE slug = $1`,
+            [slug],
+          );
+          const current = rows[0] ? Number(rows[0].version) : null;
+          if (current !== options.expectedVersion) return refuse("conflict");
+        }
+        if (options.ownerLimit !== undefined && row.ownerScope === "user" && row.owner) {
+          const { rows } = await client.query<{ owned: string }>(
+            `SELECT count(*)::text AS owned FROM ${schema}.connector_definitions
+              WHERE slug <> $1 AND data->>'ownerScope' = 'user'
+                AND data->'owner'->>'type' = $2 AND data->'owner'->>'id' = $3`,
+            [slug, row.owner.type, row.owner.id],
+          );
+          if (Number(rows[0]?.owned ?? 0) >= options.ownerLimit) return refuse("owner_limit");
+        }
+        const next = revision + 1;
+        await client.query(`UPDATE ${schema}.connector_revision SET revision = $1 WHERE only_row`, [next]);
+        await client.query(
+          `INSERT INTO ${schema}.connector_definitions (slug, id, version, data, ciphertext, key_id, created_at, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
+           ON CONFLICT (slug) DO UPDATE SET
+             id = EXCLUDED.id, version = EXCLUDED.version, data = EXCLUDED.data,
+             ciphertext = EXCLUDED.ciphertext, key_id = EXCLUDED.key_id,
+             created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+          [
+            slug,
+            id,
+            next,
+            JSON.stringify(fields),
+            clientSecret?.ciphertext ?? null,
+            clientSecret?.keyId ?? null,
+            time(createdAt),
+            time(updatedAt),
+          ],
+        );
+        return { commit: true, result: { revision: next } };
+      });
+    },
+
+    async deleteDefinition(slug, options = {}) {
+      return connectorWrite(async (client, revision) => {
+        const { rows } = await client.query(
+          `DELETE FROM ${schema}.connector_definitions
+            WHERE slug = $1 AND ($2::bigint IS NULL OR version = $2::bigint) RETURNING slug`,
+          [slug, options.expectedVersion ?? null],
+        );
+        if (rows.length === 0) return { commit: false, result: false };
+        await client.query(`UPDATE ${schema}.connector_revision SET revision = $1 WHERE only_row`, [
+          revision + 1,
+        ]);
+        return { commit: true, result: true };
+      });
+    },
+
+    async definitionsRevision() {
+      const [row] = await onDefinitions(() =>
+        query<{ revision: string }>(
+          `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row`,
+        ),
+      );
+      if (!row)
+        throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");
+      return Number(row.revision);
+    },
+
+    async swapDefinitionSecret(slug, from, to) {
+      return connectorWrite(async (client, revision) => {
+        const next = revision + 1;
+        const { rows } = await client.query(
+          `UPDATE ${schema}.connector_definitions SET ciphertext = $4, key_id = $5, version = $6
+            WHERE slug = $1 AND ciphertext = $2 AND key_id = $3
+           RETURNING slug`,
+          [slug, from.ciphertext, from.keyId, to.ciphertext, to.keyId, next],
+        );
+        if (rows.length === 0) return { commit: false, result: false };
+        await client.query(`UPDATE ${schema}.connector_revision SET revision = $1 WHERE only_row`, [next]);
+        return { commit: true, result: true };
+      });
     },
   };
 }

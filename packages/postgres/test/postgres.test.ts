@@ -44,7 +44,9 @@ function gate(): { promise: Promise<void>; open: () => void } {
 
 const pools: pg.Pool[] = [];
 function pool(max = 10): pg.Pool {
-  const p = new pg.Pool({ connectionString: url, max });
+  // Every test opens its own pools and they end only in afterAll, so idle clients close quickly
+  // to stay under Postgres's max_connections (100 by default) across the whole file.
+  const p = new pg.Pool({ connectionString: url, max, idleTimeoutMillis: 500 });
   pools.push(p);
   return p;
 }
@@ -78,6 +80,7 @@ describe.skipIf(!url)("postgres", () => {
     p: pg.Pool,
     keys: OpenConnectOptions["encryptionKeys"],
     clock: { now: number },
+    extra: Partial<OpenConnectOptions> = {},
   ) {
     const provider = fake!;
     return openConnect({
@@ -104,6 +107,7 @@ describe.skipIf(!url)("postgres", () => {
       },
       grants: { read: ["user:alice"] },
       now: () => new Date(clock.now),
+      ...extra,
     });
   }
 
@@ -135,6 +139,62 @@ describe.skipIf(!url)("postgres", () => {
     expect(c.token).toBe(a.token);
   });
 
+  it("keeps connections in code working before the connector migration has run, and refuses connector writes", async () => {
+    fake = await startFakeProvider();
+    const schema = await freshSchema();
+    const p = pool(2);
+    // The database as an older release left it: no migration 3.
+    await p.query(
+      `DROP TABLE "${schema}".connector_definitions, "${schema}".connector_revision;
+       ALTER TABLE "${schema}".audit_events DROP COLUMN remote_tool;
+       DELETE FROM "${schema}".schema_migrations WHERE version = 3`,
+    );
+    const errors: Error[] = [];
+    const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
+    const connect = await app(schema, p, { current: "k1", keys: { k1: key() } }, clock, {
+      grants: { read: ["user:alice"], "open-connect:admin": ["user:root"] },
+      onError: (error) => errors.push(error),
+      definitionsRefreshMs: 0,
+    });
+    await consent(connect);
+    const request = { connection: "linear", principal: alice, tool: "linear.search", remoteTool: "search" };
+    expect((await connect.token(request)).token).toBeDefined();
+    expect((await connect.token(request)).token).toBeDefined();
+    expect(await connect.listTools(alice)).toEqual(["linear.search"]);
+    expect(await connect.listAvailableConnectors(alice)).toEqual([]);
+    await expect(connect.connectorPolicy("notes", alice)).rejects.toMatchObject({ code: "not_granted" });
+    expect((await connect.audit.list({ limit: 1 }))[0]).toMatchObject({
+      action: "token",
+      decision: "allowed",
+    });
+    expect(errors.map((error) => error.message)).toEqual([expect.stringMatching(/run migrate/i)]);
+    const root: Principal = { type: "user", id: "root" };
+    const notes = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    };
+    for (const call of [
+      () => connect.admin.saveConnector(notes, root),
+      () => connect.admin.listConnectors(),
+      () => connect.admin.getConnector("notes"),
+      () => connect.admin.deleteConnector("notes", root),
+    ]) {
+      const error = await call().then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(Refusal);
+      expect(error).toMatchObject({ code: "unavailable" });
+    }
+    // Once migrated, connectors work, with no restart.
+    await migrate(pool(2), { schema });
+    await connect.admin.saveConnector(notes, root);
+    expect((await connect.admin.listConnectors()).connectors.map((c) => c.slug)).toEqual(["notes"]);
+  });
+
   it("finishes with a one-connection pool, because a lock holds no connection while its work runs", async () => {
     fake = await startFakeProvider({ expiresIn: 60 });
     const schema = await freshSchema();
@@ -154,6 +214,8 @@ describe.skipIf(!url)("postgres", () => {
     "audit_events",
     "client_registrations",
     "credential_leases",
+    "connector_definitions",
+    "connector_revision",
     "schema_migrations",
   ];
 
@@ -720,6 +782,135 @@ describe.skipIf(!url)("postgres", () => {
     } finally {
       await mcp.close();
     }
+  });
+
+  it("serves a connector from Postgres with its client secret sealed, and rotate-key re-seals it", async () => {
+    const mcp = await startFakeMcpServer();
+    const SECRET = "PLANTED-connector-secret-42";
+    mcp.clients.set("pre-registered", {
+      authMethod: "client_secret_basic",
+      secret: SECRET,
+      redirectUris: ["https://app.example.com/connect/callback"],
+    });
+    try {
+      const schema = await freshSchema();
+      const p = pool();
+      const k1 = key();
+      const k2 = key();
+      const make = (keys: { current: string; keys: Record<string, string> }) =>
+        openConnect({
+          storage: postgresStorage(p, { schema }),
+          encryptionKeys: keys,
+          baseUrl: "https://app.example.com/connect",
+          connections: {},
+          grants: { "open-connect:admin": ["user:root"] },
+          groups: () => ["support"],
+          // The fake MCP server listens on 127.0.0.1; connectors reach it only because it is listed.
+          allowHosts: ["127.0.0.1"],
+          definitionsRefreshMs: 0,
+        });
+      const before = make({ current: "k1", keys: { k1 } });
+      await before.admin.saveConnector(
+        {
+          slug: "notes",
+          name: "Notes",
+          protocol: "mcp",
+          url: mcp.serverUrl,
+          authMode: "user",
+          clientId: "pre-registered",
+          clientSecret: SECRET,
+          authorizationServer: mcp.url,
+          allowedGroups: ["support"],
+        },
+        { type: "user", id: "root" },
+      );
+      const link = await before.connectUrl({ connection: "notes", principal: alice });
+      const begun = await before.engine.beginConnect(new URL(link).searchParams.get("session")!);
+      if (begun.kind !== "redirect") throw new Error("expected a redirect");
+      await before.engine.finishConnect(
+        new URL(await mcp.approve(begun.url)).searchParams,
+        begun.browserNonce,
+      );
+      const request = { connection: "notes", principal: alice, tool: "notes" };
+      const token = (await before.token(request)).token;
+
+      const raw = await p.query(`SELECT * FROM "${schema}".connector_definitions`);
+      expect(raw.rows).toHaveLength(1);
+      expect(raw.rows[0].key_id).toBe("k1");
+      expect(JSON.stringify(raw.rows)).not.toContain(SECRET);
+      expect(JSON.stringify(raw.rows)).toContain("pre-registered");
+
+      process.env.OPEN_CONNECT_ENCRYPTION_KEYS = JSON.stringify({ current: "k2", keys: { k1, k2 } });
+      let out = "";
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string) => {
+        out += chunk;
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        expect(await main(["rotate-key", "--database-url", url!, "--schema", schema])).toBe(0);
+      } finally {
+        process.stdout.write = write;
+        delete process.env.OPEN_CONNECT_ENCRYPTION_KEYS;
+      }
+      expect(out).toContain("1 connector client secrets");
+      const resealed = await p.query(`SELECT key_id FROM "${schema}".connector_definitions`);
+      expect(resealed.rows.map((r) => r.key_id)).toEqual(["k2"]);
+      // A process with only the new key still loads the connector, so the token still comes back.
+      const after = make({ current: "k2", keys: { k2 } });
+      expect((await after.token(request)).token).toBe(token);
+      expect((await after.admin.listConnectors()).connectors[0]).toMatchObject({
+        active: true,
+        hasClientSecret: true,
+      });
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it("refuses text jsonb can't hold as a bad request, never a raw database error, and audits it", async () => {
+    const schema = await freshSchema();
+    const p = pool(2);
+    const errors: Error[] = [];
+    const connect = openConnect({
+      storage: postgresStorage(p, { schema }),
+      encryptionKeys: { current: "k", keys: { k: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: {},
+      grants: { "open-connect:admin": ["user:root"] },
+      onError: (error) => errors.push(error),
+    });
+    const notes = {
+      slug: "notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    } as const;
+    const attempts: [Record<string, unknown>, Principal][] = [
+      [
+        { ...notes, name: "Notes \uD800" },
+        { type: "user", id: "root" },
+      ],
+      [
+        { ...notes, name: "Notes", description: "\uDC00" },
+        { type: "user", id: "root" },
+      ],
+      [
+        { ...notes, name: "Notes" },
+        { type: "user", id: "ro\u0000ot" },
+      ],
+    ];
+    for (const [input, actor] of attempts) {
+      const outcome = await connect.admin.saveConnector(input, actor).then(
+        () => "saved",
+        (error: unknown) => `${(error as Error).name}:${(error as { code?: string }).code}`,
+      );
+      expect(outcome).toBe("OpenConnectError:bad_request");
+    }
+    expect(errors).toEqual([]);
+    expect((await p.query(`SELECT 1 FROM "${schema}".connector_definitions`)).rows).toEqual([]);
+    const audit = await p.query(`SELECT decision, code FROM "${schema}".audit_events`);
+    expect(audit.rows).toEqual(Array(3).fill({ decision: "refused", code: "bad_request" }));
   });
 
   it("rejects a schema name that isn't a plain identifier", () => {

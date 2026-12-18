@@ -1,8 +1,29 @@
 export type { AuthMode, ProviderOverrides, ProviderSpec, ResolvedProvider } from "./catalog.js";
 export { catalog, SUPPORTED_AUTH_MODES } from "./catalog.js";
-export { credentialAad, Keyring, registrationAad, type Sealed } from "./crypto.js";
+export {
+  ADMIN_CAPABILITY,
+  type ApprovalMode,
+  type ApprovalPolicy,
+  type AvailableConnector,
+  CONNECTOR_LIMITS,
+  CONNECTOR_SLUG,
+  type ConnectorAuthMode,
+  type ConnectorDefinition,
+  type ConnectorFields,
+  type ConnectorInfo,
+  type ConnectorInput,
+  type ConnectorOwnerScope,
+  type ConnectorPolicy,
+  type ConnectorProtocol,
+  type ConnectorStatus,
+  connectorCapability,
+  type IdentityRule,
+  largestConnectorInput,
+  type ToolFilter,
+} from "./connectors.js";
+export { connectorAad, credentialAad, Keyring, registrationAad, type Sealed } from "./crypto.js";
 export type { ConnectSessionInput } from "./engine.js";
-export { FLOW_TTL_MS, FORM_MODES } from "./engine.js";
+export { DEFAULT_DEFINITIONS_REFRESH_MS, FLOW_TTL_MS, FORM_MODES } from "./engine.js";
 export type { OpenConnectErrorCode, RefusalCode, RefusalDetails } from "./errors.js";
 export { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 export { type InstallationInfo, type InstallationLookup, MAX_TOKEN_REPOSITORIES } from "./github.js";
@@ -10,6 +31,7 @@ export { BlockedUrl, createGuardedFetch, GuardedFetchError, type GuardedFetchOpt
 export { type ConnectionInfo, type OpenConnect, openConnect } from "./open-connect.js";
 export { PROVIDER_TIMEOUT_MS } from "./provider-http.js";
 export { type RotateResult, rotateKeys } from "./rotate.js";
+export type { AdminCallOptions, SaveConnectorOptions } from "./self-serve.js";
 export { type SlackManifestScopes, type SlackSyncResult, slackConfigConnection } from "./slack.js";
 export type {
   AuditDecision,
@@ -19,9 +41,11 @@ export type {
   FlowKind,
   FlowRow,
   RegistrationRow,
+  SaveDefinitionOptions,
+  SaveDefinitionResult,
   Storage,
 } from "./storage.js";
-export { memoryStorage, nestedLockError } from "./storage.js";
+export { checkSlug, DefinitionsMissingError, memoryStorage, nestedLockError } from "./storage.js";
 export type {
   ConnectionDefinition,
   EncryptionKeys,
