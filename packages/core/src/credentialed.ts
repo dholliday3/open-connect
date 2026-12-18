@@ -608,6 +608,8 @@ export interface DeriveInput {
   connectionConfig: Record<string, string>;
   refreshToken?: string | undefined;
   fetch: typeof fetch;
+  /** The pinned, guarded fetch, for a URL whose host comes from a credential value or an earlier answer. */
+  guardedFetch: typeof fetch;
   now: number;
   /** Checks a URL whose host comes from a credential value or an earlier answer, before it is fetched. */
   checkUrl: (url: string, field: string) => Promise<void>;
@@ -662,7 +664,8 @@ async function send(
   }
   let response: Response;
   try {
-    response = await input.fetch(url, {
+    // A checked host is fetched pinned to the address checked: DNS may answer differently the second time.
+    response = await (check ? input.guardedFetch : input.fetch)(url, {
       method: step.method,
       headers,
       body: body ?? null,

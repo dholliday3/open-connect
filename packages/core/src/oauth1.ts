@@ -47,10 +47,15 @@ function baseUri(url: URL): string {
  * The Authorization header for one request (RFC 5849 §3.5.1). A fresh nonce and timestamp each time,
  * so a header is only good for the request it was made for.
  */
-export function oauth1Header(request: OAuth1Request, keys: OAuth1Keys, at: number): string {
+export function oauth1Header(
+  request: OAuth1Request,
+  keys: OAuth1Keys,
+  at: number,
+  nonce = randomBytes(16).toString("hex"),
+): string {
   const protocol: Record<string, string> = {
     oauth_consumer_key: keys.consumerKey,
-    oauth_nonce: randomBytes(16).toString("hex"),
+    oauth_nonce: nonce,
     oauth_signature_method: keys.method,
     oauth_timestamp: String(Math.floor(at / 1000)),
     oauth_version: "1.0",

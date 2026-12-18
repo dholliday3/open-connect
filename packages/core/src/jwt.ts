@@ -51,7 +51,10 @@ export function publicKeyFingerprint(key: KeyObject): string {
 }
 
 /** The JWS algorithms (RFC 7518 §3.1) signJwt makes, with the digest and key type each uses. */
-const JWS: Record<string, { digest: string; key: "hmac" | "rsa" | "rsa-pss" | "ec"; size?: number }> = {
+const JWS: Record<
+  string,
+  { digest: string; key: "hmac" | "rsa" | "rsa-pss" | "ec"; size?: number; curve?: string }
+> = {
   HS256: { digest: "sha256", key: "hmac" },
   HS384: { digest: "sha384", key: "hmac" },
   HS512: { digest: "sha512", key: "hmac" },
@@ -61,9 +64,10 @@ const JWS: Record<string, { digest: string; key: "hmac" | "rsa" | "rsa-pss" | "e
   PS256: { digest: "sha256", key: "rsa-pss", size: 32 },
   PS384: { digest: "sha384", key: "rsa-pss", size: 48 },
   PS512: { digest: "sha512", key: "rsa-pss", size: 64 },
-  ES256: { digest: "sha256", key: "ec" },
-  ES384: { digest: "sha384", key: "ec" },
-  ES512: { digest: "sha512", key: "ec" },
+  // RFC 7518 §3.4: each ES algorithm names its curve.
+  ES256: { digest: "sha256", key: "ec", curve: "prime256v1" },
+  ES384: { digest: "sha384", key: "ec", curve: "secp384r1" },
+  ES512: { digest: "sha512", key: "ec", curve: "secp521r1" },
 };
 
 export const JWS_ALGORITHMS: readonly string[] = Object.keys(JWS);
@@ -110,11 +114,13 @@ export function signJwt(
     throw new OpenConnectError("config_error", `${where}: the signing key isn't a readable PEM private key.`);
   }
   const type = key.asymmetricKeyType;
-  const fits = spec.key === "rsa-pss" ? type === "rsa" || type === "rsa-pss" : type === spec.key;
+  const fits =
+    (spec.key === "rsa-pss" ? type === "rsa" || type === "rsa-pss" : type === spec.key) &&
+    (spec.curve === undefined || key.asymmetricKeyDetails?.namedCurve === spec.curve);
   if (!fits) {
     throw new OpenConnectError(
       "config_error",
-      `${where}: ${alg} needs ${spec.key === "ec" ? "an EC" : "an RSA"} private key.`,
+      `${where}: ${alg} needs ${spec.key === "ec" ? `an EC (${spec.curve})` : "an RSA"} private key.`,
     );
   }
   const signature = sign(spec.digest, input, {

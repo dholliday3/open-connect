@@ -139,6 +139,7 @@ export interface SignRequest {
 
 /** RFC 9110 §9: the methods a signed request may name. */
 const SIGN_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const LONE_SURROGATE = /\p{Cs}/u;
 
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
 export const FLOW_TTL_MS = 10 * 60 * 1000;
@@ -2322,6 +2323,7 @@ export function createEngine(options: OpenConnectOptions) {
       connectionConfig: def.connectionConfig ?? {},
       refreshToken,
       fetch: fetchFor(connection),
+      guardedFetch: isStatic(connection) ? orgProviderFetch : fetchFor(connection),
       now: now(),
       checkUrl: (url, field) => credentialUrlCheck(connection, url, field),
     });
@@ -2477,7 +2479,8 @@ export function createEngine(options: OpenConnectOptions) {
         expiresAt: made.expiresAt,
         createdAt: previous?.createdAt ?? at,
         updatedAt: at,
-        refreshedAt: null,
+        // A token made just now: its lifetime counts from here, not from the first connect.
+        refreshedAt: made.expiresAt !== null ? at : null,
       });
     });
     await audit({
@@ -2633,9 +2636,15 @@ export function createEngine(options: OpenConnectOptions) {
     if (typeof method !== "string" || !SIGN_METHODS.has(method.toUpperCase())) {
       throw refuse(`request.method must be one of ${[...SIGN_METHODS].join(", ")}.`);
     }
+    // A lone surrogate has no UTF-8 form, so it can't be percent-encoded into the signature.
     if (
       form !== undefined &&
-      (!form || typeof form !== "object" || Object.values(form).some((value) => typeof value !== "string"))
+      (!form ||
+        typeof form !== "object" ||
+        Array.isArray(form) ||
+        Object.entries(form).some(
+          ([name, value]) => typeof value !== "string" || LONE_SURROGATE.test(name + value),
+        ))
     ) {
       throw refuse("request.form must map names to text.");
     }

@@ -1,9 +1,11 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { type FakeRare, publicKeyOf, startFakeRare } from "@open-connect/fake-provider";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { credentialedProblem } from "../src/credentialed.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
+import { signJwt } from "../src/jwt.js";
+import { oauth1Header } from "../src/oauth1.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
 import type { ConnectionDefinition, OpenConnectOptions } from "../src/types.js";
@@ -236,6 +238,41 @@ describe("TWO_STEP: refusals", () => {
     );
     expect(internal.message).toMatch(/token_url/);
   });
+
+  it("fetches a typed host through the guarded fetch, not the one the connection's own URLs use", async () => {
+    // The app's fetch stands in for a resolver that answers an internal address at fetch time:
+    // `rebind.invalid` doesn't resolve when checked, then reaches the fake on 127.0.0.1.
+    const reached: string[] = [];
+    const routing: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      reached.push(url);
+      return fetch(url.replace("https://rebind.invalid", fake.url), init);
+    };
+    const m = make(
+      {
+        typed: twoStep({
+          token_url: "https://${credentials.username}/login",
+          credentials: {
+            username: { type: "string", title: "Host" },
+            password: { type: "string", title: "P", secret: true },
+          },
+        }),
+      },
+      { fetch: routing },
+    );
+    const refused = await refusalOf(
+      m.connect.engine.saveCredentials({
+        connection: "typed",
+        principal: alice,
+        credentials: { username: "rebind.invalid", password: LOGIN.password },
+      }),
+    );
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).not.toContain("rebind.invalid");
+    expect(reached).toEqual([]);
+    expect(fake.calls).not.toContain("POST /login");
+    await expectNoLeak(m, LOGIN.password);
+  });
 });
 
 describe("TWO_STEP: tokens reach the provider", () => {
@@ -256,6 +293,15 @@ describe("TWO_STEP: tokens reach the provider", () => {
     expect(later.token).not.toBe(first.token);
     expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(2);
     await expectNoLeak(m, LOGIN.password, first.token, later.token);
+  });
+
+  it("uses the token a reconnect just made rather than logging in again", async () => {
+    const m = make({ zoom: twoStep() });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    m.clock.now += 3 * 3600_000;
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(2);
   });
 
   it("keeps a session cookie sealed and sends it as the catalog's cookie header (SAP Business One)", async () => {
@@ -392,6 +438,21 @@ describe("JWT: a token signed from the credential", () => {
     ).toMatch(/token\.header\.alg is EdDSA/);
   });
 
+  it("refuses an EC key on another curve than the algorithm names, without repeating the key", () => {
+    const pem = generateKeyPairSync("ec", { namedCurve: "secp384r1" })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    let error: unknown;
+    try {
+      signJwt("ES256", pem, {}, {}, "here");
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(OpenConnectError);
+    expect((error as Error).message).toMatch(/ES256 needs an EC \(prime256v1\)/);
+    expect((error as Error).message).not.toContain(pem.split("\n")[1]!);
+  });
+
   it("signs Ghost's HS256 admin token with the key's secret half, fresh before it expires", async () => {
     const m = make({ ghost: ghost() });
     // The fake checks the JWT's exp against the real clock.
@@ -492,6 +553,49 @@ describe("OAUTH1: three-legged sign-in, requests signed inside open-connect", ()
     return begun;
   }
 
+  it("signs the published OAuth 1.0a examples' base strings (OAuth Core 1.0 A.5, RFC 5849 §3.4.1.1)", () => {
+    const param = (header: string, name: string) =>
+      decodeURIComponent(new RegExp(`${name}="([^"]*)"`).exec(header)?.[1] ?? "");
+    const photos = oauth1Header(
+      { method: "GET", url: "http://photos.example.net/photos?file=vacation.jpg&size=original" },
+      {
+        consumerKey: "dpf43f3p2l4k3l03",
+        consumerSecret: "kd94hf93k423kf44",
+        token: "nnch734d00sl2jdk",
+        tokenSecret: "pfkkdhi9sl3r4s00",
+        method: "HMAC-SHA1",
+      },
+      1191242096_000,
+      "kllo9940pd9333jh",
+    );
+    expect(param(photos, "oauth_signature")).toBe("tR3+Ty81lMeYAr/Fid0kMTYa/WM=");
+    // RFC 5849's request: duplicate names across the query and the form, "+" and "%20", an encoded "=".
+    // Its base string, plus the oauth_version=1.0 open-connect always sends; realm is not signed.
+    const base =
+      "POST&http%3A%2F%2Fexample.com%2Frequest&a2%3Dr%2520b%26a3%3D2%2520q%26a3%3Da%26b5%3D%253D%25253D%26c%2540%3D%26c2%3D%26oauth_consumer_key%3D9djdj82h48djs9d2%26oauth_nonce%3D7d8f3e4a%26oauth_signature_method%3DHMAC-SHA1%26oauth_timestamp%3D137131201%26oauth_token%3Dkkk9d7dh3k39sjv7%26oauth_version%3D1.0";
+    const example = oauth1Header(
+      {
+        method: "post",
+        url: "http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b",
+        form: { c2: "", a3: "2 q" },
+      },
+      {
+        consumerKey: "9djdj82h48djs9d2",
+        consumerSecret: "j49sj3j29djd",
+        token: "kkk9d7dh3k39sjv7",
+        tokenSecret: "dh893hdasih9",
+        method: "HMAC-SHA1",
+        realm: "Example",
+      },
+      137131201_000,
+      "7d8f3e4a",
+    );
+    expect(param(example, "oauth_signature")).toBe(
+      createHmac("sha1", "j49sj3j29djd&dh893hdasih9").update(base).digest("base64"),
+    );
+    expect(example).toMatch(/^OAuth realm="Example", /);
+  });
+
   it("refuses PLAINTEXT signing, which would hand callers the secrets", () => {
     expect(() => make({ discogs: { provider: "discogs", clientId: "k", clientSecret: "s" } })).toThrow(
       /PLAINTEXT/,
@@ -568,6 +672,36 @@ describe("OAUTH1: three-legged sign-in, requests signed inside open-connect", ()
     // The token secret and consumer secret never leave open-connect.
     expect(JSON.stringify(signed)).not.toContain(fake.quirks.consumerSecret);
     await expectNoLeak(m, fake.quirks.consumerSecret);
+  });
+
+  it("refuses a request that leaves the API base's path, or a form it can't encode", async () => {
+    const m = make({
+      trello: {
+        ...trello(),
+        overrides: { ...trello().overrides, proxy: { base_url: `${fake.url}/api/members` } },
+      },
+    });
+    const begun = await begin(m);
+    const callback = new URL(fake.approveOAuth1(begun.url));
+    await m.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    const sign = (request: { method: string; url: string; form?: Record<string, string> }) =>
+      m.connect.token({ connection: "trello", principal: alice, tool: "trello.read", request });
+    for (const url of [
+      `${fake.url}/api/members/../admin`,
+      `${fake.url}/api/members/%2e%2e/admin`,
+      `${fake.url}/api/members\\..\\admin`,
+      `${fake.url}/api/membersX`,
+      `${fake.url}/api/members%2F..%2Fadmin`,
+      `${fake.url.replace("http://", "http://user@")}/api/members/me`,
+    ]) {
+      expect((await refusalOf(sign({ method: "GET", url }))).code).toBe("not_granted");
+    }
+    const lone = await refusalOf(
+      sign({ method: "POST", url: `${fake.url}/api/members/me`, form: { name: "\ud800" } }),
+    );
+    expect(lone.code).toBe("not_granted");
+    expect(lone.message).toMatch(/request\.form/);
+    expect(m.errors).toEqual([]);
   });
 });
 
