@@ -21,6 +21,8 @@ export interface ProviderHosts {
   signInDomains: string[];
   /** Name words that tell it from others of its brand (`drive` in google-drive); empty for the brand itself. */
   tokens: string[];
+  /** Registrable domains its catalog entry puts a template in front of (`${subdomain}.zendesk.com`): their subdomains are its customers'. */
+  tenantDomains: string[];
 }
 
 /** Where a tool source is served from, and the words that name it. */
@@ -32,8 +34,9 @@ export interface MatchCandidate {
   /**
    * Who published it, for a registry entry, whose claim must be the provider's: the registrable domain
    * its namespace proves (`com.notion/…` is notion.com), or the GitHub account of an `io.github.*` name.
+   * `namespace` is the domain the registry checked, which can be a subdomain (`mcp.cloudflare.com`).
    */
-  publisher?: { domain?: string; githubOwner?: string };
+  publisher?: { domain?: string; namespace?: string; githubOwner?: string };
   /** An OpenAPI spec's API, without version words (`graph` for graph and graph-beta): one API per spec. */
   family?: string;
   /** Lower-case words from its host, name and path. */
@@ -99,11 +102,12 @@ export function words(text: string): string[] {
 export function templateHosts(
   template: unknown,
   registrable: RegistrableDomain,
-): { hosts: string[]; domains: string[] } {
+): { hosts: string[]; domains: string[]; templated: string[] } {
   const hosts: string[] = [];
   const domains: string[] = [];
+  const templated: string[] = [];
   // Some entries hold an object where a URL usually is (token_url by grant type): no host to read.
-  if (typeof template !== "string") return { hosts, domains };
+  if (typeof template !== "string") return { hosts, domains, templated };
   for (const alternative of template.split(" || ")) {
     const authority = /^https?:\/\/([^/?#]+)/i.exec(alternative.trim())?.[1];
     if (!authority || authority.includes("@")) continue;
@@ -124,9 +128,12 @@ export function templateHosts(
     if (!suffix.startsWith(".") || !plainHost(suffix.slice(1))) continue;
     const domain = registrable(suffix.slice(1));
     // `${tenant}.zendesk.com` names zendesk.com; `${tenant}.com` or `api.${domain}` names nothing.
-    if (domain && suffix.endsWith(`.${domain}`)) domains.push(domain);
+    if (domain && suffix.endsWith(`.${domain}`)) {
+      domains.push(domain);
+      templated.push(domain);
+    }
   }
-  return { hosts, domains };
+  return { hosts, domains, templated };
 }
 
 /** A DNS name with at least one dot, not an IP address. */
@@ -152,10 +159,12 @@ export function providerHosts(
 ): ProviderHosts {
   const hosts = new Set<string>();
   const domains = new Set<string>();
+  const tenant = new Set<string>();
   for (const template of [spec.proxy?.base_url, spec.mcp_server_url]) {
     const found = templateHosts(template, registrable);
     for (const host of found.hosts) hosts.add(host);
     for (const domain of found.domains) domains.add(domain);
+    for (const domain of found.templated) tenant.add(domain);
   }
   for (const listed of spec.allowed_hosts ?? []) {
     if (typeof listed !== "string") continue;
@@ -165,10 +174,12 @@ export function providerHosts(
   // Sign-in hosts count only when named after the provider: some sign in through a shared identity service.
   const signIn = new Set<string>();
   for (const template of [spec.authorization_url, spec.token_url]) {
-    for (const domain of templateHosts(template, registrable).domains) {
+    const found = templateHosts(template, registrable);
+    for (const domain of found.domains) {
       if (!domains.has(domain) && namedAfter(domain, name, String(spec.display_name ?? "")))
         signIn.add(domain);
     }
+    for (const domain of found.templated) tenant.add(domain);
   }
   const labels = new Set([...domains, ...signIn].flatMap((domain) => words(domain)));
   const slug = words(name).filter((word) => !GENERIC_TOKENS.has(word));
@@ -179,6 +190,7 @@ export function providerHosts(
     domains: [...domains].sort(),
     signInDomains: [...signIn].sort(),
     tokens: [...new Set(specific.filter((word) => !labels.has(word)))].sort(),
+    tenantDomains: [...tenant].sort(),
   };
 }
 
@@ -228,13 +240,30 @@ export function apiFamily(api: string): string {
     .join("-");
 }
 
+/** A registry publisher's claim to be the provider, from its name alone (no host rules). */
+function namesProvider(
+  publisher: NonNullable<MatchCandidate["publisher"]>,
+  name: string,
+  where: ProviderHosts,
+): boolean {
+  const domain = publisher.domain;
+  if (domain && (where.domains.includes(domain) || where.signInDomains.includes(domain))) return true;
+  return !!publisher.githubOwner && ownerNamedAfter(publisher.githubOwner, name, where);
+}
+
 /**
  * Matches each candidate to the providers it belongs to: by its host (`host`) or a host under the
  * provider's domain (`domain`). A registry entry counts only when its publisher is the provider: its
  * namespace is on the provider's domain (`publisher` when its host is elsewhere), or it is an
  * `io.github.*` account named after the provider serving from the provider's own host or domain. So a
- * server called notion-mcp on someone else's host, or someone else's server on a platform that hosts
- * them (mcp.apify.com), belongs to no provider.
+ * server called notion-mcp on someone else's host belongs to no provider.
+ *
+ * A GitHub account's name is only taken to be the provider's, so it counts only where the provider
+ * alone serves: never on a host the registry also lists under publishers that aren't the provider
+ * (mcp.apify.com runs anyone's actor), nor on a customer's subdomain of a domain the catalog puts a
+ * template in front of (`${subdomain}.zendesk.com`). On such a domain a namespace proves the
+ * provider only when it is the domain itself or one of the provider's own hosts: anyone with a
+ * customer subdomain can pass the registry's HTTP check for it.
  *
  * When providers of different products share a domain (Atlassian's Jira and Confluence, Google's APIs),
  * a candidate goes only to those whose product words it has. Failing that, an MCP server serves the
@@ -248,6 +277,7 @@ export function matchCandidates<C extends MatchCandidate>(
 ): Map<string, { candidate: C; match: MatchKind }[]> {
   const byHost = new Map<string, string[]>();
   const byDomain = new Map<string, string[]>();
+  const tenantDomains = new Set<string>();
   const add = (index: Map<string, string[]>, key: string, name: string) => {
     const list = index.get(key);
     if (list) list.push(name);
@@ -256,25 +286,56 @@ export function matchCandidates<C extends MatchCandidate>(
   for (const [name, where] of providers) {
     for (const host of where.hosts) add(byHost, host, name);
     for (const domain of [...where.domains, ...where.signInDomains]) add(byDomain, domain, name);
+    for (const domain of where.tenantDomains) tenantDomains.add(domain);
   }
   const families = new Map<string, Set<string>>();
+  // Every registry publisher listing a server on each host, once each.
+  const publishersOn = new Map<string, Map<string, NonNullable<MatchCandidate["publisher"]>>>();
   for (const candidate of candidates) {
+    if (candidate.host && candidate.publisher) {
+      const set = publishersOn.get(candidate.host) ?? new Map();
+      const { domain, namespace, githubOwner } = candidate.publisher;
+      set.set(`${domain ?? ""} ${namespace ?? ""} ${githubOwner ?? ""}`, candidate.publisher);
+      publishersOn.set(candidate.host, set);
+    }
     if (candidate.family === undefined || !candidate.host) continue;
     const set = families.get(candidate.host) ?? new Set<string>();
     set.add(candidate.family);
     families.set(candidate.host, set);
   }
+  const soleOnHost = new Map<string, boolean>();
+  /** Whether every publisher the registry lists on this host is the provider. */
+  const providerAlone = (host: string, name: string) => {
+    const key = `${host} ${name}`;
+    let alone = soleOnHost.get(key);
+    if (alone === undefined) {
+      const where = providers.get(name)!;
+      alone = [...(publishersOn.get(host)?.values() ?? [])].every((p) => namesProvider(p, name, where));
+      soleOnHost.set(key, alone);
+    }
+    return alone;
+  };
   const out = new Map<string, { candidate: C; match: MatchKind }[]>();
   for (const candidate of candidates) {
     const { publisher } = candidate;
-    const owns = (name: string, domain: string | undefined) => {
+    const claimed = (name: string) => {
+      if (!publisher) return true;
       const where = providers.get(name)!;
-      return !!domain && (where.domains.includes(domain) || where.signInDomains.includes(domain));
+      const ownHost = !!candidate.host && where.hosts.includes(candidate.host);
+      const { domain } = publisher;
+      if (domain && (where.domains.includes(domain) || where.signInDomains.includes(domain))) {
+        const namespace = publisher.namespace ?? domain;
+        if (namespace === domain || !tenantDomains.has(domain) || where.hosts.includes(namespace))
+          return true;
+      }
+      if (!publisher.githubOwner || !candidate.host) return false;
+      const onTenant = !ownHost && tenantDomains.has(candidate.hostDomain ?? "");
+      return (
+        !onTenant &&
+        ownerNamedAfter(publisher.githubOwner, name, where) &&
+        providerAlone(candidate.host, name)
+      );
     };
-    const claimed = (name: string) =>
-      !publisher ||
-      owns(name, publisher.domain) ||
-      (!!publisher.githubOwner && ownerNamedAfter(publisher.githubOwner, name, providers.get(name)!));
     const found = new Map<string, MatchKind>();
     const note = (names: string[] | undefined, kind: MatchKind) => {
       for (const name of names ?? []) if (!found.has(name) && claimed(name)) found.set(name, kind);
@@ -316,6 +377,9 @@ export function matchCandidates<C extends MatchCandidate>(
   return out;
 }
 
+/** Query parameter names that carry a credential. Our list, from common API conventions. */
+const CREDENTIAL_PARAM = /^(api[-_]?key|key|token|access[-_]?token|auth|secret|password|sig|signature)$/i;
+
 /** One server as the MCP registry's `GET /v0.1/servers` lists it (the fields read here). */
 export interface RegistryEntry {
   server: {
@@ -341,11 +405,12 @@ export interface RegistryRemote extends MatchCandidate {
  * The remote endpoints of registry servers that open-connect could connect to: active, streamable HTTP
  * or SSE, https, and a fixed URL. Package-only servers (stdio, run beside the agent from npm or PyPI)
  * have none: open-connect connects to remote servers only. A URL with `{variables}` is skipped too, as
- * a connector needs one URL.
+ * a connector needs one URL, and so is one whose query names a credential (`?api_key=`), which the
+ * index would otherwise commit.
  */
 export function registryRemotes(entries: readonly RegistryEntry[], registrable: RegistrableDomain) {
   const remotes: RegistryRemote[] = [];
-  const skipped = { inactive: 0, packageOnly: 0, templated: 0, notHttps: 0 };
+  const skipped = { inactive: 0, packageOnly: 0, templated: 0, notHttps: 0, credentialInUrl: 0 };
   for (const entry of entries) {
     const status = entry._meta?.["io.modelcontextprotocol.registry/official"]?.status;
     if (status !== undefined && status !== "active") {
@@ -362,7 +427,10 @@ export function registryRemotes(entries: readonly RegistryEntry[], registrable: 
     const namespace = namespaceDomain(entry.server.name);
     const domain = namespace ? registrable(namespace) : null;
     const owner = githubOwner(entry.server.name);
-    const publisher = { ...(domain ? { domain } : {}), ...(owner ? { githubOwner: owner } : {}) };
+    const publisher = {
+      ...(domain ? { domain, namespace: namespace! } : {}),
+      ...(owner ? { githubOwner: owner } : {}),
+    };
     for (const remote of listed) {
       if (remote.url.includes("{")) {
         skipped.templated++;
@@ -377,6 +445,10 @@ export function registryRemotes(entries: readonly RegistryEntry[], registrable: 
       }
       if (url.protocol !== "https:" || url.username || url.password) {
         skipped.notHttps++;
+        continue;
+      }
+      if ([...url.searchParams.keys()].some((key) => CREDENTIAL_PARAM.test(key))) {
+        skipped.credentialInUrl++;
         continue;
       }
       const host = url.hostname.toLowerCase();

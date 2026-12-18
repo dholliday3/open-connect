@@ -22,6 +22,7 @@ import {
   type ConnectorDefinition,
   type ConnectorFields,
   connectorCapability,
+  openApiAuthProblem,
   synthesize,
 } from "./connectors.js";
 import {
@@ -126,16 +127,6 @@ const DEAD_CLIENT_ERROR = "invalid_client";
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
 /** Auth modes whose connect flow is a form the person fills in. */
 export const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
-/** The catalog auth modes an openapi connector may use: every mode a connection in code runs but MCP (its own protocol). */
-const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
-  "OAUTH2",
-  "API_KEY",
-  "BASIC",
-  "OAUTH2_CC",
-  "JWT",
-  "TWO_STEP",
-  "APP",
-]);
 
 /** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
 export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
@@ -539,23 +530,11 @@ export function createEngine(options: OpenConnectOptions) {
           : "provider isn't in the catalog.",
       );
     }
-    if (fields.protocol === "mcp" ? !MCP_MODES.has(mode) : !OPENAPI_CONNECTOR_MODES.has(mode)) {
-      throw fail(
-        fields.protocol === "mcp"
-          ? "provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC)."
-          : `provider uses auth mode ${mode}, which open-connect can't run for a connector (${[...OPENAPI_CONNECTOR_MODES].join(", ")} only).`,
-      );
+    if (fields.protocol === "mcp" && !MCP_MODES.has(mode)) {
+      throw fail("provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC).");
     }
-    // Signed and app modes run code written per provider, as for a connection in code.
-    const signedMode = mode === "JWT" || mode === "TWO_STEP";
-    if (signedMode && !isSignedProvider(providerName)) {
-      throw fail(
-        `provider uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
-      );
-    }
-    if (mode === "APP" && providerName !== "github-app") {
-      throw fail('auth mode APP is supported only for provider "github-app".');
-    }
+    const authProblem = fields.protocol === "openapi" ? openApiAuthProblem(providerName, mode) : undefined;
+    if (authProblem) throw fail(authProblem);
     const overrides = synthesize(fields).connection.overrides;
     // The entry as catalog.get sees it: an MCP connector's url replaces the catalog's server URL.
     const merged: ProviderSpec = overrides
@@ -618,7 +597,7 @@ export function createEngine(options: OpenConnectOptions) {
         throw fail("this provider needs clientId and clientSecret, the app's client credentials.");
       }
     }
-    if (signedMode || mode === "APP") {
+    if (mode === "JWT" || mode === "TWO_STEP" || mode === "APP") {
       if (!appToken) {
         throw fail(
           mode === "APP"
@@ -2679,7 +2658,8 @@ export function createEngine(options: OpenConnectOptions) {
      * The MCP servers and OpenAPI specs a connector for this provider could use, best first, from the
      * committed tool-source index (docs/self-serve.md, "Tool sources"). Empty for an unknown provider.
      */
-    toolSources: (name: string) => toolSourcesFor(name, catalog.spec(name)),
+    toolSources: (name: string) =>
+      toolSourcesFor(name, catalog.spec(name), (entry) => catalog.spec(entry) !== undefined),
   };
 }
 

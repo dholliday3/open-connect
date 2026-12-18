@@ -140,6 +140,13 @@ describe("connectors through the service and the client", () => {
     for (const call of [() => web.providers.list(alice), () => web.providers.toolSources("linear", alice)]) {
       expect((await refusal(call())).code).toBe("not_granted");
     }
+    const audit = await service.connect.audit.list({ limit: 4 });
+    expect(audit.map((e) => `${e.action} ${e.decision} ${e.caller}`).sort()).toEqual([
+      "provider_list refused bot",
+      "provider_list refused web",
+      "provider_tool_sources refused bot",
+      "provider_tool_sources refused web",
+    ]);
     expect((await raw("/v1/providers")).status).toBe(400);
 
     const { providers } = await web.providers.list(root);

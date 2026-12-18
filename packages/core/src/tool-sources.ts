@@ -1,4 +1,5 @@
 import type { ProviderSpec } from "./catalog.js";
+import { openApiAuthProblem } from "./connectors.js";
 import type { MatchKind } from "./providers/tool-source-match.js";
 import { TOOL_SOURCES, TOOL_SOURCES_SNAPSHOT } from "./providers/tool-sources.data.js";
 import { OPENAPI_MAX_BYTES } from "./remote-tools.js";
@@ -79,11 +80,35 @@ const LICENSES: Record<ToolSourceRecord["source"], string> = {
 /** When the index was built and from what. */
 export const toolSourcesSnapshot = TOOL_SOURCES_SNAPSHOT;
 
-function problemOf(record: ToolSourceRecord): string | undefined {
+/** The fixed hosts of the provider's API base URL, or null when a template picks the host (a tenant's subdomain). */
+function baseHosts(spec: ProviderSpec): string[] | null {
+  const base = spec.proxy?.base_url;
+  if (typeof base !== "string") return [];
+  const hosts: string[] = [];
+  for (const alternative of base.split(" || ")) {
+    const host = /^https?:\/\/([^/?#]+)/i.exec(alternative.trim())?.[1]?.toLowerCase();
+    if (!host || host.includes("${")) return null;
+    hosts.push(host.replace(/:\d+$/, ""));
+  }
+  return hosts;
+}
+
+function problemOf(provider: string, spec: ProviderSpec, record: ToolSourceRecord): string | undefined {
   if (record.kind === "openapi") {
-    return record.bytes > OPENAPI_MAX_BYTES
-      ? `The spec is ${record.bytes} bytes, over the ${OPENAPI_MAX_BYTES} open-connect reads.`
-      : undefined;
+    if (record.bytes > OPENAPI_MAX_BYTES) {
+      return `The spec is ${record.bytes} bytes, over the ${OPENAPI_MAX_BYTES} open-connect reads.`;
+    }
+    const auth = openApiAuthProblem(provider, spec.auth_mode);
+    if (auth) return `An openapi connector can't sign in to this provider: ${auth}`;
+    // The connector calls the catalog's base URL, never the spec's servers.
+    const hosts = baseHosts(spec);
+    if (hosts?.length === 0) {
+      return "The provider's catalog entry has no API base URL, so an openapi connector has nowhere to call.";
+    }
+    if (hosts && !hosts.includes(record.host)) {
+      return `The spec describes the API at ${record.host}, but an openapi connector calls the provider's base URL on ${hosts.join(" or ")}.`;
+    }
+    return undefined;
   }
   if (record.transport === "sse") {
     return "The server speaks the older HTTP+SSE transport; open-connect speaks streamable HTTP only.";
@@ -109,14 +134,14 @@ function rank(source: ToolSource): number {
   return (source.problem ? 10 : 0) + base;
 }
 
-function toSource(provider: string, record: ToolSourceRecord): ToolSource {
+function toSource(provider: string, spec: ProviderSpec, record: ToolSourceRecord): ToolSource {
   const connector: ToolSourceConnector =
     record.kind === "openapi"
       ? { protocol: "openapi", provider, specUrl: record.specUrl }
       : record.provider !== undefined
         ? { protocol: "mcp", provider: record.provider }
         : { protocol: "mcp", url: record.url };
-  const problem = problemOf(record);
+  const problem = problemOf(provider, spec, record);
   return { ...record, connector, license: LICENSES[record.source], ...(problem ? { problem } : {}) };
 }
 
@@ -124,13 +149,20 @@ function toSource(provider: string, record: ToolSourceRecord): ToolSource {
  * The tool sources the index knows for a provider, best first: an MCP server on its own domain, then
  * one its publisher proved it owns, then an OpenAPI spec on its API host, then on its domain. A
  * provider whose own entry is an MCP server lists that server first. Nothing here is fetched or saved.
+ * `resolves` says which catalog entries the caller's catalog has: a catalog MCP entry it lacks (Nango's,
+ * with the fallback off) is left out, as a save naming it would be refused.
  */
-export function toolSourcesFor(provider: string, spec: ProviderSpec | undefined): ToolSource[] {
+export function toolSourcesFor(
+  provider: string,
+  spec: ProviderSpec | undefined,
+  resolves: (name: string) => boolean = () => true,
+): ToolSource[] {
   if (!spec) return [];
   return rankToolSources(
     provider,
     spec,
     Object.hasOwn(TOOL_SOURCES, provider) ? TOOL_SOURCES[provider]! : [],
+    resolves,
   );
 }
 
@@ -139,8 +171,11 @@ export function rankToolSources(
   provider: string,
   spec: ProviderSpec,
   indexed: readonly ToolSourceRecord[],
+  resolves: (name: string) => boolean = () => true,
 ): ToolSource[] {
-  const records = [...indexed];
+  const records = indexed.filter(
+    (record) => record.kind !== "mcp" || record.provider === undefined || resolves(record.provider),
+  );
   const own = spec.mcp_server_url;
   if (own && !own.includes("${") && !records.some((r) => r.kind === "mcp" && r.provider === provider)) {
     records.unshift({
@@ -157,7 +192,7 @@ export function rankToolSources(
   const mcpOnly = spec.auth_mode === "MCP_OAUTH2" || spec.auth_mode === "MCP_OAUTH2_GENERIC";
   return records
     .filter((record) => !(mcpOnly && record.kind === "openapi"))
-    .map((record) => toSource(provider, record))
+    .map((record) => toSource(provider, spec, record))
     .map((source, index) => ({ source, index }))
     .sort((a, b) => rank(a.source) - rank(b.source) || a.index - b.index)
     .map(({ source }) => source);

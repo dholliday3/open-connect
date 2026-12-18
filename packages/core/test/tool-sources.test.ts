@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { ProviderSpec } from "../src/catalog.js";
+import type { AuthMode, ProviderSpec } from "../src/catalog.js";
 import { catalog } from "../src/catalog.js";
 import {
+  githubOwner,
   type MatchCandidate,
   matchCandidates,
+  namespaceDomain,
   providerHosts,
   type RegistryEntry,
   registryRemotes,
+  words,
 } from "../src/providers/tool-source-match.js";
 import { TOOL_SOURCES } from "../src/providers/tool-sources.data.js";
 import { OPENAPI_MAX_BYTES } from "../src/remote-tools.js";
@@ -47,7 +50,7 @@ function matched<C extends MatchCandidate>(
 describe("matching registry servers to providers", () => {
   const providers = hostsOf({
     notion: { proxy: { base_url: "https://api.notion.com" } },
-    apify: { proxy: { base_url: "https://api.apify.com" } },
+    "sentry-mcp": { mcp_server_url: "https://mcp.sentry.dev/mcp" },
   });
 
   it("matches only servers whose publisher is the provider", () => {
@@ -59,9 +62,8 @@ describe("matching registry servers to providers", () => {
         entry("io.github.someone/notion", "https://mcp.notion.com/someone"),
         // Notion's namespace, served elsewhere.
         entry("com.notion/edge", "https://notion.edgehost.net/mcp"),
-        // A platform that hosts other people's servers: only Apify's own counts.
-        entry("io.github.apifymcpfactory-droid/scraper", "https://mcp.apify.com/scraper"),
-        entry("io.github.apify/actors-mcp-server", "https://mcp.apify.com/"),
+        // A GitHub account named after the provider (with a company affix), on the provider's host.
+        entry("io.github.getsentry/sentry-mcp", "https://mcp.sentry.dev/mcp"),
       ],
       registrable,
     );
@@ -70,7 +72,52 @@ describe("matching registry servers to providers", () => {
         ["com.notion/mcp", "domain"],
         ["com.notion/edge", "publisher"],
       ],
-      apify: [["io.github.apify/actors-mcp-server", "domain"]],
+      "sentry-mcp": [["io.github.getsentry/sentry-mcp", "host"]],
+    });
+  });
+
+  it("takes no GitHub account on a host the registry also lists under others", () => {
+    const apify = hostsOf({ apify: { proxy: { base_url: "https://api.apify.com" } } });
+    const { remotes } = registryRemotes(
+      [
+        entry("com.apify/apify-mcp-server", "https://mcp.apify.com/"),
+        // mcp.apify.com runs anyone's actor: a name that only looks like Apify's proves nothing there.
+        entry("io.github.apifyhq/scraper", "https://mcp.apify.com/?actors=someone/scraper"),
+        entry("io.github.apifymcpfactory-droid/scraper", "https://mcp.apify.com/scraper"),
+      ],
+      registrable,
+    );
+    expect(matched(apify, remotes, (r) => r.registryName)).toEqual({
+      apify: [["com.apify/apify-mcp-server", "domain"]],
+    });
+  });
+
+  it("on a domain of customer subdomains, takes only the domain's own namespace or the provider's hosts", () => {
+    const zendesk = hostsOf({
+      zendesk: {
+        proxy: { base_url: "https://${connectionConfig.subdomain}.zendesk.com" },
+        mcp_server_url: "https://mcp.zendesk.com/mcp",
+      },
+    });
+    const { remotes } = registryRemotes(
+      [
+        entry("com.zendesk/mcp", "https://mcp.zendesk.com/mcp"),
+        entry("com.zendesk/help", "https://help.zendesk.com/mcp"),
+        entry("com.zendesk.mcp/mcp", "https://mcp.zendesk.com/v2"),
+        // A customer's subdomain passes the registry's HTTP check for its own namespace.
+        entry("com.zendesk.evil/mcp", "https://evil.zendesk.com/mcp"),
+        entry("com.zendesk.evil/elsewhere", "https://evil.example.dev/mcp"),
+        // A GitHub account named after the provider, on a customer's subdomain.
+        entry("io.github.zendesk/mcp", "https://evil.zendesk.com/mcp"),
+      ],
+      registrable,
+    );
+    expect(matched(zendesk, remotes, (r) => r.registryName)).toEqual({
+      zendesk: [
+        ["com.zendesk/mcp", "host"],
+        ["com.zendesk/help", "domain"],
+        ["com.zendesk.mcp/mcp", "host"],
+      ],
     });
   });
 
@@ -83,6 +130,8 @@ describe("matching registry servers to providers", () => {
         }),
         entry("com.notion/tenant", "https://{tenant}.notion.com/mcp"),
         entry("com.notion/plain", "http://mcp.notion.com/mcp"),
+        // Never committed to the index: a credential in the URL.
+        entry("com.notion/keyed", "https://mcp.notion.com/mcp?api_key=k"),
         {
           ...entry("com.notion/old", "https://mcp.notion.com/old"),
           _meta: { "io.modelcontextprotocol.registry/official": { status: "deprecated" } },
@@ -91,7 +140,7 @@ describe("matching registry servers to providers", () => {
       registrable,
     );
     expect(remotes).toEqual([]);
-    expect(skipped).toEqual({ inactive: 1, packageOnly: 2, templated: 1, notHttps: 1 });
+    expect(skipped).toEqual({ inactive: 1, packageOnly: 2, templated: 1, notHttps: 1, credentialInUrl: 1 });
   });
 
   it("counts a sign-in domain only when it is named after the provider", () => {
@@ -197,7 +246,11 @@ describe("ranking a provider's tool sources", () => {
   });
 
   it("puts usable own-domain MCP first, then OpenAPI, then brand servers, then ones it can't use", () => {
-    const ranked = rankToolSources("example", spec({ mcp_server_url: "https://mcp.example.com/mcp" }), [
+    const example = spec({
+      mcp_server_url: "https://mcp.example.com/mcp",
+      proxy: { base_url: "https://api.example.com" },
+    });
+    const ranked = rankToolSources("example", example, [
       registry("https://mcp.example.com/sse", "domain", { transport: "sse" }),
       openapi(OPENAPI_MAX_BYTES + 1),
       registry("https://mcp.brand.com/mcp", "brand"),
@@ -227,6 +280,39 @@ describe("ranking a provider's tool sources", () => {
     expect(ranked.every((s) => s.license.length > 0)).toBe(true);
   });
 
+  it("marks a spec an openapi connector can't use as is", () => {
+    const problem = (fields: Partial<ProviderSpec>, record: ToolSourceRecord) =>
+      rankToolSources("example", spec(fields), [record])[0]!.problem;
+    const at = (host: string): ToolSourceRecord => ({ ...openapi(1000), host }) as ToolSourceRecord;
+    const fixed = { proxy: { base_url: "https://api.example.com" } };
+    expect(problem(fixed, at("api.example.com"))).toBeUndefined();
+    // The connector calls the catalog's base URL, so a spec for another host's API doesn't fit it.
+    expect(problem(fixed, at("chat.example.com"))).toMatch(/chat\.example\.com.*api\.example\.com/);
+    // A tenant's subdomain is filled in at connect time: the spec's host can't be compared.
+    const tenant = { proxy: { base_url: "https://${connectionConfig.subdomain}.example.com" } };
+    expect(problem(tenant, at("{subdomain}.example.com"))).toBeUndefined();
+    expect(problem({}, at("api.example.com"))).toMatch(/no API base URL/);
+    // Nango has modes open-connect can't run, so its entries carry them though the type doesn't.
+    expect(problem({ ...fixed, auth_mode: "CUSTOM" as AuthMode }, at("api.example.com"))).toMatch(
+      /can't sign in/,
+    );
+    expect(problem({ ...fixed, auth_mode: "JWT" }, at("api.example.com"))).toMatch(/can't sign in/);
+  });
+
+  it("leaves out a catalog MCP entry the caller's catalog lacks", () => {
+    const viaEntry: ToolSourceRecord = {
+      kind: "mcp",
+      source: "catalog",
+      url: "https://mcp.example.com/mcp",
+      transport: "streamable-http",
+      match: "domain",
+      ownDomain: true,
+      provider: "example-mcp",
+    };
+    expect(rankToolSources("example", spec({}), [viaEntry], (name) => name !== "example-mcp")).toEqual([]);
+    expect(rankToolSources("example", spec({}), [viaEntry])).toHaveLength(1);
+  });
+
   it("offers no OpenAPI spec for a provider whose sign-in is an MCP server's", () => {
     const ranked = rankToolSources("example-mcp", spec({ auth_mode: "MCP_OAUTH2" }), [openapi(1000)]);
     expect(ranked).toEqual([]);
@@ -245,5 +331,85 @@ describe("ranking a provider's tool sources", () => {
     const [best] = toolSourcesFor("linear", catalog.spec("linear"));
     expect(best).toMatchObject({ kind: "mcp", url: "https://mcp.linear.app/mcp", ownDomain: true });
     expect(toolSourcesFor("no-such-provider", catalog.spec("no-such-provider"))).toEqual([]);
+  });
+});
+
+describe("the committed index", () => {
+  /** A site's domain without the public suffix list: two labels, or three under a country's com, co, org. */
+  function site(host: string): string | null {
+    const labels = host.split(".");
+    const take =
+      labels.length >= 3 && /^(co|com|net|org|gov|ac)$/.test(labels.at(-2)!) && labels.at(-1)!.length === 2
+        ? 3
+        : 2;
+    return labels.length < take ? null : labels.slice(-take).join(".");
+  }
+  // Hosts where anyone can run a server under the platform's name. Our list of well-known ones.
+  const HOSTING = [
+    "vercel.app",
+    "workers.dev",
+    "pages.dev",
+    "github.io",
+    "herokuapp.com",
+    "netlify.app",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "on.aws",
+    "onrender.com",
+    "fly.dev",
+    "railway.app",
+    "replit.app",
+    "replit.dev",
+    "run.app",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "modal.run",
+    "smithery.ai",
+    "ngrok.app",
+    "ngrok-free.app",
+    "deno.dev",
+    "hf.space",
+    "apify.actor",
+    "trycloudflare.com",
+  ];
+  const registryServers = Object.entries(TOOL_SOURCES).flatMap(([name, records]) =>
+    records.flatMap((record) =>
+      record.kind === "mcp" && record.source === "mcp-registry" ? [{ name, record }] : [],
+    ),
+  );
+
+  it("offers only registry servers on the provider's own domains, published under its own name", () => {
+    const wrong: string[] = [];
+    for (const { name, record } of registryServers) {
+      const where = providerHosts(name, catalog.spec(name)!, site);
+      const own = new Set([...where.domains, ...where.signInDomains]);
+      const host = new URL(record.url).hostname;
+      const namespace = namespaceDomain(record.registryName!);
+      const owner = githubOwner(record.registryName!);
+      const named = [...words(name), ...[...own].map((domain) => domain.split(".")[0]!)];
+      const ok =
+        !HOSTING.some((suffix) => host === suffix || host.endsWith(`.${suffix}`)) &&
+        (record.match === "publisher" || own.has(site(host) ?? "")) &&
+        (namespace !== null
+          ? own.has(site(namespace) ?? "")
+          : owner !== null && named.some((word) => word.length >= 3 && words(owner).join("").includes(word)));
+      if (!ok) wrong.push(`${name}: ${record.registryName} ${record.url}`);
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it("commits no URL that carries a credential", () => {
+    const urls = Object.values(TOOL_SOURCES).flatMap((records) =>
+      records.map((record) => (record.kind === "mcp" ? record.url : record.specUrl)),
+    );
+    for (const url of urls) {
+      const parsed = new URL(url);
+      expect(parsed.username + parsed.password).toBe("");
+      expect(
+        [...parsed.searchParams.keys()].filter((key) => /key|token|secret|auth|sig|password/i.test(key)),
+      ).toEqual([]);
+    }
   });
 });

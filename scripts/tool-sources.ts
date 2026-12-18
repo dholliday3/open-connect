@@ -146,7 +146,9 @@ async function registryServers(): Promise<{ entries: RegistryEntry[]; pages: num
     ) as { servers: RegistryEntry[]; metadata: { nextCursor?: string } };
     entries.push(...page.servers);
     pages++;
-    cursor = page.servers.length > 0 ? page.metadata.nextCursor : undefined;
+    const next = page.servers.length > 0 ? page.metadata.nextCursor : undefined;
+    if (next !== undefined && next === cursor) throw new Error(`The registry gave cursor ${next} twice.`);
+    cursor = next;
     if (pages % 100 === 0) console.error(`registry: ${entries.length} servers`);
   } while (cursor);
   return { entries, pages };
@@ -247,7 +249,10 @@ async function apisGuruCandidates(
     const head = JSON.parse(
       await cached(`apisguru-${sha}-${path}`, async () => {
         const response = await get(specUrl, { range: `bytes=0-${HEAD_BYTES - 1}` });
-        if (!response.ok) return JSON.stringify({ bytes: 0, text: "" });
+        // A spec list.json names but the commit lacks is skipped; any other failure stops the run, so a
+        // passing outage never drops specs from the index (or from the cache).
+        if (response.status === 404) return JSON.stringify({ bytes: 0, text: "" });
+        if (!response.ok) throw new Error(`${specUrl} answered ${response.status}.`);
         const total = /\/(\d+)$/.exec(response.headers.get("content-range") ?? "")?.[1];
         const text = await response.text();
         return JSON.stringify({ bytes: Number(total ?? text.length), text });
@@ -349,7 +354,10 @@ async function main() {
       const before = seen.get(key);
       if (!before || (before.match !== "host" && match === "host")) seen.set(key, out as ToolSourceRecord);
     }
-    const records = [...seen.values()].sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+    // Code-unit order, not the locale's, so every machine writes the same file.
+    const records = [...seen.values()].sort((a, b) =>
+      sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0,
+    );
     if (records.length > 0) index[name] = records;
   }
 
