@@ -127,9 +127,9 @@ Any failure in steps 2 to 5 is a `provider_error` refusal that names the check t
 
 **Host rules.** A malicious MCP server or authorization server could point open-connect's server-side calls at the app's own network. So every URL from discovery (the authorization servers, the endpoints) and every URL the SDK fetches is checked. open-connect follows redirects itself, checks every hop, follows only same-origin hops (a request can carry a code, a verifier, a refresh token or a client secret) and stops after 20, the Fetch standard's limit:
 - **Dev mode,** when the configured MCP server URL is itself loopback (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`): https anywhere, plain http only to loopback, private or link-local hosts. No DNS check.
-- **Otherwise:** https only. Refused: the names `localhost` and `*.localhost`, and IP literals that are loopback, unspecified (0.0.0.0/8, `::`), private (RFC 1918, `fc00::/7`), link-local (169.254.0.0/16, `fe80::/10`) or CGNAT (100.64.0.0/10), IPv4-mapped IPv6 included. Before each fetch the host name is looked up, and the fetch is refused if any address is in those ranges or the name doesn't resolve.
+- **Otherwise:** https only. Refused: the names `localhost` and `*.localhost`, and IP literals that are loopback, unspecified (0.0.0.0/8, `::`), private (RFC 1918, `fc00::/7`), link-local (169.254.0.0/16, `fe80::/10`) or CGNAT (100.64.0.0/10), IPv4-mapped IPv6 included. A host name is refused if any address it resolves to is in those ranges, or if it doesn't resolve.
+- These calls go through the guarded fetch (§9), so the address checked is the address connected to. With an injected `fetch` (tests, custom transports) the name is looked up before each hop instead, and DNS rebinding between that lookup and the injected fetch's own isn't stopped.
 - This refusal carries no `providerStatus`, so it reveals nothing about what answers on an internal port.
-- **Limit:** the lookup and the connect are separate, so DNS rebinding between them isn't stopped. Closing that needs the connect pinned to the checked address.
 
 **Mix-up (RFC 9207).** The state row records whether the authorization server advertises `authorization_response_iss_parameter_supported`. At the callback, a present `iss` that isn't the issuer exactly is always refused, and a missing `iss` is refused when the server advertised it. Both are a `flow_error`, and no code is exchanged.
 
@@ -494,6 +494,24 @@ Grants and tools live in config, so they are reviewed like code.
 
 - **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential and registration, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
 - **Logs:** never contain tokens, codes or secrets. Tests check redaction on the error paths.
+
+### Outbound URLs from outside the code
+
+URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers today; OpenAPI specs and OAuth endpoints stored in the database next) are fetched with `createGuardedFetch` from `@open-connect/core`:
+
+- **https only,** and no user name or password in the URL.
+- **No internal address:** IP literals in the ranges of the MCP host rules (§4) are refused before any connect, and so are `localhost` and `*.localhost`.
+- **Pinned DNS:** the socket's own lookup (an undici `Agent` with `connect.lookup`) resolves the name, refuses it if any address is internal, and hands the vetted addresses to the connect. The address checked is the address connected to, so DNS rebinding can't swap in an internal one. undici is a runtime dependency of `core` for this: its own `fetch` with its own `Agent`, so it doesn't depend on which undici the running Node bundles.
+- **Redirects:** followed by hand, same origin only, each hop checked, at most 20 (the Fetch standard's limit). Authorization and Cookie headers never reach another origin, since cross-origin redirects are refused.
+- **Limits:** the provider timeout (30 seconds, §4) and, when asked, `maxBytes` on the response body.
+- **Refusals** are `BlockedUrl`, a `provider_error` `Refusal` whose message never names the URL, a header or a query.
+- **The escape hatch** for tests and self-hosted internal providers is `allowHosts`: exact names, IP addresses or CIDR ranges that may be internal and may use http. Empty by default.
+
+**What it doesn't cover:**
+- An injected `fetch`. It isn't pinned; the MCP calls look the name up before each hop instead.
+- `HTTP_PROXY` and `HTTPS_PROXY`. The guarded fetch connects directly; behind an egress proxy, inject a `fetch` and enforce the rules at the proxy.
+- Public addresses that reach something private, such as a cloud load balancer in front of an internal service. Only the address ranges are checked.
+- Calls to catalog URLs (token endpoints, Slack, GitHub, Google). They come from the pinned catalog or the code, not from runtime input, and still use `options.fetch` or global fetch.
 
 ## 10. The catalog
 

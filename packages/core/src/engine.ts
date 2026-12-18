@@ -223,7 +223,7 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
   }
-  const mcp = createMcp({ fetch: fetchImpl, keyring, storage, now, callbackUrl });
+  const mcp = createMcp({ fetch: options.fetch, keyring, storage, now, callbackUrl });
   const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
   for (const [name, def] of Object.entries(options.connections)) {
     if (isSignedProvider(def.provider)) signed.prepare(name, def);

@@ -184,6 +184,21 @@ describe("MCP hosts outside dev mode", () => {
     });
   });
 
+  it("without an injected fetch, refuses a server whose name resolves to loopback at the connect", async () => {
+    dns.answers.set("mcp.example.com", "127.0.0.1");
+    const engine = createEngine({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: { linear: { provider: "linear-mcp", overrides: { mcp_server_url: MCP } } },
+    });
+    const link = await engine.connectUrl({ connection: "linear", principal: alice });
+    const refused = await engine.beginConnect(new URL(link).searchParams.get("session")!).catch((e) => e);
+    expect(refused).toBeInstanceOf(Refusal);
+    expect((refused as Refusal).message).toMatch(/resolves to a loopback, private or link-local address/);
+    expect((refused as Refusal).providerStatus).toBeUndefined();
+  });
+
   it("refuses a host that doesn't resolve", async () => {
     dns.answers.set("auth.example.com", new Error("ENOTFOUND"));
     const s = stub(AS);
