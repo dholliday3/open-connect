@@ -2,7 +2,6 @@ import type { AuthMode, CatalogSource } from "./catalog.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
 import { type PermissionLevel, permissionsOf } from "./github.js";
-import { isSignedProvider, SIGNED_PROVIDERS } from "./signed.js";
 import type { ConnectionDefinition, IdentityRule, Principal, ToolDefinition } from "./types.js";
 import { principalKey } from "./types.js";
 
@@ -34,16 +33,17 @@ export const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
   "JWT",
   "TWO_STEP",
   "APP",
+  "OAUTH1",
+  "TBA",
+  "SIGNATURE",
+  "BILL",
+  "NONE",
 ]);
 
 /** Why an openapi connector can't sign in to this provider, or undefined when it can. */
 export function openApiAuthProblem(provider: string, mode: AuthMode): string | undefined {
   if (!OPENAPI_CONNECTOR_MODES.has(mode)) {
     return `provider uses auth mode ${mode}, which open-connect can't run for a connector (${[...OPENAPI_CONNECTOR_MODES].join(", ")} only).`;
-  }
-  // Signed and app modes run code written per provider, as for a connection in code.
-  if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(provider)) {
-    return `provider uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`;
   }
   if (mode === "APP" && provider !== "github-app")
     return 'auth mode APP is supported only for provider "github-app".';

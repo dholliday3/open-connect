@@ -1,10 +1,12 @@
 import {
+  CREDENTIAL_MODES,
   type DeferredField,
   type FieldSchema,
   learnedKeys,
   type ProviderSpec,
   type ResolvedProvider,
 } from "./catalog.js";
+import { strings } from "./credentialed.js";
 import { hostOf } from "./net.js";
 
 /**
@@ -15,6 +17,7 @@ export type ConfigPosition = "url" | "host" | "host-end" | "host-part" | "port" 
 
 /** The catalog URL fields the engine fills, and proxy.base_url. Each must come out https and public. */
 export const FILLED_URL_FIELDS = [
+  "request_url",
   "authorization_url",
   "token_url",
   "refresh_url",
@@ -25,7 +28,22 @@ export const FILLED_URL_FIELDS = [
 ] as const;
 
 /** Text templates filled before a token call; a key one of them needs is required. */
-const PARAM_FIELDS = ["authorization_params", "token_params", "refresh_params", "token_headers"] as const;
+const PARAM_FIELDS = [
+  "authorization_params",
+  "token_params",
+  "refresh_params",
+  "token_headers",
+  "request_params",
+] as const;
+
+/** Credentialed entries' other templates: filled at each token request, a value that isn't there left out. */
+const OPTIONAL_TEXT = [
+  "refresh_token_params",
+  "refresh_token_headers",
+  "assertion",
+  "token",
+  "additional_steps",
+] as const;
 
 /** RFC 1035 §2.3.4: a label is at most 63 octets; letters, digits and "-" (RFC 952, RFC 1123). */
 const LABEL = "[A-Za-z0-9-]{1,63}";
@@ -98,7 +116,7 @@ function templatesOf(spec: ProviderSpec): Template[] {
     }
   }
   for (const field of PARAM_FIELDS) {
-    for (const [name, value] of Object.entries(spec[field] ?? {})) {
+    for (const [name, value] of Object.entries((spec[field] ?? {}) as Record<string, unknown>)) {
       if (typeof value === "string") {
         out.push({
           field: `${field}.${name}`,
@@ -108,6 +126,13 @@ function templatesOf(spec: ProviderSpec): Template[] {
           required: true,
           droppable: false,
         });
+      }
+    }
+  }
+  if (CREDENTIAL_MODES.has(spec.auth_mode)) {
+    for (const field of OPTIONAL_TEXT) {
+      for (const [where, template] of strings(spec[field], field)) {
+        out.push({ field: where, template, url: false, required: false, droppable: false });
       }
     }
   }
@@ -247,7 +272,8 @@ export function secretConfigKeys(spec: ProviderSpec, provider: string): Set<stri
 }
 
 /** Fields that only go to the provider's token endpoint or API in a request, never to a read or a browser. */
-const PRIVATE_FIELD = /^(token_params|refresh_params|token_headers|proxy\.headers)\.|^signing$/;
+const PRIVATE_FIELD =
+  /^(token_params|refresh_params|token_headers|refresh_token_params|refresh_token_headers|request_params|assertion|additional_steps|proxy\.headers)\.|^signing$/;
 
 function given(config: Record<string, string>, key: string): boolean {
   return Object.hasOwn(config, key) && config[key] !== "";
@@ -371,7 +397,14 @@ export function connectionConfigProblem(
     // catalog.get leaves out a URL built from a value learned per credential (a GitHub installation id).
     if (droppable && alternatives.flatMap(configOf).some((key) => learned.has(key) && !given(config, key)))
       continue;
-    const missing = [...new Set(configOf(alternatives[0] ?? []).filter((key) => !given(config, key)))];
+    // A credentialed request leaves out a parameter whose optional key isn't set, as Nango's runtime does.
+    const optional = (key: string) =>
+      CREDENTIAL_MODES.has(spec.auth_mode) &&
+      !field.includes("_url") &&
+      spec.connection_config?.[key]?.optional === true;
+    const missing = [
+      ...new Set(configOf(alternatives[0] ?? []).filter((key) => !given(config, key) && !optional(key))),
+    ];
     const blocked = missing.find((key) => unsettable(spec, key) !== undefined);
     if (blocked !== undefined) {
       return `the catalog's ${field} needs connectionConfig.${blocked}, which a connector can't set (${unsettable(spec, blocked)}), so this provider needs a connection in code.`;

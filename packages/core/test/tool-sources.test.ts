@@ -296,7 +296,13 @@ describe("ranking a provider's tool sources", () => {
     expect(problem({ ...fixed, auth_mode: "CUSTOM" as AuthMode }, at("api.example.com"))).toMatch(
       /can't sign in/,
     );
-    expect(problem({ ...fixed, auth_mode: "JWT" }, at("api.example.com"))).toMatch(/can't sign in/);
+    expect(problem({ ...fixed, auth_mode: "AWS_SIGV4" as AuthMode }, at("api.example.com"))).toMatch(
+      /can't sign in/,
+    );
+    // APP runs only for github-app, whatever the mode list says.
+    expect(problem({ ...fixed, auth_mode: "APP" }, at("api.example.com"))).toMatch(/can't sign in/);
+    // The catalog's JWT and two-step entries run generically since PR #20.
+    expect(problem({ ...fixed, auth_mode: "JWT" }, at("api.example.com"))).toBeUndefined();
   });
 
   it("leaves out a catalog MCP entry the caller's catalog lacks", () => {

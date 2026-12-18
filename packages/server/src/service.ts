@@ -281,6 +281,7 @@ export function createService(options: ServiceOptions): Service {
       ...(body.remoteTool !== undefined ? { remoteTool: body.remoteTool } : {}),
       ...(body.repositories !== undefined ? { repositories: body.repositories } : {}),
       ...(body.permissions !== undefined ? { permissions: body.permissions } : {}),
+      ...(body.request !== undefined ? { request: body.request } : {}),
       caller: caller.name,
       refusalLinks: caller.refusalLinks,
     } as TokenRequest;

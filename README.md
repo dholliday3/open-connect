@@ -102,8 +102,10 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | ClickHouse Cloud (`clickhouse`) | basic auth | key id and secret as Basic | fake provider | not run |
 | GrowthBook (`growthbook`), Sybill (`sybill`) | API key | connect form, `baseUrl` | fake provider | not run |
 | Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
+| `TWO_STEP`, `JWT`, `SIGNATURE`, `BILL` catalog entries (AgencyZoom, Tableau, Epic, Ghost, Emarsys, Bill: 88 of Nango's entries) | the catalog's declared token request or JWT | connect form, token from the declared request (follow-up steps, JWT assertions, cookies), made again when it expires | a fake login, JWT-bearer endpoint and API | not run |
+| OAuth 1.0a (`twitter`, `garmin`), NetSuite TBA (`netsuite-tba`) | signed requests | three-legged sign-in (OAuth 1.0a), and an `Authorization` header signed for each request the caller names; the secrets stay in open-connect | a fake OAuth 1.0a provider | not run |
 
-Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, and narrowing a Google user token to one tool's scopes.
+Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; catalog token requests with an XML body or a SAML assertion, credentials in the API query string, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes.
 
 ## License
 
