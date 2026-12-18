@@ -548,6 +548,8 @@ One provider's entry comes from one catalog: fields are never merged across the 
 
 **License.** The fallback comes from a package published by Nango whose repo is under the Elastic License 2.0; operators who sell a managed service should review it and can turn the fallback off. open-connect's own catalog doesn't come from Nango.
 
+**Tool sources.** A catalog entry says how to sign in, not what to call. A generated index (`pnpm tool-sources`) maps catalog providers to MCP servers from the official MCP registry and OpenAPI specs from APIs.guru's directory, both CC0 data, matched only to the provider's own hosts, domains and registry namespaces. `connect.engine.toolSources(name)` reads it, and admins get it through `GET /v1/providers/:name/tool-sources`. It suggests sources and never picks one: [self-serve.md](self-serve.md#tool-sources).
+
 **How an entry is written.** Each value comes from the provider's own developer docs or discovery metadata (RFC 8414 `/.well-known/oauth-authorization-server`, OpenID `/.well-known/openid-configuration`, MCP `/.well-known/oauth-protected-resource`), and the entry lists those pages in `source`. Nango's data is never the source of a value. Entries were compared with Nango's afterwards only to flag disagreements, and each disagreement was settled by reading the provider's docs again.
 
 - `verified: true` means every value in the entry was found in those pages. An unverified entry has a `note` saying what couldn't be confirmed (docs behind a sign-in, conflicting pages). A value that couldn't be found is left out, never guessed.

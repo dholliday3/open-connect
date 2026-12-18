@@ -1,3 +1,4 @@
+import type { AuthMode, CatalogSource } from "./catalog.js";
 import type { createChecks } from "./checks.js";
 import {
   ADMIN_CAPABILITY,
@@ -20,6 +21,12 @@ import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { type McpProbe, mcpServerUrl } from "./mcp.js";
 import type { RemoteToolInfo, RemoteToolList } from "./remote-tools.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
+import {
+  type ToolSource,
+  type ToolSourceSummary,
+  toolSourceSummary,
+  toolSourcesSnapshot,
+} from "./tool-sources.js";
 import { type Principal, principalKey } from "./types.js";
 
 type Checks = ReturnType<typeof createChecks>;
@@ -96,6 +103,25 @@ function target(def: ConnectorFields): string {
     def.appId ?? null,
     def.slackTeamId ?? null,
   ]);
+}
+
+/** A provider an admin can make a connector for, and where tools for it could come from. */
+export interface ProviderInfo {
+  name: string;
+  displayName: string;
+  authMode: AuthMode;
+  /** Which catalog the entry comes from. */
+  source: CatalogSource;
+  /** The provider's tool sources: how many of each kind, and the best one's kind. */
+  tools: ToolSourceSummary;
+}
+
+/** A provider's tool sources, best first, and when the index was built. */
+export interface ProviderToolSources {
+  provider: string;
+  source: CatalogSource;
+  toolSources: ToolSource[];
+  snapshot: typeof toolSourcesSnapshot;
 }
 
 /**
@@ -457,6 +483,34 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     });
   }
 
+  /**
+   * Every provider in the engine's catalog, with whether tools are known for it and from where. Reads
+   * the committed index only; nothing is fetched.
+   */
+  function listProviders(): ProviderInfo[] {
+    return engine.providerNames().map((name) => {
+      const spec = engine.providerSpec(name)!;
+      return {
+        name,
+        displayName: spec.display_name,
+        authMode: spec.auth_mode,
+        source: engine.providerSource(name)!,
+        tools: toolSourceSummary(engine.toolSources(name)),
+      };
+    });
+  }
+
+  /**
+   * A provider's candidate tool sources, best first, for an admin choosing one: each carries the
+   * connector fields it fills (`connector`). Nothing is picked or saved; the admin sends the chosen
+   * fields in a save, which checks them as it checks any URL. Null for a provider the catalog lacks.
+   */
+  function toolSources(provider: string): ProviderToolSources | null {
+    const source = engine.providerSource(provider);
+    if (source === undefined) return null;
+    return { provider, source, toolSources: engine.toolSources(provider), snapshot: toolSourcesSnapshot };
+  }
+
   /** The connectors this principal may use, each with where the principal stands with it. */
   async function listAvailableConnectors(principal: Principal): Promise<AvailableConnector[]> {
     try {
@@ -609,6 +663,8 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       saveConnector,
       deleteConnector,
       probeMcp,
+      listProviders,
+      toolSources,
       /** Whether the principal holds open-connect:admin, through a grant in code. */
       isAdmin,
     },

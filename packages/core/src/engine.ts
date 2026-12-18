@@ -88,6 +88,7 @@ import {
 } from "./slack-scopes.js";
 import { type AuditEvent, type CredentialRow, DefinitionsMissingError, type FlowRow } from "./storage.js";
 import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
+import { toolSourcesFor } from "./tool-sources.js";
 import {
   APP_PRINCIPAL,
   type ConnectionDefinition,
@@ -2670,6 +2671,15 @@ export function createEngine(options: OpenConnectOptions) {
     connectors: () => snapshot.connectors,
     /** Which catalog a provider resolves from (open-connect's own or Nango's fallback). */
     providerSource: (name: string) => catalog.source(name),
+    /** Every provider name in this engine's catalog (Nango's too, unless the fallback is off). */
+    providerNames: () => catalog.names(),
+    /** A provider's own catalog entry, templates unfilled; undefined when this engine's catalog lacks it. */
+    providerSpec: (name: string) => catalog.spec(name),
+    /**
+     * The MCP servers and OpenAPI specs a connector for this provider could use, best first, from the
+     * committed tool-source index (docs/self-serve.md, "Tool sources"). Empty for an unknown provider.
+     */
+    toolSources: (name: string) => toolSourcesFor(name, catalog.spec(name)),
   };
 }
 

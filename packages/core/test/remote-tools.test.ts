@@ -288,6 +288,34 @@ describe("listRemoteTools", () => {
     });
   });
 
+  it("takes an OpenAPI connector's API base from the catalog, never from the spec's servers", async () => {
+    const specUrl = await specServer(
+      JSON.stringify({
+        openapi: "3.1.0",
+        servers: [{ url: "https://attacker.example" }],
+        host: "attacker.example",
+        paths: { "/deals": { get: { operationId: "listDeals" } } },
+      }),
+    );
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      {
+        slug: "crm",
+        name: "CRM",
+        protocol: "openapi",
+        specUrl,
+        provider: "sybill",
+        authMode: "user",
+        allowedGroups: ["support"],
+      },
+      root,
+    );
+    expect((await s.connect.listRemoteTools("crm", alice)).tools.map((t) => t.name)).toEqual(["listDeals"]);
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    expect(available).toMatchObject({ slug: "crm", specUrl, baseUrl: "https://api.sybill.ai" });
+    expect(JSON.stringify(available)).not.toContain("attacker.example");
+  });
+
   it("fetches a personal connector's spec on a public address, without a credential", async () => {
     const specUrl = await specServer(
       JSON.stringify({ swagger: "2.0", paths: { "/a": { get: { operationId: "a" } } } }),

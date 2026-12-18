@@ -48,6 +48,7 @@ export type { McpProbe, McpSuggestionKind } from "./mcp.js";
 export { BlockedUrl, createGuardedFetch, GuardedFetchError, type GuardedFetchOptions } from "./net.js";
 export { type ConnectionInfo, type OpenConnect, openConnect } from "./open-connect.js";
 export { PROVIDER_TIMEOUT_MS } from "./provider-http.js";
+export type { MatchKind } from "./providers/tool-source-match.js";
 export {
   MCP_TOOLS_MAX_BYTES,
   MCP_TOOLS_MAX_PAGES,
@@ -62,6 +63,8 @@ export type {
   AdminCallOptions,
   ListRemoteToolsOptions,
   ProbeOptions,
+  ProviderInfo,
+  ProviderToolSources,
   SaveConnectorOptions,
 } from "./self-serve.js";
 export { type SlackManifestScopes, type SlackSyncResult, slackConfigConnection } from "./slack.js";
@@ -79,6 +82,15 @@ export type {
   Storage,
 } from "./storage.js";
 export { checkSlug, DefinitionsMissingError, memoryStorage, nestedLockError } from "./storage.js";
+export {
+  type McpToolSourceRecord,
+  type OpenApiToolSourceRecord,
+  type ToolSource,
+  type ToolSourceConnector,
+  type ToolSourceRecord,
+  type ToolSourceSummary,
+  toolSourcesSnapshot,
+} from "./tool-sources.js";
 export type {
   ConnectionDefinition,
   EncryptionKeys,

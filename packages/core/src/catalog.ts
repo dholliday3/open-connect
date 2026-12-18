@@ -282,6 +282,13 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
     source(name: string): CatalogSource | undefined {
       return lookup(name, fallback)?.source;
     },
+
+    /** Every provider name this catalog resolves, sorted: open-connect's own, and Nango's when the fallback is on. */
+    names(): string[] {
+      const names = new Set(Object.keys(OWNED_PROVIDERS));
+      if (fallback) for (const name of Object.keys(getProviders() ?? {})) names.add(name);
+      return [...names].sort();
+    },
   };
 }
 

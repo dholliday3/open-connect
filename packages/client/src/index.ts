@@ -8,6 +8,8 @@ import {
   type McpProbe,
   OpenConnectError,
   type Principal,
+  type ProviderInfo,
+  type ProviderToolSources,
   principalKey,
   Refusal,
   type RefusalCode,
@@ -157,8 +159,12 @@ export function createClient(options: ClientOptions) {
           : "The connectors changed since this edit was loaded.",
       );
     }
-    // Only the connector read's own code: any other 404 (a wrong URL, an older server) is no answer.
-    if (response.status === 404 && isObject(parsed) && parsed.error === "connector_not_found") {
+    // Only the connector and provider reads' own codes: any other 404 (a wrong URL, an older server) is no answer.
+    if (
+      response.status === 404 &&
+      isObject(parsed) &&
+      (parsed.error === "connector_not_found" || parsed.error === "provider_not_found")
+    ) {
       throw new NotFound();
     }
     if (response.status === 401) {
@@ -256,6 +262,47 @@ export function createClient(options: ClientOptions) {
           throw shapeError("a revoke result");
         }
         return { deleted: body.deleted, revokedAtProvider: body.revokedAtProvider };
+      },
+    },
+
+    /**
+     * The provider catalog and the tool sources known for each provider (docs/self-serve.md, "Tool
+     * sources"). Needs `manageConnectors` on this caller and an actor holding open-connect:admin.
+     */
+    providers: {
+      async list(
+        actor: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<{ snapshot: ProviderToolSources["snapshot"]; providers: ProviderInfo[] }> {
+        const query = new URLSearchParams({ actor: principalKey(actor) });
+        const body = await call("GET", `/v1/providers?${query}`, undefined, callOptions);
+        if (!isObject(body) || !isObject(body.snapshot) || !Array.isArray(body.providers)) {
+          throw shapeError("a provider list");
+        }
+        return body as unknown as { snapshot: ProviderToolSources["snapshot"]; providers: ProviderInfo[] };
+      },
+      /** A provider's candidate tool sources, best first; null for a provider the catalog lacks. */
+      async toolSources(
+        name: string,
+        actor: Principal,
+        callOptions: CallOptions = {},
+      ): Promise<ProviderToolSources | null> {
+        const query = new URLSearchParams({ actor: principalKey(actor) });
+        try {
+          const body = await call(
+            "GET",
+            `/v1/providers/${encodeURIComponent(name)}/tool-sources?${query}`,
+            undefined,
+            callOptions,
+          );
+          if (!isObject(body) || typeof body.provider !== "string" || !Array.isArray(body.toolSources)) {
+            throw shapeError("a provider's tool sources");
+          }
+          return body as unknown as ProviderToolSources;
+        } catch (error) {
+          if (error instanceof NotFound) return null;
+          throw error;
+        }
       },
     },
 
