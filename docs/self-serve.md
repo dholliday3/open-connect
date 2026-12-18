@@ -109,7 +109,7 @@ await connect.admin.probeMcp("https://mcp.notes.example/mcp", { actor: { type: "
 // A person's side.
 await connect.listAvailableConnectors({ type: "user", id: "alice" });
 // [{ slug, name, description?, protocol, authMode, status: "connected" | "not_connected" | "reconsent_required",
-//    canConnect, id, ownerScope, url?, specUrl?, toolFilter?, approval, dmOnly,
+//    canConnect, id, ownerScope, url?, specUrl?, baseUrl?, toolFilter?, approval, dmOnly,
 //    credential?: { scopes, connectedAt, refreshedAt, expiresAt } }]
 await connect.listRemoteTools("notes", alice); // { slug, protocol, tools: [{ name, title?, description?, annotations?, usable, allowed }], truncated, skipped }
 await connect.connectUrl({ connection: "notes", principal: alice }); // the usual connect link; not_granted unless alice may use it

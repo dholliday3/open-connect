@@ -450,7 +450,8 @@ export interface ConnectorConnectionOptions {
  * `defineOpenAPIConnection`): its URL or spec, open-connect auth on the connector's tool, its
  * approval policy and its tool filter. `instanceKey` is the connector's id, which changes whenever
  * the connector is re-created or points somewhere else. Returns null for a connector this can't
- * offer: an MCP connector with no URL or an OpenAPI connector with no spec URL.
+ * offer: an MCP connector with no URL, or an OpenAPI connector with no spec URL or no `baseUrl`
+ * (eve's `baseUrl` is set to it, so the token never goes to a server the spec names instead).
  *
  * Every tool call still runs `connect.token()` (grant, scopes, refresh, audit). eve can't say which
  * remote tool a token is for, so the token request tells open-connect that eve enforces the tool
@@ -482,10 +483,12 @@ export function connectorConnection(
     if (!connector.url) return null;
     return defineMcpClientConnection({ ...common, url: connector.url, ...(filter ? { tools: filter } : {}) });
   }
-  if (!connector.specUrl) return null;
+  // Without the provider's base URL eve would send the token wherever the spec's servers say.
+  if (!connector.specUrl || !connector.baseUrl) return null;
   return defineOpenAPIConnection({
     ...common,
     spec: connector.specUrl,
+    baseUrl: connector.baseUrl,
     ...(filter ? { operations: filter } : {}),
   });
 }

@@ -133,6 +133,7 @@ function approvalContext(toolName: string): ApprovalContext {
 interface Defined {
   url?: string;
   spec?: unknown;
+  baseUrl?: string;
   description: string;
   instanceKey?: string;
   tools?: unknown;
@@ -419,9 +420,29 @@ describe("connectorConnections", () => {
     const set = (await connectorConnections(s.connect, dynamicContext(ALICE)))!;
     expect(defined(set.billing)).toMatchObject({
       spec: "https://api.billing.example/openapi.json",
+      // The provider's API, from the catalog: never a server the spec names.
+      baseUrl: "https://api.sybill.ai",
       description: "Billing",
       operations: { block: ["refund"] },
     });
+  });
+
+  it("offers no OpenAPI connector without the provider's base URL", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      connector({
+        slug: "billing",
+        protocol: "openapi",
+        provider: "sybill",
+        url: undefined,
+        specUrl: "https://api.billing.example/openapi.json",
+      }),
+      root,
+    );
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    expect(available?.baseUrl).toBe("https://api.sybill.ai");
+    const { baseUrl: _, ...withoutBase } = available!;
+    expect(connectorConnection(s.connect, withoutBase)).toBeNull();
   });
 });
 

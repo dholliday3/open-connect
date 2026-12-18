@@ -139,6 +139,11 @@ export interface AvailableConnector {
   url?: string;
   /** OpenAPI: where the spec is. */
   specUrl?: string;
+  /**
+   * OpenAPI: the API the token is for, the provider's catalog `proxy.base_url` (the same base URL
+   * token() returns). A caller sends the token here, never to a URL the spec names.
+   */
+  baseUrl?: string;
   /** What the caller enforces: open-connect never runs a tool. */
   toolFilter?: ToolFilter;
   approval: ApprovalPolicy;

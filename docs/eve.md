@@ -254,6 +254,7 @@ export default defineDynamic((ctx) => connectorConnections(connect, ctx, { princ
 | Connector | eve connection |
 |---|---|
 | `url` (MCP) or `specUrl` (OpenAPI) | `url`, or `spec` (eve fetches the spec itself) |
+| `baseUrl` (OpenAPI: the provider's catalog `proxy.base_url`, the base URL `token()` returns) | `baseUrl`, so eve sends the token to the provider's API, never to a server the spec's `servers` names. An OpenAPI connector without one isn't offered |
 | `description`, else `name` | `description` |
 | `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created or repointed |
 | `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
@@ -262,7 +263,7 @@ export default defineDynamic((ctx) => connectorConnections(connect, ctx, { princ
 | `approval` | `approval`: a policy that reads the tool's name after `<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
 | `dmOnly` | left out of the set unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
 
-It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one, so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. `filter: (connector) => boolean` narrows the set further.
+It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call, so a name that later points at an internal address reaches it. `filter: (connector) => boolean` narrows the set further.
 
 What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request can't name the remote tool; it says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter. A filter that changes reaches eve on the next turn, when the dynamic connection is resolved again. The list itself is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
 

@@ -382,12 +382,14 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         const { def } = loaded;
         const { status, row } = await checks.credentialState(slug, principal);
         let url: string | undefined;
-        if (def.protocol === "mcp") {
-          try {
-            url = mcpServerUrl(engine.providerFor(slug));
-          } catch {
-            url = undefined;
-          }
+        let baseUrl: string | undefined;
+        try {
+          const provider = engine.providerFor(slug);
+          if (def.protocol === "mcp") url = mcpServerUrl(provider);
+          else baseUrl = provider.proxy?.base_url;
+        } catch {
+          url = undefined;
+          baseUrl = undefined;
         }
         out.push({
           slug,
@@ -401,6 +403,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           ownerScope: def.ownerScope,
           ...(url !== undefined ? { url } : {}),
           ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
           ...(def.toolFilter ? { toolFilter: structuredClone(def.toolFilter) } : {}),
           approval: structuredClone(def.approval),
           dmOnly: def.dmOnly,
