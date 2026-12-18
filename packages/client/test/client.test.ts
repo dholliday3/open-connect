@@ -1,8 +1,8 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Refusal } from "@open-connect/core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createClient } from "../src/index.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createClient, DEFAULT_TIMEOUT_MS } from "../src/index.js";
 
 const alice = { type: "user" as const, id: "alice" };
 const search = { connection: "linear", principal: alice, tool: "linear.search" };
@@ -153,5 +153,28 @@ describe("client", () => {
 
     const bounded = createClient({ url: `${base}/hang`, token: "oc_test", timeoutMs: 50 });
     expect((await unavailable(bounded.token(search))).message).toContain("didn't answer within 50 ms");
+  });
+
+  it("bounds every call by default, takes 0 for no timeout, and refuses a bad timeoutMs", async () => {
+    const asked: number[] = [];
+    const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      asked.push(ms);
+      return AbortSignal.abort(new DOMException("timed out", "TimeoutError"));
+    });
+    try {
+      const client = createClient({ url: `${base}/hang`, token: "oc_test" });
+      expect((await unavailable(client.token(search))).message).toContain(
+        `didn't answer within ${DEFAULT_TIMEOUT_MS} ms`,
+      );
+      expect(asked).toEqual([DEFAULT_TIMEOUT_MS]);
+      const unbounded = createClient({ url: base, token: "oc_test", timeoutMs: 0 });
+      await unavailable(unbounded.token(search));
+      expect(asked).toEqual([DEFAULT_TIMEOUT_MS]);
+    } finally {
+      spy.mockRestore();
+    }
+    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => createClient({ url: base, token: "oc_test", timeoutMs })).toThrow(/timeoutMs/);
+    }
   });
 });

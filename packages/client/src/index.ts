@@ -19,6 +19,13 @@ import {
   type TokenResult,
 } from "@open-connect/core";
 
+/**
+ * Our choice: 2 minutes. A token() call can wait out another caller's refresh lease on the same
+ * credential (the Postgres storage's default lease, 2 × the 30-second provider timeout) and then make
+ * one provider call of its own (30 seconds); 2 minutes covers both with room to spare.
+ */
+export const DEFAULT_TIMEOUT_MS = 120_000;
+
 export interface ClientOptions {
   /** The service's URL, for example `https://connect.internal.example.com`. */
   url: string;
@@ -27,9 +34,8 @@ export interface ClientOptions {
   /** Replaces global fetch. */
   fetch?: typeof fetch;
   /**
-   * Gives up on a call after this many milliseconds, as an `unavailable` refusal. There is no
-   * default: a token() call can wait for another caller's refresh of the same credential and then
-   * for the provider, up to its own 30-second timeout, so pick a bound that fits your callers.
+   * Gives up on a call after this many milliseconds, as an `unavailable` refusal. Default
+   * DEFAULT_TIMEOUT_MS (2 minutes); 0 means no timeout.
    */
   timeoutMs?: number;
 }
@@ -81,10 +87,14 @@ export function createClient(options: ClientOptions) {
   const base = options.url.replace(/\/+$/, "");
   const origin = new URL(base).origin;
   const fetchImpl = options.fetch ?? fetch;
-  const { timeoutMs } = options;
-  if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0)) {
-    throw new OpenConnectError("config_error", "timeoutMs must be a number of milliseconds above 0.");
+  const asked = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!(Number.isFinite(asked) && asked >= 0)) {
+    throw new OpenConnectError(
+      "config_error",
+      "timeoutMs must be a number of milliseconds, or 0 for no timeout.",
+    );
   }
+  const timeoutMs = asked === 0 ? undefined : asked;
 
   const unavailable = (why: string) =>
     new Refusal(
