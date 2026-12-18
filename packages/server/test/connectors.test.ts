@@ -422,3 +422,75 @@ describe("connectors through the service and the client", () => {
     ).toThrow(/allowHosts/);
   });
 });
+
+describe("POST /v1/connectors/:slug/tools and connect links", () => {
+  const LINK_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
+  let mcp: FakeMcpServer;
+  let service: Service;
+  const post = (path: string, body: unknown, token = WEB_TOKEN) =>
+    service.fetch(
+      new Request(`${ORIGIN}${path}`, {
+        method: path.startsWith("/v1/connectors/") && !path.endsWith("/tools") ? "PUT" : "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+
+  beforeAll(async () => {
+    mcp = await startFakeMcpServer();
+    service = createService({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: ORIGIN,
+      connections: {},
+      grants: { "open-connect:admin": ["user:root"] },
+      groups: { "user:alice": ["support"] },
+      allowHosts: ["127.0.0.1"],
+      definitionsRefreshMs: 0,
+      callers: {
+        web: { token: WEB_TOKEN, connections: [], connectors: true, manageConnectors: true },
+        linker: { token: LINK_TOKEN, connections: [], connectors: true, refusalLinks: true },
+      },
+    });
+    const saved = await post("/v1/connectors/notes", {
+      actor: root,
+      connector: {
+        slug: "notes",
+        name: "Notes",
+        protocol: "mcp",
+        url: mcp.serverUrl,
+        authMode: "user",
+        allowedGroups: ["support"],
+      },
+    });
+    expect(saved.status).toBe(200);
+  });
+  afterAll(async () => {
+    await mcp.close();
+  });
+
+  it("puts no connect link in a not_connected refusal for a caller without refusalLinks, like /v1/token", async () => {
+    const token = await post("/v1/token", { connection: "notes", principal: alice, tool: "notes" });
+    expect(token.status).toBe(409);
+    expect(await token.json()).not.toHaveProperty("connectUrl");
+    const tools = await post("/v1/connectors/notes/tools", { principal: alice });
+    expect(tools.status).toBe(409);
+    expect(await tools.json()).not.toHaveProperty("connectUrl");
+  });
+
+  it("gives a refusalLinks caller the link and audits it as connect_url with the caller", async () => {
+    const tools = await post("/v1/connectors/notes/tools", { principal: alice }, LINK_TOKEN);
+    expect(tools.status).toBe(409);
+    expect(await tools.json()).toHaveProperty("connectUrl");
+    const events = await service.connect.audit.list({ limit: 5 });
+    expect(
+      events.some(
+        (e) =>
+          e.action === "connect_url" &&
+          e.decision === "allowed" &&
+          e.caller === "linker" &&
+          e.connection === "notes",
+      ),
+    ).toBe(true);
+  });
+});

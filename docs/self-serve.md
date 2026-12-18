@@ -213,7 +213,7 @@ Connect links are made when asked for, not in the listing, so listing creates no
 | `POST /v1/connectors/available` | `connectors` | `{ principal }` | `{ connectors }` |
 | `GET /v1/connectors/:slug/policy` | `connectors` | `?principal=user:alice&remoteTool=` | `{ approval, dmOnly, allowed }`; 403 `not_granted` unless the principal may use the connector, whether or not it exists |
 | `POST /v1/connectors/probe` | `manageConnectors` | `{ actor, url, ownerScope? }` | `McpProbe`; 403 `not_granted` unless the actor is an admin, or may make a personal connector |
-| `POST /v1/connectors/:slug/tools` | `connectors` | `{ principal }` | `RemoteToolList`; 403 `not_granted` unless the principal may use the connector, whether or not it exists; 409 `not_connected` before they connect |
+| `POST /v1/connectors/:slug/tools` | `connectors` | `{ principal }` | `RemoteToolList`; 403 `not_granted` unless the principal may use the connector, whether or not it exists; 409 `not_connected` before they connect, with a connect link only for a `refusalLinks` caller (audited as `connect_url`, as for `/v1/token`) |
 | `DELETE /v1/connections/:slug` | `connectors` | `?principal=` | `{ deleted, revokedAtProvider }`: one person's disconnect |
 | `POST /v1/token` | | `remoteTool?` added | |
 

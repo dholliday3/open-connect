@@ -286,18 +286,21 @@ export function createService(options: ServiceOptions): Service {
     try {
       return c.json(await connect.token(request));
     } catch (error) {
-      if (isRefusal(error) && error.connectUrl !== undefined) {
-        await audit({
-          action: "connect_url",
-          decision: "allowed",
-          connection: request.connection,
-          principal: request.principal,
-          caller: caller.name,
-        });
-      }
+      await auditRefusalLink(error, request.connection, request.principal, caller.name);
       return failed(c, error);
     }
   });
+
+  /** A refusal that carries a live connect link is audited as one, like a link made on request. */
+  async function auditRefusalLink(
+    error: unknown,
+    connection: string,
+    principal: Principal,
+    callerName: string,
+  ): Promise<void> {
+    if (!isRefusal(error) || error.connectUrl === undefined) return;
+    await audit({ action: "connect_url", decision: "allowed", connection, principal, caller: callerName });
+  }
 
   app.post("/v1/tools/list", async (c) => {
     const body = await jsonBody(c);
@@ -545,8 +548,14 @@ export function createService(options: ServiceOptions): Service {
     }
     try {
       // Refused not_granted unless the principal may use it, whether or not it exists.
-      return c.json(await connect.listRemoteTools(slug, body.principal, { caller: caller.name }));
+      return c.json(
+        await connect.listRemoteTools(slug, body.principal, {
+          caller: caller.name,
+          refusalLinks: caller.refusalLinks,
+        }),
+      );
     } catch (error) {
+      await auditRefusalLink(error, slug, body.principal, caller.name);
       return failed(c, error);
     }
   });
