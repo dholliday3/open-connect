@@ -14,6 +14,7 @@ import {
   Refusal,
   type RefusalCode,
   type TokenRequest,
+  toolSourcesSnapshot,
 } from "@open-connect/core";
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -531,6 +532,29 @@ export function createService(options: ServiceOptions): Service {
           ...(ownerScope !== undefined ? { ownerScope } : {}),
         }),
       );
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  // Admin reads of the provider catalog and its tool-source index: what a connector could call.
+  app.get("/v1/providers", async (c) => {
+    const actor = await adminRead(c, "provider_list", undefined);
+    if (actor instanceof Response) return actor;
+    try {
+      return c.json({ snapshot: toolSourcesSnapshot, providers: connect.admin.listProviders() });
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.get("/v1/providers/:name/tool-sources", async (c) => {
+    const actor = await adminRead(c, "provider_tool_sources", undefined);
+    if (actor instanceof Response) return actor;
+    try {
+      const found = connect.admin.toolSources(c.req.param("name"));
+      if (!found) return c.json({ error: "provider_not_found", message: "No provider of that name." }, 404);
+      return c.json(found);
     } catch (error) {
       return failed(c, error);
     }

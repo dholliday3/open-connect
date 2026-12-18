@@ -131,6 +131,41 @@ describe("connectors through the service and the client", () => {
     }
   });
 
+  it("serves the providers and their tool sources to admins only", async () => {
+    for (const call of [() => bot.providers.list(root), () => bot.providers.toolSources("linear", root)]) {
+      const refused = await refusal(call());
+      expect(refused.code).toBe("not_granted");
+      expect(refused.message).toMatch(/manageConnectors/);
+    }
+    for (const call of [() => web.providers.list(alice), () => web.providers.toolSources("linear", alice)]) {
+      expect((await refusal(call())).code).toBe("not_granted");
+    }
+    const audit = await service.connect.audit.list({ limit: 4 });
+    expect(audit.map((e) => `${e.action} ${e.decision} ${e.caller}`).sort()).toEqual([
+      "provider_list refused bot",
+      "provider_list refused web",
+      "provider_tool_sources refused bot",
+      "provider_tool_sources refused web",
+    ]);
+    expect((await raw("/v1/providers")).status).toBe(400);
+
+    const { providers } = await web.providers.list(root);
+    expect(providers.find((p) => p.name === "linear")).toMatchObject({
+      source: "open-connect",
+      tools: { best: { kind: "mcp", source: "catalog" } },
+    });
+    const linear = await web.providers.toolSources("linear", root);
+    expect(linear?.toolSources[0]).toMatchObject({
+      kind: "mcp",
+      url: "https://mcp.linear.app/mcp",
+      // The catalog's MCP entry for Linear, whose sign-in a connector reuses.
+      connector: { protocol: "mcp", provider: "linear-mcp" },
+    });
+    expect(await web.providers.toolSources("no-such-provider", root)).toBeNull();
+    // Reading suggestions saves nothing.
+    expect(await service.connect.engine.storage.listDefinitions()).toEqual([]);
+  });
+
   it("refuses a body whose slug isn't the path's, and a missing actor", async () => {
     const mismatch = await raw("/v1/connectors/other", {
       method: "PUT",

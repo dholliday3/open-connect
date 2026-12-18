@@ -25,6 +25,7 @@ import {
   type ConnectorDefinition,
   type ConnectorFields,
   connectorCapability,
+  openApiAuthProblem,
   synthesize,
 } from "./connectors.js";
 import {
@@ -99,6 +100,7 @@ import {
 } from "./slack-scopes.js";
 import { type AuditEvent, type CredentialRow, DefinitionsMissingError, type FlowRow } from "./storage.js";
 import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
+import { toolSourcesFor } from "./tool-sources.js";
 import {
   APP_PRINCIPAL,
   type ConnectionDefinition,
@@ -162,21 +164,6 @@ export const FORM_MODES: ReadonlySet<AuthMode> = new Set([
 ]);
 /** Auth modes whose every request is signed (OAuth 1.0a), so token() needs the request. */
 const SIGNING_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH1", "TBA"]);
-/** The catalog auth modes an openapi connector may use: every mode a connection in code runs but MCP (its own protocol). */
-const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
-  "OAUTH2",
-  "API_KEY",
-  "BASIC",
-  "OAUTH2_CC",
-  "JWT",
-  "TWO_STEP",
-  "APP",
-  "OAUTH1",
-  "TBA",
-  "SIGNATURE",
-  "BILL",
-  "NONE",
-]);
 
 /** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
 export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
@@ -616,18 +603,13 @@ export function createEngine(options: OpenConnectOptions) {
           : "provider isn't in the catalog.",
       );
     }
-    if (fields.protocol === "mcp" ? !MCP_MODES.has(mode) : !OPENAPI_CONNECTOR_MODES.has(mode)) {
-      throw fail(
-        fields.protocol === "mcp"
-          ? "provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC)."
-          : `provider uses auth mode ${mode}, which open-connect can't run for a connector (${[...OPENAPI_CONNECTOR_MODES].join(", ")} only).`,
-      );
+    if (fields.protocol === "mcp" && !MCP_MODES.has(mode)) {
+      throw fail("provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC).");
     }
-    // Signed and app modes run code written per provider, as for a connection in code.
+    // Signed providers run code written per provider, as for a connection in code.
     const signedMode = (mode === "JWT" || mode === "TWO_STEP") && isSignedProvider(providerName);
-    if (mode === "APP" && providerName !== "github-app") {
-      throw fail('auth mode APP is supported only for provider "github-app".');
-    }
+    const authProblem = fields.protocol === "openapi" ? openApiAuthProblem(providerName, mode) : undefined;
+    if (authProblem) throw fail(authProblem);
     const overrides = synthesize(fields).connection.overrides;
     // The entry as catalog.get sees it: an MCP connector's url replaces the catalog's server URL.
     const merged: ProviderSpec = overrides
@@ -3282,6 +3264,16 @@ export function createEngine(options: OpenConnectOptions) {
     connectors: () => snapshot.connectors,
     /** Which catalog a provider resolves from (open-connect's own or Nango's fallback). */
     providerSource: (name: string) => catalog.source(name),
+    /** Every provider name in this engine's catalog (Nango's too, unless the fallback is off). */
+    providerNames: () => catalog.names(),
+    /** A provider's own catalog entry, templates unfilled; undefined when this engine's catalog lacks it. */
+    providerSpec: (name: string) => catalog.spec(name),
+    /**
+     * The MCP servers and OpenAPI specs a connector for this provider could use, best first, from the
+     * committed tool-source index (docs/self-serve.md, "Tool sources"). Empty for an unknown provider.
+     */
+    toolSources: (name: string) =>
+      toolSourcesFor(name, catalog.spec(name), (entry) => catalog.spec(entry) !== undefined),
   };
 }
 
