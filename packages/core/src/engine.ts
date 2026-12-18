@@ -150,6 +150,9 @@ export const FLOW_TTL_MS = 10 * 60 * 1000;
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
+// Error codes that say a refused request may work later: RFC 6749 §4.1.2.1 (server_error,
+// temporarily_unavailable) and RFC 8628 §3.5 (slow_down).
+const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "slow_down"]);
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
@@ -1522,6 +1525,13 @@ export function createEngine(options: OpenConnectOptions) {
     if (!requestToken || requestSecret === undefined) {
       throw new Refusal("provider_error", `${provider.display_name} answered the request token without one.`);
     }
+    // RFC 5849 §2.1: the answer "MUST" carry oauth_callback_confirmed=true, so a provider that ignored our callback is caught here.
+    if (provider.oauth_callback_confirmed !== false && answer.oauth_callback_confirmed !== "true") {
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} didn't confirm the callback with its request token (oauth_callback_confirmed). If the provider never sends it, set overrides.oauth_callback_confirmed to false.`,
+      );
+    }
     await storage.saveFlow({
       id: stateId,
       kind: "oauth_state",
@@ -2325,7 +2335,8 @@ export function createEngine(options: OpenConnectOptions) {
   /**
    * TWO_STEP, JWT, SIGNATURE, BILL: makes the token again from the stored fields, with the refresh
    * token where the catalog declares a refresh request. The provider turning the stored values down
-   * (401, 403, or invalid_grant/invalid_client) marks the credential revoked.
+   * (400, 401 or 403 without a passing error code, or invalid_grant/invalid_client) marks the
+   * credential revoked, so a stale password isn't sent again on every call.
    */
   async function rederive(
     connection: string,
@@ -2359,9 +2370,11 @@ export function createEngine(options: OpenConnectOptions) {
         throw error;
       }
       if (!(error instanceof ProviderCallError)) throw error;
+      // A 400 too: repeating a login the provider turned down can lock the account at providers that
+      // lock after failed logins, so only an answer that says it's passing is tried again.
       const dead =
-        error.status === 401 ||
-        error.status === 403 ||
+        ((error.status === 400 || error.status === 401 || error.status === 403) &&
+          !(error.errorCode !== undefined && TRANSIENT_ERRORS.has(error.errorCode))) ||
         (error.status < 500 &&
           error.errorCode !== undefined &&
           (REVOKED_REFRESH_ERRORS.has(error.errorCode) || error.errorCode === DEAD_CLIENT_ERROR));
@@ -2603,6 +2616,7 @@ export function createEngine(options: OpenConnectOptions) {
     provider: ResolvedProvider,
     request: unknown,
     baseUrl: string | undefined,
+    early = false,
   ): SignRequest {
     const refuse = (why: string) =>
       new Refusal(
@@ -2630,6 +2644,8 @@ export function createEngine(options: OpenConnectOptions) {
     ) {
       throw refuse("request.form must map names to text.");
     }
+    // Before a refresh, an API base learned per credential isn't known yet: the URL is checked after.
+    if (early && baseUrl === undefined) return { method: method.toUpperCase(), url: String(url) };
     if (!baseUrl) throw refuse("the provider has no API base URL to check the request against.");
     let target: URL;
     try {
@@ -3082,6 +3098,8 @@ export function createEngine(options: OpenConnectOptions) {
     if (row) await checkMcpServer(connection, owner, provider, row, links);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
+    // So does the signed request's: a call without one never spends a refresh or a login.
+    if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
     if (!row || needsRefresh(provider, row, now())) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);

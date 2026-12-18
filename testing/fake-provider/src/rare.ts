@@ -41,6 +41,10 @@ export interface FakeRare {
   loginStatus: number | undefined;
   /** Answer logins with 200 and no token. */
   loginWithoutToken: boolean;
+  /** The error code put in a refused login's body (with loginStatus). */
+  loginErrorCode: string | undefined;
+  /** Leave oauth_callback_confirmed out of the request-token answer. */
+  unconfirmedCallback: boolean;
   /** Public key the JWT-bearer endpoint checks assertions with (ES256). */
   assertionKey: KeyObject | undefined;
   /** Bearer tokens the API takes. */
@@ -160,13 +164,15 @@ export async function startFakeRare(overrides: Partial<RareQuirks> = {}): Promis
     calls: [],
     loginStatus: undefined,
     loginWithoutToken: false,
+    loginErrorCode: undefined,
+    unconfirmedCallback: false,
     assertionKey: undefined,
     bearers: new Set(),
   };
   let base = "";
 
-  const error = (response: ServerResponse, status: number) =>
-    send(response, status, { error: "invalid_request", detail: quirks.errorBodyEcho });
+  const error = (response: ServerResponse, status: number, code = "invalid_request") =>
+    send(response, status, { error: code, detail: quirks.errorBodyEcho });
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", base);
@@ -186,7 +192,7 @@ export async function startFakeRare(overrides: Partial<RareQuirks> = {}): Promis
 
     // Two-step: a JSON login answering { data: { token, expiresIn } } and a session cookie.
     if (method === "POST" && url.pathname === "/login") {
-      if (state.loginStatus !== undefined) return error(response, state.loginStatus);
+      if (state.loginStatus !== undefined) return error(response, state.loginStatus, state.loginErrorCode);
       if ((json.user ?? json.username) !== quirks.user || json.password !== quirks.password)
         return error(response, 401);
       if (state.loginWithoutToken) return send(response, 200, { data: {} });
@@ -256,7 +262,7 @@ export async function startFakeRare(overrides: Partial<RareQuirks> = {}): Promis
         new URLSearchParams({
           oauth_token: issued,
           oauth_token_secret: secret,
-          oauth_callback_confirmed: "true",
+          ...(state.unconfirmedCallback ? {} : { oauth_callback_confirmed: "true" }),
         }).toString(),
         "application/x-www-form-urlencoded",
       );

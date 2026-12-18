@@ -129,6 +129,11 @@ export interface ProviderSpec {
   request_url?: string;
   request_params?: Record<string, string>;
   signature_method?: string;
+  /**
+   * OAUTH1, open-connect's own field: false when the provider's request-token answer leaves out
+   * `oauth_callback_confirmed`, which RFC 5849 §2.1 requires. Unset, a request token without it is refused.
+   */
+  oauth_callback_confirmed?: boolean;
   /** TWO_STEP: the token request's parameters and headers when a refresh token is held. */
   refresh_token_params?: Record<string, unknown>;
   refresh_token_headers?: Record<string, string>;

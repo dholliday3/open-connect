@@ -192,6 +192,75 @@ describe("TWO_STEP: refusals", () => {
     await expectNoLeak(m, LOGIN.password, fake.quirks.errorBodyEcho);
   });
 
+  it("marks the credential revoked on a login refused with 400, so a stale password isn't sent again", async () => {
+    const m = make({ zoom: twoStep() });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    fake.loginStatus = 400;
+    const dead = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(dead.code).toBe("reconsent_required");
+    expect(dead.message).not.toContain(fake.quirks.errorBodyEcho);
+    const logins = fake.calls.filter((call) => call === "POST /login").length;
+    const again = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(again.code).toBe("reconsent_required");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins);
+    await expectNoLeak(m, LOGIN.password, fake.quirks.errorBodyEcho);
+  });
+
+  it.each([
+    ["a 400 that says it's passing", 400, "temporarily_unavailable"],
+    ["a 429", 429, undefined],
+    ["a 502", 502, undefined],
+  ])("keeps the credential on %s", async (_name, status, code) => {
+    const m = make({ zoom: twoStep() });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    fake.loginStatus = status;
+    fake.loginErrorCode = code;
+    const refused = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(refused.code).toBe("provider_error");
+    expect(refused.providerStatus).toBe(status);
+    expect((await m.storage.getCredential("zoom", alice))?.status).toBe("active");
+  });
+
+  it("refuses a call without its request before logging in (headers signed per request)", async () => {
+    const m = make({
+      avanan: twoStep({ proxy: { base_url: fake.url, headers: { "x-av-path": "${endpoint}" } } }),
+    });
+    await m.connect.engine.saveCredentials({ connection: "avanan", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    const logins = fake.calls.filter((call) => call === "POST /login").length;
+    const refused = await refusalOf(
+      m.connect.token({ connection: "avanan", principal: alice, tool: "avanan.read" }),
+    );
+    expect(refused.code).toBe("not_granted");
+    expect(refused.message).toMatch(/request/);
+    const offBase = await refusalOf(
+      m.connect.token({
+        connection: "avanan",
+        principal: alice,
+        tool: "avanan.read",
+        request: { method: "GET", url: "https://elsewhere.example.com/api/x" },
+      }),
+    );
+    expect(offBase.code).toBe("not_granted");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins);
+    const signed = await m.connect.token({
+      connection: "avanan",
+      principal: alice,
+      tool: "avanan.read",
+      request: { method: "GET", url: `${fake.url}/api/events?since=1` },
+    });
+    expect(signed.headers["x-av-path"]).toBe("/api/events?since=1");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins + 1);
+  });
+
   it("checks a URL built from an answer or a typed value against the internal-address rules", async () => {
     // The follow-up step's URL comes from the first answer, which names 127.0.0.1.
     const stepped = make({
@@ -605,6 +674,21 @@ describe("OAUTH1: three-legged sign-in, requests signed inside open-connect", ()
   it("needs the consumer secret", async () => {
     const m = make({ trello: { ...trello(), clientSecret: undefined } });
     await expect(begin(m)).rejects.toThrow(/clientSecret/);
+  });
+
+  it("refuses a request token whose answer doesn't confirm the callback (RFC 5849 §2.1), unless the entry says so", async () => {
+    fake.unconfirmedCallback = true;
+    const m = make({ trello: trello() });
+    const refused = await refusalOf(begin(m));
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(/oauth_callback_confirmed/);
+    const allowed = make({
+      trello: { ...trello(), overrides: { ...trello().overrides, oauth_callback_confirmed: false } },
+    });
+    const begun = await begin(allowed);
+    const callback = new URL(fake.approveOAuth1(begun.url));
+    await allowed.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    expect((await allowed.storage.getCredential("trello", alice))?.status).toBe("active");
   });
 
   it("checks the state: another browser, a swapped token and a reused callback are refused", async () => {
