@@ -19,6 +19,8 @@ export {
   connectorCapability,
   type IdentityRule,
   largestConnectorInput,
+  OPENAPI_TOOL_NAME_MAX,
+  openApiToolName,
   type ToolFilter,
 } from "./connectors.js";
 export { connectorAad, credentialAad, Keyring, registrationAad, type Sealed } from "./crypto.js";

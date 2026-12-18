@@ -5,8 +5,10 @@ import {
   FLOW_TTL_MS,
   type GroupResolver,
   isRefusal,
+  OPENAPI_TOOL_NAME_MAX,
   type OpenConnect,
   OpenConnectError,
+  openApiToolName,
   type Principal,
   parsePrincipal,
   principalKey,
@@ -314,26 +316,96 @@ function policyOf(mode: ApprovalMode): ApprovalPolicy {
   }
 }
 
+const STRICTNESS: Record<ApprovalMode, number> = { never: 0, once: 1, always: 2 };
+
+/** The stricter of the modes; a mode this version doesn't know counts as `always`. */
+function strictest(...modes: ApprovalMode[]): ApprovalMode {
+  let out: ApprovalMode = "never";
+  for (const mode of modes) {
+    const rank = Object.hasOwn(STRICTNESS, mode) ? STRICTNESS[mode] : STRICTNESS.always;
+    if (rank > STRICTNESS[out]) out = rank === STRICTNESS.always ? "always" : mode;
+  }
+  return out;
+}
+
+/** eve's `_2`, `_3`… on an OpenAPI tool name an earlier operation took. */
+const DUPLICATE_SUFFIX = /_([2-9]|[1-9][0-9]+)$/;
+
+/**
+ * The approval mode for one remote tool, as eve names it. An MCP tool keeps its server's name, so
+ * `perTool` is read as written. eve renames OpenAPI operations ({@link openApiToolName}), and adds
+ * `_2`, `_3`… to a name an earlier operation took, without telling the policy which operationId it
+ * renamed, so for OpenAPI (and a connector that doesn't say its protocol):
+ * - a name eve keeps gets its own mode;
+ * - a renamed name gets the stricter of its mode and the default, because another operation's own
+ *   ID could be that name;
+ * - a name that could be a renamed one with eve's `_N` added gets the strictest of the default and
+ *   every mode it could stand for;
+ * - any other name gets the default.
+ */
+function approvalModes(
+  approval: AvailableConnector["approval"],
+  protocol: AvailableConnector["protocol"] | undefined,
+): (remote: string) => ApprovalMode {
+  const perTool = approval.perTool ?? {};
+  if (protocol === "mcp") {
+    return (remote) => (Object.hasOwn(perTool, remote) ? perTool[remote]! : approval.default);
+  }
+  const byName = new Map<string, ApprovalMode>();
+  // Modes whose operation eve names by method and path: any name could be theirs.
+  const unnamed: ApprovalMode[] = [];
+  for (const [operationId, mode] of Object.entries(perTool)) {
+    const name = openApiToolName(operationId);
+    if (name === "") {
+      unnamed.push(mode);
+      continue;
+    }
+    const own = name === operationId ? mode : strictest(mode, approval.default);
+    const before = byName.get(name);
+    byName.set(name, before === undefined ? own : strictest(before, own));
+  }
+  return (remote) => {
+    const exact = byName.get(remote);
+    if (exact !== undefined) return strictest(exact, ...unnamed);
+    const candidates = [approval.default, ...unnamed];
+    const suffix = DUPLICATE_SUFFIX.exec(remote)?.[0];
+    if (suffix !== undefined) {
+      const stem = remote.slice(0, -suffix.length);
+      for (const [name, mode] of byName) {
+        if (name.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === stem) candidates.push(mode);
+      }
+    }
+    return strictest(...candidates);
+  };
+}
+
 /**
  * The connector's approval policy as an eve approval policy, for an eve connection named
  * `connectionName` (the connector's slug unless you name it otherwise). A tool with its own mode in
- * `approval.perTool` gets that mode; any other gets `approval.default`. A tool name that doesn't
- * start with `<connectionName>__` (so isn't this connection's) asks every time.
+ * `approval.perTool` gets that mode; any other gets `approval.default`. For an OpenAPI connector, eve
+ * renames operations, and a name eve changed can only make approval stricter than the default (see
+ * docs/eve.md). A tool name that doesn't start with `<connectionName>__` (so isn't this
+ * connection's) asks every time.
  */
 export function approvalFor(
-  connector: Pick<AvailableConnector, "slug" | "approval">,
+  connector: Pick<AvailableConnector, "slug" | "approval"> & {
+    protocol?: AvailableConnector["protocol"];
+  },
   connectionName: string = connector.slug,
 ): ApprovalPolicy {
   const prefix = `${connectionName}${TOOL_SEPARATOR}`;
-  const perTool = connector.approval.perTool ?? {};
-  const fallback = policyOf(connector.approval.default);
-  const policies = new Map(Object.entries(perTool).map(([name, mode]) => [name, policyOf(mode)]));
+  const modeOf = approvalModes(connector.approval, connector.protocol);
+  const policies = new Map<ApprovalMode, ApprovalPolicy>();
   const strict = always();
   return (ctx: ApprovalContext) => {
     if (!ctx.toolName.startsWith(prefix)) return strict(ctx);
-    const remote = ctx.toolName.slice(prefix.length);
-    const policy = Object.hasOwn(perTool, remote) ? policies.get(remote) : undefined;
-    return (policy ?? fallback)(ctx);
+    const mode = modeOf(ctx.toolName.slice(prefix.length));
+    let policy = policies.get(mode);
+    if (!policy) {
+      policy = policyOf(mode);
+      policies.set(mode, policy);
+    }
+    return policy(ctx);
   };
 }
 

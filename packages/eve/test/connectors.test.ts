@@ -1,9 +1,13 @@
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   type AvailableConnector,
   type ConnectorInput,
   memoryStorage,
   type OpenConnect,
   type OpenConnectOptions,
+  openApiToolName,
   openConnect,
   type Principal,
   type Storage,
@@ -236,6 +240,113 @@ describe("approvalFor", () => {
     expect(renamed(approvalContext("notes__search"))).toBe("user-approval");
     const never = approvalFor({ slug: "notes", approval: { default: "never" } }, "team-notes");
     expect(never(approvalContext("team-notes__search"))).toBe("not-applicable");
+  });
+});
+
+/** eve 1.9.0's own OpenAPI naming (not exported), which decides `ctx.toolName` for an OpenAPI tool. */
+interface EveOperations {
+  operationName(operation: { operationId?: string }, method: string, path: string): string;
+  uniqueName(name: string, taken: Set<string>): string;
+}
+const eveOperations = (await import(
+  pathToFileURL(
+    join(dirname(createRequire(import.meta.url).resolve("eve")), "runtime/connections/openapi-operations.js"),
+  ).href
+)) as EveOperations;
+
+/** eve's names for these operationIds, in order, as one spec would get them. */
+function eveNames(operationIds: string[]): string[] {
+  const taken = new Set<string>();
+  return operationIds.map((operationId, i) =>
+    eveOperations.uniqueName(eveOperations.operationName({ operationId }, "post", `/op${i}`), taken),
+  );
+}
+
+describe("approvalFor on eve's OpenAPI tool names", () => {
+  it("asks before an operation eve renamed when the admin set it to always", () => {
+    const policy = approvalFor({
+      slug: "billing",
+      approval: { default: "never", perTool: { "invoices.delete": "always" } },
+    });
+    const [name] = eveNames(["invoices.delete"]);
+    expect(name).toBe("invoices_delete");
+    expect(policy(approvalContext(`billing__${name}`))).toBe("user-approval");
+    expect(policy(approvalContext("billing__invoices_list"))).toBe("not-applicable");
+  });
+
+  it("names operations the way eve does", () => {
+    const ids = ["a.b", "a_b", "--x--", "a..b", "über.list", "x".repeat(70), `${"y".repeat(63)}.z`, "ok-1"];
+    const taken = new Set<string>();
+    for (const id of ids) {
+      expect(openApiToolName(id)).toBe(
+        eveOperations.uniqueName(eveOperations.operationName({ operationId: id }, "get", "/x"), taken),
+      );
+      taken.clear();
+    }
+  });
+
+  it("lets a renamed name be no looser than the default, since another operation could carry it", () => {
+    const policy = approvalFor({
+      slug: "billing",
+      protocol: "openapi",
+      approval: { default: "always", perTool: { "invoices.list": "never", search: "never" } },
+    });
+    // eve keeps "search", so its own mode applies; "invoices_list" could be another operation's own ID.
+    expect(policy(approvalContext("billing__search"))).toBe("not-applicable");
+    expect(policy(approvalContext("billing__invoices_list"))).toBe("user-approval");
+  });
+
+  it("gives a name eve made unique with _N the strictest mode it could stand for", () => {
+    const policy = approvalFor({
+      slug: "billing",
+      protocol: "openapi",
+      approval: { default: "never", perTool: { "a.b": "always", [`${"y".repeat(63)}.z`]: "always" } },
+    });
+    // A spec with "a_b" before "a.b": eve gives "a.b" the name "a_b_2".
+    const [first, second] = eveNames(["a_b", "a.b"]);
+    expect(second).toBe("a_b_2");
+    expect(policy(approvalContext(`billing__${first}`))).toBe("user-approval");
+    expect(policy(approvalContext(`billing__${second}`))).toBe("user-approval");
+    // A long name cut at 64 keeps its suffix inside the 64.
+    const [, long] = eveNames([`${"y".repeat(63)}.q`, `${"y".repeat(63)}.z`]);
+    expect(policy(approvalContext(`billing__${long}`))).toBe("user-approval");
+    expect(policy(approvalContext("billing__other_2"))).toBe("not-applicable");
+  });
+
+  it("reads an MCP connector's names as written: eve doesn't rename MCP tools", () => {
+    const policy = approvalFor({
+      slug: "notes",
+      protocol: "mcp",
+      approval: { default: "always", perTool: { "notes.search": "never" } },
+    });
+    expect(policy(approvalContext("notes__notes.search"))).toBe("not-applicable");
+    expect(policy(approvalContext("notes__notes_search"))).toBe("user-approval");
+  });
+
+  it("refuses at save OpenAPI per-tool names eve would make one, or can't use", async () => {
+    const s = setup();
+    const billing = (perTool: Record<string, "always" | "never">) =>
+      connector({
+        slug: "billing",
+        protocol: "openapi",
+        provider: "sybill",
+        url: undefined,
+        specUrl: "https://api.billing.example/openapi.json",
+        approval: { default: "always", perTool },
+      });
+    await expect(
+      s.connect.admin.saveConnector(billing({ "a.b": "never", a_b: "always" }), root),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(s.connect.admin.saveConnector(billing({ "...": "never" }), root)).rejects.toMatchObject({
+      code: "bad_request",
+    });
+    // The same names on an MCP connector are two tools.
+    await expect(
+      s.connect.admin.saveConnector(
+        connector({ approval: { default: "always", perTool: { "a.b": "never", a_b: "always" } } }),
+        root,
+      ),
+    ).resolves.toBeDefined();
   });
 });
 

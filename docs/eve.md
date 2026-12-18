@@ -259,11 +259,22 @@ export default defineDynamic((ctx) => connectorConnections(connect, ctx, { princ
 | `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
 | `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
 | `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |
-| `approval` | `approval`: a policy that reads the tool's name after `<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time |
+| `approval` | `approval`: a policy that reads the tool's name after `<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
 | `dmOnly` | left out of the set unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
 
 It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one, so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. `filter: (connector) => boolean` narrows the set further.
 
 What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request can't name the remote tool; it says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter. A filter that changes reaches eve on the next turn, when the dynamic connection is resolved again. The list itself is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
+
+### Approval and eve's OpenAPI names
+
+eve 1.9.0 keeps an MCP tool's name, so `perTool` is read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). The approval policy sees only eve's name, not the operationId, so for an OpenAPI connector:
+
+- An operationId eve keeps (`list_invoices`) gets its own mode.
+- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`: another operation's own ID could be `invoices_delete`, so a renamed name can make approval stricter than the default, never looser.
+- A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
+- Any other name gets `default`.
+
+A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`). An operationId eve keeps is trusted as the spec's own: a spec that has both `a.b` and `a_b`, with `a.b` first, gives `a.b` the name `a_b` and so the mode set for `a_b`. The tool filter isn't affected: eve matches `operations` against the operationId as well as its own name.
 
 The pieces, for a host that builds its own set: `connectorConnection(connect, connector, { principal?, connectionName?, description? })` (one connector, or null with no URL or spec), `approvalFor(connector, connectionName?)`, `allowedIn(connector, spaceType)` and `toolFilterFor(connector)`. eve 1.9.0 can register connections dynamically (`defineDynamic` in `eve/connections`); none of this has run inside a real eve agent, only against eve's types and helpers in tests.

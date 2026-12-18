@@ -294,6 +294,42 @@ export function isToolName(value: unknown): value is string {
   return typeof value === "string" && TOOL_NAME.test(value);
 }
 
+/** eve 1.9.0 cuts an OpenAPI tool name at this length (`sanitizeToolName` in its openapi-operations). */
+export const OPENAPI_TOOL_NAME_MAX = 64;
+
+/**
+ * The name eve 1.9.0 gives an OpenAPI operation with this operationId (`sanitizeToolName`): each run
+ * of characters other than letters, digits, "_" and "-" becomes "_", leading and trailing "_" and
+ * "-" go, and it is cut at 64. Empty means eve names the operation by method and path instead. eve
+ * then adds "_2", "_3"… to a name an earlier operation in the spec already took.
+ */
+export function openApiToolName(operationId: string): string {
+  return operationId
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^[_-]+|[_-]+$/g, "")
+    .slice(0, OPENAPI_TOOL_NAME_MAX);
+}
+
+/** Refuses OpenAPI per-tool modes eve couldn't tell apart, or couldn't find, by its own tool names. */
+function checkOpenApiPerTool(perTool: Record<string, ApprovalMode>): void {
+  const seen = new Map<string, string>();
+  for (const name of Object.keys(perTool)) {
+    const renamed = openApiToolName(name);
+    if (renamed === "") {
+      throw bad(
+        `approval.perTool names "${name}", which eve can't use as an OpenAPI tool name: it keeps only letters, digits, "_" and "-".`,
+      );
+    }
+    const other = seen.get(renamed);
+    if (other !== undefined) {
+      throw bad(
+        `approval.perTool names "${other}" and "${name}", which eve calls the same OpenAPI tool ("${renamed}"). Keep one.`,
+      );
+    }
+    seen.set(renamed, name);
+  }
+}
+
 function toolName(value: unknown, at: string): string {
   if (typeof value !== "string" || !TOOL_NAME.test(value)) {
     throw bad(
@@ -416,6 +452,7 @@ export function parseConnectorInput(value: unknown): {
           approvalMode(mode, `approval.perTool.${name}`),
         ]),
       );
+      if (protocol === "openapi") checkOpenApiPerTool(approval.perTool);
     }
   }
   if (v.dmOnly !== undefined && typeof v.dmOnly !== "boolean") throw bad("dmOnly must be true or false.");
