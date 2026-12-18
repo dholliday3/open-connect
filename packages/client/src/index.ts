@@ -297,7 +297,7 @@ export function createClient(options: ClientOptions) {
           throw error;
         }
       },
-      /** Creates or replaces a connector. A clientSecret left out keeps the stored one. */
+      /** Creates or replaces a connector. A clientSecret or privateKey left out keeps the stored one. */
       async save(
         connector: ConnectorInput,
         actor: Principal,

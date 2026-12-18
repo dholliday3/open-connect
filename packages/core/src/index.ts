@@ -23,7 +23,15 @@ export {
   openApiToolName,
   type ToolFilter,
 } from "./connectors.js";
-export { connectorAad, credentialAad, Keyring, registrationAad, type Sealed } from "./crypto.js";
+export {
+  connectorAad,
+  connectorConfigAad,
+  connectorKeyAad,
+  credentialAad,
+  Keyring,
+  registrationAad,
+  type Sealed,
+} from "./crypto.js";
 export type { ConnectSessionInput } from "./engine.js";
 export { DEFAULT_DEFINITIONS_REFRESH_MS, FLOW_TTL_MS, FORM_MODES } from "./engine.js";
 export type { OpenConnectErrorCode, RefusalCode, RefusalDetails } from "./errors.js";
@@ -55,6 +63,7 @@ export type {
   AuditEvent,
   CredentialRow,
   CredentialStatus,
+  DefinitionSecretField,
   FlowKind,
   FlowRow,
   RegistrationRow,

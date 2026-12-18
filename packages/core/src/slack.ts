@@ -64,6 +64,20 @@ export function createSlack(engine: Engine) {
     return { provider, apiBase: apiBase.replace(/\/+$/, "") };
   }
 
+  /**
+   * The app configuration token and manifest belong to the Slack app a connection in code names
+   * (slackAppId). A self-serve connector names no app, and its admin must not get to store or use one.
+   */
+  function codeSlackConnection(connection: string): { provider: ResolvedProvider; apiBase: string } {
+    if (!engine.isStatic(connection)) {
+      throw new OpenConnectError(
+        "config_error",
+        `"${connection}" isn't a connection in code. Slack app configuration tokens and manifest sync are only for Slack connections in code, which name their app (slackAppId).`,
+      );
+    }
+    return slackConnection(connection);
+  }
+
   function scopes(connection: string): SlackManifestScopes {
     const { provider } = slackConnection(connection);
     const def = engine.definition(connection);
@@ -127,7 +141,7 @@ export function createSlack(engine: Engine) {
     connection: string,
     input: { token: string; refreshToken: string; expiresAt?: number },
   ): Promise<void> {
-    slackConnection(connection);
+    codeSlackConnection(connection);
     if (typeof input?.token !== "string" || input.token === "") {
       throw new OpenConnectError("bad_request", "The app configuration token is required.");
     }
@@ -300,7 +314,7 @@ export function createSlack(engine: Engine) {
    * tool removes its scope here.
    */
   async function syncManifest(connection: string): Promise<SlackSyncResult> {
-    const { provider, apiBase } = slackConnection(connection);
+    const { provider, apiBase } = codeSlackConnection(connection);
     const appId = engine.definition(connection).slackAppId;
     if (!appId) {
       throw new OpenConnectError(

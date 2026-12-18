@@ -43,7 +43,7 @@ open-connect is the missing cell: a library in your own Postgres, like Better Au
 
 ## 3. Scopes in code, permission in config
 
-The code holds every tool. The config decides which tools are on and who may use them. Self-serve connectors ([self-serve.md](self-serve.md)) are the exception: an admin adds them at runtime, each one a connection, one tool and its grants stored in the database, and code always wins over them. A token request passes two checks, the grant check and then the scope check, and either can refuse.
+The code holds every tool. The config decides which tools are on and who may use them. Self-serve connectors ([self-serve.md](self-serve.md)) are the exception: an admin adds them at runtime, each one a connection, one tool and its grants stored in the database, and code always wins over them. A connector may use every auth mode a connection in code runs, and set `connectionConfig` under stricter rules, but never `overrides`. A token request passes two checks, the grant check and then the scope check, and either can refuse.
 
 **The grant check: may this principal use this tool?**
 - The principal's groups come from a resolver the app supplies.
@@ -438,7 +438,7 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 | `remoteTool` | 128 characters, 6 bytes each once JSON escapes a control character | the MCP spec's tool name limit; the service doesn't check it, so it counts the worst case |
 
 - `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url`, `/v1/tools/list` and `/v1/connectors/available` at its largest at once, with the larger of the configured scopes and a connector's. With `open-connect.example.json` that is 78,063 bytes, almost all of it `repositories`, a connector's scopes and `returnTo`.
-- `PUT /v1/connectors/:slug`: the largest connector `CONNECTOR_LIMITS` allows, with its actor and a revision, 598,356 bytes ([self-serve.md](self-serve.md#service-api)).
+- `PUT /v1/connectors/:slug`: the largest connector `CONNECTOR_LIMITS` allows, with its actor and a revision, 943,996 bytes ([self-serve.md](self-serve.md#service-api)).
 - `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
 
 **Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
@@ -472,7 +472,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 | `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
 | `credential_leases` | the credential lock: connection, principal, a random holder id, and when the lease runs out by the database clock |
-| `connector_definitions` | self-serve connectors: slug, id, version (the revision of the write that stored it), the connector as JSON, its OAuth client secret sealed (key id stored), created and updated times |
+| `connector_definitions` | self-serve connectors: slug, id, version (the revision of the write that stored it), the connector as JSON, its OAuth client secret sealed and its private key (GitHub App or signed provider) sealed, each with its key id (migration 5 adds the private key), created and updated times |
 | `connector_revision` | one row: a counter every connector write locks and bumps in the same transaction, which each process reads to know when to reload |
 | `schema_migrations` | version, name, applied at |
 
@@ -508,12 +508,12 @@ Grants and tools live in config, so they are reviewed like code. Self-serve conn
 | Refresh races corrupting tokens | A lease per credential, and writes under it that fail once another process has taken the lease over |
 | A stolen service token | It is scoped to named connections, revocable, and audited |
 
-- **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential, registration and connector client secret, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
+- **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential, registration, connector client secret and connector private key, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
 - **Logs:** never contain tokens, codes or secrets. Tests check redaction on the error paths.
 
 ### Outbound URLs from outside the code
 
-URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers, and every URL a self-serve connector stores, [self-serve.md](self-serve.md)) are checked and fetched with the guarded fetch from `@open-connect/core`, never in dev mode:
+URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers, every URL a self-serve connector stores, and every catalog URL filled from a connector's `connectionConfig`: its token, refresh, revoke and introspection calls, the Google service-account grant and GitHub App calls, [self-serve.md](self-serve.md#connectionconfig)) are checked and fetched with the guarded fetch from `@open-connect/core`, never in dev mode:
 
 - **https only,** and no user name or password in the URL.
 - **No internal address:** IP literals in the ranges of the MCP host rules (§4) are refused before any connect, and so are `localhost` and `*.localhost`.
@@ -530,13 +530,14 @@ URLs that an admin or a provider supplies at runtime (MCP servers and their auth
 - NAT64 prefixes an operator chose for its own network (RFC 6052 network-specific prefixes). Only the well-known `64:ff9b::/96` and the local-use `64:ff9b:1::/48` are refused; an operator-specific prefix looks like any public IPv6 address, so on such a network add egress rules for it.
 - `HTTP_PROXY` and `HTTPS_PROXY`. The guarded fetch connects directly; behind an egress proxy, inject a `fetch` and enforce the rules at the proxy.
 - Public addresses that reach something private, such as a cloud load balancer in front of an internal service. Only the address ranges are checked.
-- Calls to catalog URLs (token endpoints, Slack, GitHub, Google). They come from the pinned catalog or the code, not from runtime input, and still use `options.fetch` or global fetch.
+- Calls to catalog URLs (token endpoints, Slack, GitHub, Google) for a connection in code. They come from the pinned catalog or the code, not from runtime input, and still use `options.fetch` or global fetch. A self-serve connector's catalog calls use the guarded fetch (above).
 
 ## 10. The catalog
 
 - `@nangohq/providers` is pinned, read at startup, and kept as data. Aliases resolve (`google-calendar` → `google`).
 - An upgrade is a pull request: bump the pin, run the provider tests, read the changelog for the providers we support.
 - Overrides for one provider go in config, not in a fork of the catalog.
+- The API base, refresh URL or revoke URL built from a value the provider sends in its token answer (`token_response_metadata`, such as Salesforce's `instance_url` or Deputy's `endpoint`) is filled from each credential at use and checked like a value from config (shape, fixed suffix, the catalog's `allowed_hosts`, https, address rules and DNS); a credential that doesn't hold the value is refused (`reconsent_required`), and a refresh never falls back to `token_url` (self-serve.md, "Values learned per credential"). A sign-in URL that needs such a value, or an API base or refresh URL that needs a value the provider never sends in its token answer (Mailchimp's `dc`) and config doesn't set, fails at startup. A catalog parameter that is a number or boolean (`force_verify: false`) is sent as its text; any other non-string is refused rather than sent as `[object Object]`.
 - **License:** the Nango repository is ELv2. Using the package as a dependency is fine for us. Before publishing open-connect under another license, check how ELv2 applies to a dependency used as data.
 
 ## 11. Testing

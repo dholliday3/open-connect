@@ -446,7 +446,13 @@ describe("self-serve connectors: refusals", () => {
   });
 
   it.each([
-    ["an unknown field", { connectionConfig: { host: "x" } }, /unknown field/],
+    // overrides stay a code-only field: a row can't rewrite where a provider's tokens come from.
+    ["an unknown field", { overrides: { token_url: "https://evil.example.com/token" } }, /unknown field/],
+    [
+      "connectionConfig for a provider that takes none",
+      { connectionConfig: { host: "x" } },
+      /takes no connectionConfig/,
+    ],
     ["a reserved slug", { slug: "callback" }, /slug/],
     ["an upper-case slug", { slug: "Notes" }, /slug/],
     ["a slug too long", { slug: "a".repeat(64) }, /slug/],
@@ -455,7 +461,7 @@ describe("self-serve connectors: refusals", () => {
     [
       "Slack",
       { protocol: "openapi", url: undefined, specUrl: "https://x.example.com/o.json", provider: "slack" },
-      /Slack needs a connection in code/,
+      /a Slack connector for people needs slackTeamId/,
     ],
     ["a secret without a client", { clientSecret: SECRET }, /clientSecret needs clientId/],
     ["a scope with a space", { scopes: ["read write"] }, /scope/],
