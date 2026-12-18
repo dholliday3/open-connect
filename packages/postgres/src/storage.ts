@@ -472,8 +472,8 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     async appendAudit(event) {
       await query(
         `INSERT INTO ${schema}.audit_events
-           (at, action, decision, connection, principal_type, principal_id, tool, code, caller)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+           (at, action, decision, connection, principal_type, principal_id, tool, code, caller, remote_tool)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           time(event.at),
           event.action,
@@ -484,6 +484,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           event.tool ?? null,
           event.code ?? null,
           event.caller ?? null,
+          event.remoteTool ?? null,
         ],
       );
     },
@@ -500,8 +501,9 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         tool: string | null;
         code: string | null;
         caller: string | null;
+        remote_tool: string | null;
       }>(
-        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller
+        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller, remote_tool
          FROM ${schema}.audit_events ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
         limited ? [options.limit] : [],
       );
@@ -514,6 +516,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           ? { principal: { type: r.principal_type, id: r.principal_id } }
           : {}),
         ...(r.tool !== null ? { tool: r.tool } : {}),
+        ...(r.remote_tool !== null ? { remoteTool: r.remote_tool } : {}),
         ...(r.code !== null ? { code: r.code } : {}),
         ...(r.caller !== null ? { caller: r.caller } : {}),
       }));

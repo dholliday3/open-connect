@@ -242,7 +242,14 @@ describe("connectors through the service and the client", () => {
   });
 
   it("lets a person manage, and read, only their own personal connector", async () => {
-    const mine = notes({ slug: "alices", allowedGroups: [], ownerScope: "user", owner: alice });
+    // allowHosts never applies to a personal connector, so it names a public URL.
+    const mine = notes({
+      slug: "alices",
+      url: "https://mcp.example.com/mcp",
+      allowedGroups: [],
+      ownerScope: "user",
+      owner: alice,
+    });
     await web.connectors.save(mine, alice);
     expect((await web.connectors.get("alices", alice))!.owner).toEqual(alice);
     expect((await refusal(web.connectors.get("alices", bob))).code).toBe("not_granted");

@@ -136,9 +136,10 @@ export interface OpenConnectOptions {
    */
   onError?: (error: Error) => void;
   /**
-   * Hosts that self-serve connectors (and MCP connections in code) may reach although they are
-   * internal or plain http: exact host names, IP addresses, or CIDR ranges inside the internal ranges,
-   * as `createGuardedFetch` takes them. Empty by default. For tests and self-hosted internal servers.
+   * Hosts that org connectors (and MCP connections in code) may reach although they are internal or
+   * plain http: exact host names, IP addresses, or CIDR ranges inside the internal ranges, as
+   * `createGuardedFetch` takes them. Empty by default. For tests and self-hosted internal servers.
+   * Personal connectors never get it.
    */
   allowHosts?: string[];
   /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */

@@ -9,6 +9,7 @@ import {
   connectorInfo,
   parseConnectorInput,
   policyFor,
+  storableText,
 } from "./connectors.js";
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
@@ -87,9 +88,17 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     );
   }
 
+  /** A principal storage can record as it is (as createdBy, or in the audit log). */
+  function storable(actor: Principal): boolean {
+    return checks.validPrincipal(actor) && storableText(actor.id);
+  }
+
   function checkActor(actor: Principal): void {
-    if (!checks.validPrincipal(actor)) {
-      throw new OpenConnectError("bad_request", "The actor needs a type (user, agent or app) and an id.");
+    if (!storable(actor)) {
+      throw new OpenConnectError(
+        "bad_request",
+        "The actor needs a type (user, agent or app) and an id with no NUL or unpaired surrogate.",
+      );
     }
   }
 
@@ -145,7 +154,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     const base = {
       action: event.action,
       connection: event.connection,
-      ...(checks.validPrincipal(event.actor) ? { principal: event.actor } : {}),
+      ...(storable(event.actor) ? { principal: event.actor } : {}),
       ...(event.caller !== undefined ? { caller: event.caller } : {}),
     };
     try {

@@ -10,6 +10,8 @@ A connector is one row in `connector_definitions` (migration 3). It stands for t
 - **a tool** with the same name: `{ connection: slug, token: "user" | "app", capability: "connector:<slug>", scopes }`;
 - **grants** of `connector:<slug>`: to `group:<name>` for each of `allowedGroups`, or, for a personal connector, to its owner alone.
 
+The `connector:` capabilities belong to connectors alone. A tool in code whose capability starts with `connector:`, or a grant in code of one, is refused at startup (`config_error`): otherwise a person who names a personal connector after it (`linear-admin`) would unlock a tool in code, and a grant in code (`connector:notes: ["group:eng"]`) would widen anyone's connector of that name. To let a group use an org connector, list it in `allowedGroups`.
+
 The tool is the whole connector: open-connect doesn't know an MCP server's tools, so the token it hands out reaches the whole server. `toolFilter` narrows that (below).
 
 | Field | |
@@ -23,7 +25,7 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `authMode` | `user` (each person's own credential) or `app` (one shared credential, `app:app`) |
 | `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration. The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret` |
 | `scopes` | provider scopes the tool needs; asked for at consent |
-| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below) |
+| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). Names match exactly and case-sensitively, so prefer `allow`: a `block` list misses a tool the server adds later or names differently (`Delete` beside `delete`) |
 | `approval` | `{ default: "always" \| "once" \| "never", perTool? }`, default `{ default: "always" }`. Stored only; the caller enforces it |
 | `dmOnly` | default `true` when `authMode` is `user`. Stored only; the caller enforces it |
 | `allowedGroups` | the groups (from your `groups` resolver) granted `connector:<slug>` |
@@ -37,7 +39,7 @@ A save sends the whole connector (no partial updates). A `clientSecret` left out
 
 ## Code wins
 
-A connector whose slug is a connection or tool in code is refused at save, and a row with such a slug (written before the code changed, or straight to the table) is ignored at load and reported through `onError`. The connection in code is used. `open-connect:admin` comes only from grants in code: a connector grants `connector:<slug>` and nothing else, so no row can make anyone an admin.
+A connector whose slug is a connection or tool in code is refused at save, and a row with such a slug (written before the code changed, or straight to the table) is ignored at load and reported through `onError`. The connection in code is used. `open-connect:admin` comes only from grants in code: a connector grants `connector:<slug>` and nothing else, so no row can make anyone an admin. Code never grants or requires a `connector:` capability (above), so neither side can reach into the other.
 
 A row the engine can't use (an unknown provider, a URL the rules refuse, a client secret it can't decrypt, a personal connector while they are off) is skipped and reported through `onError` as a `config_error`. The rest keep working; the admin list shows it with `active: false` and `problem`.
 
@@ -51,7 +53,7 @@ Each write (save, delete, a key rotation's re-seal) bumps one revision counter (
 
 ## Security defaults
 
-- **URLs.** Every URL from a connector (`url`, `specUrl`, a catalog MCP entry's server URL, and every URL the MCP discovery finds from there: authorization servers, metadata, registration, token endpoints) is checked at save and fetched through the guarded fetch: https only, no user name or password in the URL, no loopback, private, link-local or CGNAT address, DNS pinned (design §9). Connectors never get MCP dev mode, which only MCP URLs written in code get, so a stored loopback URL can't turn the guard off. The only exception is the engine's `allowHosts` option (default empty), for tests and self-hosted internal servers. For `openapi`, the OAuth endpoints are the catalog's own, never the row's.
+- **URLs.** A connector's own URLs (`url`, `specUrl`, a catalog MCP entry's server URL) are checked at save and again at load. The URLs the MCP discovery finds from there (authorization servers, metadata, registration, token endpoints) are checked when they are fetched. Every fetch goes through the guarded fetch: https only, no user name or password in the URL, no loopback, private, link-local or CGNAT address, DNS pinned (design §9). Connectors never get MCP dev mode, which only MCP URLs written in code get, so a stored loopback URL can't turn the guard off. The only exception is the engine's `allowHosts` option (default empty), for tests and self-hosted internal servers, and it applies to org connectors only: a personal connector never gets it, at save, at load or at fetch time, so a person can't point their own connector at an internal host the operator allowed for an org one. For `openapi`, the OAuth endpoints are the catalog's own, never the row's.
 - **Personal connectors are off** unless the engine sets `allowUserConnectors: true`. When on, a person may create, change and delete their own (owner must be themselves, `authMode` must be `user`, `allowedGroups` must be empty) without being an admin.
 - **Admins.** Every other write needs the actor to hold `open-connect:admin` through a grant in code.
 - **Every write is audited** (`connector_save`, `connector_delete`) with the actor and the service caller, allowed or refused with its code. The client secret is never in an audit event, an error message, a read or a log line; tests check this.
@@ -65,7 +67,7 @@ open-connect hands out tokens; it never runs a tool and never sees a channel. So
 |---|---|
 | Who may use the connector (`allowedGroups`, owner) | open-connect: the grant check in `token()` |
 | Scopes | open-connect: the scope check |
-| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed, or when the connector has a filter and the request names no `remoteTool`. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for |
+| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed, or when the connector has a filter and the request names no `remoteTool`. A `remoteTool` must be a tool name (1 to 128 letters, digits, `_`, `-` or `.`), and the token's audit event records it. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for |
 | `approval` | the caller: ask the person before running the tool. Read it with `connectorPolicy` |
 | `dmOnly` | the caller: run the connector only in a direct message. Read it with `connectorPolicy` |
 | `identity` | nothing yet |
@@ -151,4 +153,4 @@ The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (
 
 ## What isn't tested
 
-Everything here runs against the fake provider and the fake MCP server in `testing/`, on 127.0.0.1 through `allowHosts`. Nothing has been tried against a real MCP server or a real provider as a connector. An `openapi` connector on an OAuth provider is tested up to the authorize URL (client id, no secret in it), not through a real token exchange; on an API-key provider it is tested end to end through the connect form. The eve adapter (`openConnectAuth`) is built per tool in code and doesn't pick up connectors; the eve bridge that will use them, and the web UI, live in other repositories.
+Everything here runs against the fake provider and the fake MCP server in `testing/`, on 127.0.0.1 through `allowHosts`; personal connectors, which never get `allowHosts`, reach it through an injected fetch that shows it at a public address. Nothing has been tried against a real MCP server or a real provider as a connector. An `openapi` connector on an OAuth provider is tested up to the authorize URL (client id, no secret in it), not through a real token exchange; on an API-key provider it is tested end to end through the connect form. The eve adapter (`openConnectAuth`) is built per tool in code and doesn't pick up connectors; the eve bridge that will use them, and the web UI, live in other repositories.

@@ -181,6 +181,7 @@ export function storageConformance(
           connection: "linear",
           principal: alice,
           tool: "t",
+          remoteTool: "search_notes",
           caller: "svc",
         },
         { at: T + 1, action: "token", decision: "refused", code: "not_granted", principal: bob },

@@ -809,6 +809,51 @@ describe.skipIf(!url)("postgres", () => {
     }
   });
 
+  it("refuses text jsonb can't hold as a bad request, never a raw database error, and audits it", async () => {
+    const schema = await freshSchema();
+    const p = pool(2);
+    const errors: Error[] = [];
+    const connect = openConnect({
+      storage: postgresStorage(p, { schema }),
+      encryptionKeys: { current: "k", keys: { k: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: {},
+      grants: { "open-connect:admin": ["user:root"] },
+      onError: (error) => errors.push(error),
+    });
+    const notes = {
+      slug: "notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    } as const;
+    const attempts: [Record<string, unknown>, Principal][] = [
+      [
+        { ...notes, name: "Notes \uD800" },
+        { type: "user", id: "root" },
+      ],
+      [
+        { ...notes, name: "Notes", description: "\uDC00" },
+        { type: "user", id: "root" },
+      ],
+      [
+        { ...notes, name: "Notes" },
+        { type: "user", id: "ro\u0000ot" },
+      ],
+    ];
+    for (const [input, actor] of attempts) {
+      const outcome = await connect.admin.saveConnector(input, actor).then(
+        () => "saved",
+        (error: unknown) => `${(error as Error).name}:${(error as { code?: string }).code}`,
+      );
+      expect(outcome).toBe("OpenConnectError:bad_request");
+    }
+    expect(errors).toEqual([]);
+    expect((await p.query(`SELECT 1 FROM "${schema}".connector_definitions`)).rows).toEqual([]);
+    const audit = await p.query(`SELECT decision, code FROM "${schema}".audit_events`);
+    expect(audit.rows).toEqual(Array(3).fill({ decision: "refused", code: "bad_request" }));
+  });
+
   it("rejects a schema name that isn't a plain identifier", () => {
     expect(() => postgresStorage(pool(1), { schema: 'x"; DROP TABLE y; --' })).toThrow(/Schema/);
   });

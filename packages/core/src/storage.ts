@@ -46,6 +46,8 @@ export interface AuditEvent {
   connection?: string;
   principal?: Principal;
   tool?: string;
+  /** Self-serve connectors: the remote tool a token was asked for (a tool name, never a secret). */
+  remoteTool?: string;
   code?: string;
   caller?: string;
 }

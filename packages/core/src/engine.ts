@@ -17,7 +17,7 @@ import {
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { createMcp, MCP_MODES, type McpBinding, mcpBinding, mcpServerMatches, mcpServerUrl } from "./mcp.js";
-import { hostAllowance, unsafeUrl } from "./net.js";
+import { hostAllowance, NO_ALLOWANCE, unsafeUrl } from "./net.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -282,8 +282,21 @@ export function createEngine(options: OpenConnectOptions) {
     loopbackDevMode: false,
     allowance,
   });
+  // allowHosts is for the operator's org connectors: a person's own connector never gets it.
+  const personalMcp = createMcp({
+    fetch: options.fetch,
+    keyring,
+    storage,
+    now,
+    callbackUrl,
+    loopbackDevMode: false,
+    allowance: NO_ALLOWANCE,
+  });
   const isStatic = (connection: string) => Object.hasOwn(options.connections, connection);
-  const mcpFor = (connection: string) => (isStatic(connection) ? codeMcp : connectorMcp);
+  const mcpFor = (connection: string) => {
+    if (isStatic(connection)) return codeMcp;
+    return snapshot.connectors.get(connection)?.def.ownerScope === "org" ? connectorMcp : personalMcp;
+  };
 
   let snapshot: DefinitionsState = {
     revision: undefined,
@@ -316,11 +329,14 @@ export function createEngine(options: OpenConnectOptions) {
     if (fields.ownerScope === "user" && options.allowUserConnectors !== true) {
       throw fail("personal connectors are off. An operator turns them on with allowUserConnectors.");
     }
+    const personal = fields.ownerScope !== "org";
     const unsafe = (field: string, value: string | undefined) => {
-      const why = value === undefined ? undefined : unsafeUrl(value, allowance);
+      const why = value === undefined ? undefined : unsafeUrl(value, personal ? NO_ALLOWANCE : allowance);
       if (why) {
         throw fail(
-          `${field} ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
+          personal
+            ? `${field} ${why}. Personal connectors reach only https URLs on public addresses; allowHosts doesn't apply to them.`
+            : `${field} ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
         );
       }
     };
@@ -380,11 +396,8 @@ export function createEngine(options: OpenConnectOptions) {
         const { connection, tool, holders } = loadConnector(def);
         connections[def.slug] = connection;
         tools[def.slug] = tool;
-        const capability = connectorCapability(def.slug);
-        grants[capability] = [
-          ...(Object.hasOwn(grants, capability) ? (grants[capability] ?? []) : []),
-          ...holders,
-        ];
+        // Grants in code never name a connector capability (refused at startup), so nothing merges here.
+        grants[connectorCapability(def.slug)] = holders;
         connectors.set(def.slug, { def });
       } catch (error) {
         const problem =

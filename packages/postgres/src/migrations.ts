@@ -105,6 +105,8 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
         revision bigint NOT NULL
       );
       INSERT INTO $schema.connector_revision (only_row, revision) VALUES (true, 0);
+
+      ALTER TABLE $schema.audit_events ADD COLUMN remote_tool text;
     `,
   },
 ];

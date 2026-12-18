@@ -1,4 +1,4 @@
-import { remoteToolAllowed } from "./connectors.js";
+import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed } from "./connectors.js";
 import type { AccessResult, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
@@ -51,6 +51,12 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     if (typeof tool.capability !== "string" || tool.capability === "") {
       throw new OpenConnectError("config_error", `Tool "${name}" needs a capability.`);
     }
+    if (tool.capability.startsWith(CONNECTOR_CAPABILITY_PREFIX)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}" uses capability "${tool.capability}", but "${CONNECTOR_CAPABILITY_PREFIX}" capabilities belong to self-serve connectors, which grant them. Pick another capability.`,
+      );
+    }
     if (tool.scopes !== undefined && !isStringList(tool.scopes)) {
       throw new OpenConnectError("config_error", `Tool "${name}" has scopes that aren't a list of strings.`);
     }
@@ -98,6 +104,12 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
   for (const [capability, holders] of Object.entries(grants)) {
     if (!isStringList(holders)) {
       throw new OpenConnectError("config_error", `Grant "${capability}" isn't a list of strings.`);
+    }
+    if (capability.startsWith(CONNECTOR_CAPABILITY_PREFIX)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Grant "${capability}": "${CONNECTOR_CAPABILITY_PREFIX}" capabilities belong to self-serve connectors. Grant a connector with its allowedGroups instead.`,
+      );
     }
   }
 
@@ -158,8 +170,11 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
    * to a caller that names a blocked tool, or names none when the connector has a filter.
    */
   function filterCheck(request: TokenRequest): void {
-    if (request.remoteTool !== undefined && typeof request.remoteTool !== "string") {
-      throw new Refusal("not_granted", "remoteTool must be a string.");
+    if (request.remoteTool !== undefined && !isToolName(request.remoteTool)) {
+      throw new Refusal(
+        "not_granted",
+        'remoteTool must be a tool name: 1 to 128 letters, digits, "_", "-" or ".".',
+      );
     }
     if (engine.isStatic(request.connection)) return;
     const loaded = engine.connectors().get(request.connection);
@@ -256,6 +271,8 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       action: "token",
       connection: String(request?.connection),
       tool: String(request?.tool),
+      // Only a well-formed name: anything else is refused, and the audit log keeps no free text.
+      ...(isToolName(request?.remoteTool) ? { remoteTool: request.remoteTool } : {}),
       ...(validPrincipal(request?.principal) ? { principal: request.principal } : {}),
       ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };

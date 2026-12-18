@@ -74,9 +74,43 @@ function mcpConnector(server: FakeMcpServer, extra: Partial<ConnectorInput> = {}
   };
 }
 
+/**
+ * The fake MCP server as if it were at a public address, through an injected fetch: personal
+ * connectors never get allowHosts, so they can't reach 127.0.0.1. Nothing connects to the address.
+ */
+function publicFront(server: FakeMcpServer, origin = "https://93.184.215.14") {
+  const local = new URL(server.url).origin;
+  const swap = (text: string, from: string, to: string) =>
+    text.replaceAll(from, to).replaceAll(encodeURIComponent(from), encodeURIComponent(to));
+  const frontFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (!url.startsWith(origin)) return fetch(input, init);
+    const sent = init?.body;
+    const body =
+      typeof sent === "string" || sent instanceof URLSearchParams
+        ? swap(String(sent), origin, local)
+        : sent instanceof ArrayBuffer || sent instanceof Uint8Array
+          ? swap(Buffer.from(sent as ArrayBuffer).toString("utf8"), origin, local)
+          : sent;
+    const response = await fetch(swap(url, origin, local), {
+      ...init,
+      ...(body !== undefined ? { body } : {}),
+    });
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return new Response(swap(await response.text(), local, origin), { status: response.status, headers });
+  };
+  return {
+    fetch: frontFetch,
+    serverUrl: swap(server.serverUrl, local, origin),
+    approve: (authorizeUrl: string) => server.approve(swap(authorizeUrl, origin, local)),
+  };
+}
+
 async function connectorConnect(
   s: Setup,
-  server: FakeMcpServer,
+  server: Pick<FakeMcpServer, "approve">,
   principal: Principal = alice,
   slug = "notes",
 ) {
@@ -94,6 +128,15 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
     },
     (error: unknown) => error,
   );
+}
+
+function failureSync(run: () => unknown): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected it to fail");
 }
 
 async function refusal(promise: Promise<unknown>): Promise<Refusal> {
@@ -191,6 +234,104 @@ describe("self-serve connectors: refusals", () => {
       ),
     );
     expect(refused.code).toBe("not_granted");
+  });
+
+  it("refuses a tool in code that requires a connector capability, so no connector can unlock it", () => {
+    const refused = failureSync(() =>
+      setup({
+        connections: { linear: { provider: "linear-mcp" } },
+        tools: {
+          "linear.admin": { connection: "linear", token: "user", capability: "connector:linear-admin" },
+        },
+      }),
+    );
+    expect(refused).toBeInstanceOf(OpenConnectError);
+    expect((refused as OpenConnectError).code).toBe("config_error");
+    expect((refused as OpenConnectError).message).toMatch(
+      /Tool "linear.admin".*belong to self-serve connectors/,
+    );
+  });
+
+  it("refuses a grant in code of a connector capability, so code can't widen someone's connector", () => {
+    const refused = failureSync(() =>
+      setup({ grants: { "open-connect:admin": ["user:root"], "connector:notes": ["group:eng"] } }),
+    );
+    expect(refused).toBeInstanceOf(OpenConnectError);
+    expect((refused as OpenConnectError).code).toBe("config_error");
+    expect((refused as OpenConnectError).message).toMatch(/Grant "connector:notes".*allowedGroups/);
+  });
+
+  it("never applies allowHosts to a personal connector, at save or at load", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowUserConnectors: true, allowHosts: ["127.0.0.1"] });
+    const personal = mcpConnector(server, {
+      slug: "mine",
+      allowedGroups: [],
+      ownerScope: "user",
+      owner: alice,
+    });
+    const refused = await badRequest(s.connect.admin.saveConnector(personal, alice));
+    expect(refused.message).toMatch(/Personal connectors reach only https.*allowHosts doesn't apply/);
+    expect((await badRequest(s.connect.admin.saveConnector(personal, root))).message).toMatch(
+      /allowHosts doesn't apply/,
+    );
+    expect(await s.storage.listDefinitions()).toEqual([]);
+    // A row that reaches storage some other way is ignored.
+    await s.storage.saveDefinition(
+      row({ slug: "mine", url: server.serverUrl, allowedGroups: [], ownerScope: "user", owner: alice }),
+    );
+    expect(await s.connect.listAvailableConnectors(alice)).toEqual([]);
+    expect(s.errors.map((e) => e.message).join("\n")).toMatch(/"mine" is ignored.*allowHosts doesn't apply/);
+    // The same host as an org connector is the operator's exception, and works.
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+  });
+
+  it.each([
+    ["a lone high surrogate in name", { name: "Notes \uD800" }],
+    ["a lone low surrogate in description", { description: "\uDC00 notes" }],
+  ])("refuses %s, which storage can't keep", async (_name, extra) => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        {
+          slug: "notes",
+          name: "Notes",
+          protocol: "mcp",
+          url: "https://mcp.example.com/mcp",
+          authMode: "user",
+          ...extra,
+        },
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(/(name|description) must be text/);
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("refuses an actor whose id storage can't keep as createdBy, and audits no such principal", async () => {
+    const s = setup();
+    for (const id of ["ro\u0000ot", "root\uD800"]) {
+      const refused = await badRequest(
+        s.connect.admin.saveConnector(
+          {
+            slug: "notes",
+            name: "Notes",
+            protocol: "mcp",
+            url: "https://mcp.example.com/mcp",
+            authMode: "user",
+          },
+          { type: "user", id },
+        ),
+      );
+      expect(refused.message).toMatch(/actor/);
+    }
+    expect(await s.storage.listDefinitions()).toEqual([]);
+    const audit = await s.storage.listAudit({});
+    expect(audit.map((e) => [e.action, e.code, e.principal])).toEqual([
+      ["connector_save", "bad_request", undefined],
+      ["connector_save", "bad_request", undefined],
+    ]);
   });
 
   it("refuses a personal connector unless allowUserConnectors is on, even for an admin", async () => {
@@ -387,6 +528,14 @@ describe("self-serve connectors: refusals", () => {
       expect(refused.code).toBe("not_granted");
     }
     expect((await ask("search")).token).toMatch(/^mcp_at/);
+    const [allowed] = await s.storage.listAudit({ limit: 1 });
+    expect(allowed).toMatchObject({ action: "token", decision: "allowed", remoteTool: "search" });
+    // A remoteTool that isn't a tool name is refused, and the audit keeps none of it.
+    const spaced = await refusal(ask("search notes"));
+    expect(spaced.code).toBe("not_granted");
+    const [refusedEvent] = await s.storage.listAudit({ limit: 1 });
+    expect(refusedEvent).toMatchObject({ action: "token", decision: "refused", code: "not_granted" });
+    expect(refusedEvent!.remoteTool).toBeUndefined();
     // A remoteTool that isn't a string is refused, not ignored.
     const odd = await refusal(
       s.connect.token({
@@ -401,15 +550,19 @@ describe("self-serve connectors: refusals", () => {
 
   it("gives a personal connector to its owner only", async () => {
     const server = await mcpServer();
-    const s = setup({ allowHosts: ["127.0.0.1"], allowUserConnectors: true });
+    const front = publicFront(server);
+    const s = setup({ fetch: front.fetch, allowUserConnectors: true });
     await s.connect.admin.saveConnector(
-      mcpConnector(server, { slug: "mine", allowedGroups: [], ownerScope: "user", owner: alice }),
+      {
+        ...mcpConnector(server, { slug: "mine", allowedGroups: [], ownerScope: "user", owner: alice }),
+        url: front.serverUrl,
+      },
       alice,
     );
     expect(s.connect.engine.grants()["connector:mine"]).toEqual(["user:alice"]);
     expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["mine"]);
     expect(await s.connect.listAvailableConnectors(bob)).toEqual([]);
-    await connectorConnect(s, server, alice, "mine");
+    await connectorConnect(s, front, alice, "mine");
     expect((await s.connect.token({ connection: "mine", principal: alice, tool: "mine" })).token).toMatch(
       /^mcp_at/,
     );
@@ -829,15 +982,23 @@ describe("self-serve connectors: in use", () => {
 
   it("lists connectors this principal may use on the settings route, and lets them disconnect", async () => {
     const server = await mcpServer();
+    const front = publicFront(server);
     let signedIn: Principal = alice;
     const s = setup({
       allowHosts: ["127.0.0.1"],
       allowUserConnectors: true,
       authenticate: () => signedIn,
+      fetch: front.fetch,
     });
     await s.connect.admin.saveConnector(mcpConnector(server), root);
     await s.connect.admin.saveConnector(
-      mcpConnector(server, { slug: "bobs", allowedGroups: [], ownerScope: "user", owner: bob }),
+      mcpConnector(server, {
+        slug: "bobs",
+        url: front.serverUrl,
+        allowedGroups: [],
+        ownerScope: "user",
+        owner: bob,
+      }),
       bob,
     );
     await connectorConnect(s, server, alice);

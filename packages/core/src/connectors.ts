@@ -9,9 +9,15 @@ export const CONNECTOR_SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /** The capability that lets a principal add, change and delete org connectors. Only static grants give it. */
 export const ADMIN_CAPABILITY = "open-connect:admin";
 
+/**
+ * Every connector capability starts with this. Only connectors grant such a capability: tools and
+ * grants in code may not use the prefix, so a stored connector can never unlock a tool in code.
+ */
+export const CONNECTOR_CAPABILITY_PREFIX = "connector:";
+
 /** The capability a connector's tool requires. */
 export function connectorCapability(slug: string): string {
-  return `connector:${slug}`;
+  return `${CONNECTOR_CAPABILITY_PREFIX}${slug}`;
 }
 
 export type ConnectorProtocol = "mcp" | "openapi";
@@ -192,6 +198,13 @@ const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
 const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
 const CONTROL = /[\u0000-\u001F\u007F]/;
+// A surrogate without its pair: not Unicode, so Postgres's jsonb refuses it.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Whether storage can keep this text as it is: well-formed UTF-16 with no NUL. */
+export function storableText(value: string): boolean {
+  return !value.includes("\u0000") && !LONE_SURROGATE.test(value);
+}
 
 function bad(message: string): OpenConnectError {
   return new OpenConnectError("bad_request", message);
@@ -203,8 +216,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function text(value: unknown, field: string, max: number, optional = false): string | undefined {
   if (value === undefined && optional) return undefined;
-  if (typeof value !== "string" || value === "" || value.length > max || CONTROL.test(value)) {
-    throw bad(`${field} must be text of 1 to ${max} characters, with no control characters.`);
+  if (
+    typeof value !== "string" ||
+    value === "" ||
+    value.length > max ||
+    CONTROL.test(value) ||
+    !storableText(value)
+  ) {
+    throw bad(
+      `${field} must be text of 1 to ${max} characters, with no control characters or unpaired surrogates.`,
+    );
   }
   return value;
 }
@@ -234,6 +255,11 @@ function list(value: unknown, field: string, max: number, check: (item: unknown,
   const items = value.map((item, i) => check(item, `${field}[${i}]`));
   if (new Set(items).size !== items.length) throw bad(`${field} lists a value twice.`);
   return items;
+}
+
+/** Whether a value is a remote tool name as the MCP spec shapes it (and a tool filter can name). */
+export function isToolName(value: unknown): value is string {
+  return typeof value === "string" && TOOL_NAME.test(value);
 }
 
 function toolName(value: unknown, at: string): string {
