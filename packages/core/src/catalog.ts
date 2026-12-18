@@ -122,6 +122,11 @@ export interface ProviderSpec {
     refresh_token?: string;
   };
   token_expires_in_ms?: number;
+  /**
+   * TWO_STEP and BILL, open-connect's own field: the longest a token made by login is used, from
+   * the provider's docs, when its session ends sooner than the answer says (Tableau's idle timeout).
+   */
+  token_max_age_ms?: number;
   signature?: { protocol: string; hmac_secret_encoding?: "hex" | "utf8" };
   token?: JwtTemplate;
   proxy?: { base_url?: string; headers?: Record<string, string>; query?: Record<string, string> };

@@ -99,6 +99,38 @@ describe("client credentials", () => {
   });
 });
 
+describe("a token the provider turned down", () => {
+  it("refreshes when the caller reports the held token, and ignores any other", async () => {
+    h = await harness();
+    await h.connect();
+    const first = await h.engine.access("linear", alice);
+    const before = h.fake.calls.refresh_token;
+    expect((await h.engine.access("linear", alice, undefined, { rejected: "some-other-token" })).token).toBe(
+      first.token,
+    );
+    expect(h.fake.calls.refresh_token).toBe(before);
+    const renewed = await h.engine.access("linear", alice, undefined, { rejected: first.token });
+    expect(renewed.token).not.toBe(first.token);
+    expect(h.fake.calls.refresh_token).toBe(before + 1);
+  });
+
+  it("can't renew an API key: hands back the same one", async () => {
+    const e = createEngine({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: { posthog: { provider: "posthog", connectionConfig: { subdomain: "us" } } },
+    });
+    await e.saveCredentials({
+      connection: "posthog",
+      principal: alice,
+      credentials: { apiKey: "phx_abc123" },
+    });
+    const result = await e.access("posthog", alice, undefined, { rejected: "phx_abc123" });
+    expect(result.token).toBe("phx_abc123");
+  });
+});
+
 describe("disconnect", () => {
   it("revokes at the provider, then deletes the credential", async () => {
     h = await harness();

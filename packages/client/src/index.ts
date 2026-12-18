@@ -194,6 +194,7 @@ export function createClient(options: ClientOptions) {
           ...(request.permissions !== undefined ? { permissions: request.permissions } : {}),
           ...(request.remoteTool !== undefined ? { remoteTool: request.remoteTool } : {}),
           ...(request.request !== undefined ? { request: request.request } : {}),
+          ...(request.rejectedToken !== undefined ? { rejectedToken: request.rejectedToken } : {}),
         },
         callOptions,
       );

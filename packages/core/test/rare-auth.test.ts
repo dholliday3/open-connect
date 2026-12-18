@@ -373,6 +373,81 @@ describe("TWO_STEP: tokens reach the provider", () => {
     expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(2);
   });
 
+  it("doesn't use a Tableau session past the catalog's cap, though the answer names the PAT's 30 days", async () => {
+    const m = make({
+      tableau: {
+        provider: "tableau",
+        connectionConfig: { hostname: "tableau.example.com", version: "3.30" },
+        overrides: { token_url: `${fake.url}/tableau/signin`, proxy: { base_url: fake.url } },
+      },
+    });
+    await m.connect.engine.saveCredentials({
+      connection: "tableau",
+      principal: alice,
+      credentials: { pat: "ada", secret: "correct horse", contentUrl: "" },
+    });
+    const first = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(first.headers["x-tableau-auth"]).toBe(first.token);
+    expect((await api(`${first.baseUrl}/api/me`, first.headers)).body).toEqual({ via: "tableau" });
+    expect(first.expiresAt).toBe(m.clock.now + 120 * 60_000);
+    // Renewed at half its life, as every expiring token is (design.md §4).
+    m.clock.now += 50 * 60_000;
+    const again = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(again.token).toBe(first.token);
+    m.clock.now += 20 * 60_000;
+    const later = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(later.token).not.toBe(first.token);
+    expect(fake.calls.filter((call) => call === "POST /tableau/signin")).toHaveLength(2);
+    await expectNoLeak(m, "correct horse", first.token, later.token);
+  });
+
+  it("caps a login token's age with overrides.token_max_age_ms", async () => {
+    const m = make({ zoom: twoStep({ token_max_age_ms: 10 * 60_000 }) });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    const first = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    m.clock.now += 11 * 60_000;
+    const later = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    expect(later.token).not.toBe(first.token);
+  });
+
+  it("logs in again when the caller reports the held token was turned down, and only then", async () => {
+    // No expiry in the answer, like veeva-vault, semble or jobdiva: only a 401 reported back renews it.
+    const m = make({
+      zoom: twoStep({ token_response: { token: "data.token" } }),
+    });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    const first = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    expect(first.expiresAt).toBeUndefined();
+    const logins = () => fake.calls.filter((call) => call === "POST /login").length;
+    // A token it doesn't hold (an older one, or made up) changes nothing.
+    const stale = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: "two-step_not-the-held-one",
+    });
+    expect(stale.token).toBe(first.token);
+    expect(logins()).toBe(1);
+    const renewed = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(renewed.token).not.toBe(first.token);
+    expect(logins()).toBe(2);
+    // Reporting the old one again (two callers racing) doesn't log in a third time.
+    const raced = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(raced.token).toBe(renewed.token);
+    expect(logins()).toBe(2);
+    await expectNoLeak(m, LOGIN.password, first.token, renewed.token);
+  });
+
   it("keeps a session cookie sealed and sends it as the catalog's cookie header (SAP Business One)", async () => {
     const m = make({
       sap: {

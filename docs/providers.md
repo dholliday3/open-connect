@@ -6,7 +6,7 @@ Each entry was written from the provider's own docs or discovery metadata, liste
 is missing. **PKCE** is on only where the provider documents it for a client that sends a secret.
 See [design.md](design.md#10-the-provider-catalogs).
 
-159 entries: 149 verified, 10 unverified; 14 with a revoke URL; 32 with an MCP server URL.
+160 entries: 150 verified, 10 unverified; 14 with a revoke URL; 32 with an MCP server URL.
 
 | Name | Provider | Auth | Verified | PKCE | Revoke | MCP | Note |
 |---|---|---|---|---|---|---|---|
@@ -155,6 +155,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `supabase-mcp` | Supabase MCP (access token) | API_KEY | yes |  |  | yes | For OAuth sign-in to the same server, use supabase-mcp-oauth. |
 | `supabase-mcp-oauth` | Supabase MCP (OAuth) | MCP_OAUTH2 | yes |  |  | yes | projectRef, when given, limits the server to that project with ?project_ref=, as on supabase-mcp. |
 | `sybill` | Sybill | API_KEY | yes |  |  |  |  |
+| `tableau` | Tableau (PAT) | TWO_STEP | yes |  |  |  | estimatedTimeToExpiration is the personal access token's (DAYS:HH:MM), not the session's, so the session is capped at Tableau Cloud's 120 minutes. A server whose wgserver.session.idle_limit is lower: set overrides.token_max_age_ms. Sign out (POST …/auth/signout) authenticates with X-Tableau-Auth, not an RFC 7009 body, so there is no revoke_url. |
 | `trello` | Trello | API_KEY | yes |  |  |  | API paths are under /1. |
 | `twilio` | Twilio | BASIC | yes |  |  |  | Paths are versioned, such as /2010-04-01/Accounts.json. |
 | `typeform` | Typeform | OAUTH2 | no | off |  |  | The offline scope returns a refresh token. EU accounts call api.eu.typeform.com or api.typeform.eu; the new EU data center authorizes at api.typeform.eu. The data-center page names no token host, so the token URL follows the authorization host unconfirmed. |

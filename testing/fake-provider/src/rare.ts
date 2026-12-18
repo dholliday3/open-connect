@@ -209,6 +209,20 @@ export async function startFakeRare(overrides: Partial<RareQuirks> = {}): Promis
         },
       );
     }
+    // Tableau's PAT sign-in: the PAT's own lifetime comes back as DAYS:HH:MM, not the session's.
+    if (method === "POST" && url.pathname === "/tableau/signin") {
+      const credentials = (json.credentials ?? {}) as Record<string, unknown>;
+      if (
+        credentials.personalAccessTokenName !== quirks.user ||
+        credentials.personalAccessTokenSecret !== quirks.password
+      )
+        return error(response, 401);
+      const issued = token("tableau");
+      state.bearers.add(issued);
+      return send(response, 200, {
+        credentials: { token: issued, estimatedTimeToExpiration: "30:00:00", site: { id: "site-1" } },
+      });
+    }
     // Bill's v3 login: JSON in, a sessionId out.
     if (method === "POST" && url.pathname === "/bill/login") {
       if (state.loginStatus !== undefined) return error(response, state.loginStatus);
@@ -307,6 +321,10 @@ export async function startFakeRare(overrides: Partial<RareQuirks> = {}): Promis
           state.bearers.has(String(request.headers.sessionid)) &&
           request.headers.devkey === quirks.billDevKey;
         return ok ? send(response, 200, { via: "bill" }) : error(response, 401);
+      }
+      if (request.headers["x-tableau-auth"] !== undefined) {
+        const ok = state.bearers.has(String(request.headers["x-tableau-auth"]));
+        return ok ? send(response, 200, { via: "tableau" }) : error(response, 401);
       }
       if (request.headers["x-wsse"] !== undefined) {
         const ok = wsseValid(String(request.headers["x-wsse"]), quirks.wsseUser, quirks.wssePassword);

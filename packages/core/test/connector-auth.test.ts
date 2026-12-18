@@ -756,7 +756,7 @@ describe("signed connectors (TWO_STEP, JWT)", () => {
     );
     expect(period.message).toMatch(/accountIdentifier must be an account identifier/);
     expect(period.message).not.toContain("xy123");
-    const escape = await badRequest(
+    const hostEscape = await badRequest(
       s.connect.admin.saveConnector(
         connector({
           ...base,
@@ -765,7 +765,7 @@ describe("signed connectors (TWO_STEP, JWT)", () => {
         root,
       ),
     );
-    expect(escape.message).toMatch(/subdomain/);
+    expect(hostEscape.message).toMatch(/subdomain/);
   });
 
   it("takes a Snowflake legacy locator with its region and cloud for the host and the JWT", async () => {

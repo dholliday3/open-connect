@@ -70,6 +70,8 @@ export function jsonBodyLimit(
       "x".repeat(GITHUB_REPOSITORY_NAME_MAX),
     ),
     permissions,
+    // A token the provider turned down: it went out in a request header, so printable and within Node's limit.
+    rejectedToken: "x".repeat(CREDENTIAL_VALUE_MAX),
     returnTo: "x".repeat(RETURN_TO_MAX),
     scopes:
       Buffer.byteLength(JSON.stringify(staticScopes)) > Buffer.byteLength(JSON.stringify(connectorScopes))

@@ -312,6 +312,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const result = await engine.access(request.connection, owner(tool, request.principal), access, {
       links,
       request: request.request,
+      rejected: typeof request.rejectedToken === "string" ? request.rejectedToken : undefined,
     });
     return resultOf(result);
   }

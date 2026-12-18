@@ -2519,6 +2519,21 @@ export function createEngine(options: OpenConnectOptions) {
     return row.expiresAt - at <= buffer;
   }
 
+  /**
+   * Whether the caller reports this row's token as turned down by the provider, and open-connect can
+   * make another: a credentialed login or signature, client credentials, or a refresh token.
+   */
+  function turnedDown(provider: ResolvedProvider, row: CredentialRow, rejected: string | undefined): boolean {
+    if (rejected === undefined || rejected === "") return false;
+    const secret = openSecret(row);
+    if (secret.accessToken === undefined || !safeEqual(secret.accessToken, rejected)) return false;
+    return (
+      CREDENTIAL_MODES.has(provider.auth_mode) ||
+      provider.auth_mode === "OAUTH2_CC" ||
+      secret.refreshToken !== undefined
+    );
+  }
+
   function headersFor(
     provider: ResolvedProvider,
     secret: CredentialSecret,
@@ -3072,7 +3087,7 @@ export function createEngine(options: OpenConnectOptions) {
     connection: string,
     principal: Principal,
     beforeUse?: (row: CredentialRow) => void | Promise<void>,
-    { links = true, request }: { links?: boolean; request?: unknown } = {},
+    { links = true, request, rejected }: { links?: boolean; request?: unknown; rejected?: string } = {},
   ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
@@ -3100,7 +3115,7 @@ export function createEngine(options: OpenConnectOptions) {
     if (row && beforeUse) await beforeUse(row);
     // So does the signed request's: a call without one never spends a refresh or a login.
     if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
-    if (!row || needsRefresh(provider, row, now())) {
+    if (!row || needsRefresh(provider, row, now()) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
         if (current?.status === "revoked") {
@@ -3124,7 +3139,9 @@ export function createEngine(options: OpenConnectOptions) {
         }
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
         if (beforeUse) await beforeUse(current);
-        if (!needsRefresh(provider, current, now())) return current;
+        // Checked again on the row as it is now: if another caller already replaced the token, it's used.
+        if (!needsRefresh(provider, current, now()) && !turnedDown(provider, current, rejected))
+          return current;
         return refresh(connection, owner, provider, current, links);
       });
     }
