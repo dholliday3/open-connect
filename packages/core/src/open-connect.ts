@@ -57,6 +57,11 @@ export function openConnect(options: OpenConnectOptions) {
     admin: selfServe.admin,
     /** The self-serve connectors this principal may use, with where it stands with each. */
     listAvailableConnectors: selfServe.listAvailableConnectors,
+    /**
+     * The tools a connector's server offers (MCP tools/list, or an OpenAPI spec's operations), each
+     * marked with whether the tool filter allows it. For anyone who may use the connector.
+     */
+    listRemoteTools: selfServe.listRemoteTools,
     /** The approval and DM-only rules the caller enforces for a connector's remote tool. */
     connectorPolicy: selfServe.connectorPolicy,
     /** A single-use link that starts connecting this principal to a connection. */

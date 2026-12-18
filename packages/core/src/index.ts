@@ -31,8 +31,22 @@ export type { McpProbe, McpSuggestionKind } from "./mcp.js";
 export { BlockedUrl, createGuardedFetch, GuardedFetchError, type GuardedFetchOptions } from "./net.js";
 export { type ConnectionInfo, type OpenConnect, openConnect } from "./open-connect.js";
 export { PROVIDER_TIMEOUT_MS } from "./provider-http.js";
+export {
+  MCP_TOOLS_MAX_BYTES,
+  MCP_TOOLS_MAX_PAGES,
+  OPENAPI_MAX_BYTES,
+  type RemoteTool,
+  type RemoteToolAnnotations,
+  type RemoteToolInfo,
+  type RemoteToolList,
+} from "./remote-tools.js";
 export { type RotateResult, rotateKeys } from "./rotate.js";
-export type { AdminCallOptions, ProbeOptions, SaveConnectorOptions } from "./self-serve.js";
+export type {
+  AdminCallOptions,
+  ListRemoteToolsOptions,
+  ProbeOptions,
+  SaveConnectorOptions,
+} from "./self-serve.js";
 export { type SlackManifestScopes, type SlackSyncResult, slackConfigConnection } from "./slack.js";
 export type {
   AuditDecision,

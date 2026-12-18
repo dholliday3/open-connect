@@ -8,14 +8,17 @@ import {
   type ConnectorInfo,
   type ConnectorPolicy,
   connectorInfo,
+  isToolName,
   parseConnectorInput,
   policyFor,
+  remoteToolAllowed,
   storableText,
 } from "./connectors.js";
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import type { McpProbe } from "./mcp.js";
+import type { RemoteToolInfo, RemoteToolList } from "./remote-tools.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
 import { type Principal, principalKey } from "./types.js";
 
@@ -25,6 +28,13 @@ type Checks = ReturnType<typeof createChecks>;
 export interface AdminCallOptions {
   /** The service caller's name, recorded with the audit event. */
   caller?: string;
+}
+
+export interface ListRemoteToolsOptions {
+  /** The service caller's name, recorded with the audit event. */
+  caller?: string;
+  /** Refusals carry a connect link (default true), as token()'s do. */
+  refusalLinks?: boolean;
 }
 
 export interface ProbeOptions extends AdminCallOptions {
@@ -388,6 +398,68 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   /**
+   * The remote tools a connector offers, for anyone who may use it (the same refusal whether or not a
+   * connector of that name exists). MCP: initialize and tools/list with the principal's own token
+   * (grant and scope checks as token(); the token never leaves open-connect). OpenAPI: the operations
+   * in its JSON spec, fetched from specUrl with no credential. Every tool is listed, each marked with
+   * whether its name is usable and whether the tool filter allows it. Audited (list_remote_tools).
+   */
+  async function listRemoteTools(
+    slug: string,
+    principal: Principal,
+    opts: ListRemoteToolsOptions = {},
+  ): Promise<RemoteToolList> {
+    return audited(
+      {
+        action: "list_remote_tools",
+        connection: String(slug),
+        actor: principal,
+        ...(typeof opts.caller === "string" ? { caller: opts.caller } : {}),
+      },
+      async () => {
+        try {
+          checkActor(principal);
+          await engine.ensureDefinitions();
+          const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
+          if (
+            !loaded ||
+            loaded.problem !== undefined ||
+            !checks.mayUse(await checks.holders(principal), slug)
+          ) {
+            throw new Refusal("not_granted", `This ${principal.type} may not use a connector of that name.`);
+          }
+          const { def } = loaded;
+          let listed: { tools: RemoteToolInfo[]; truncated?: boolean; skipped: number };
+          if (def.protocol === "mcp") {
+            const access = await checks.connectorAccess({
+              connection: slug,
+              tool: slug,
+              principal,
+              ...(opts.refusalLinks === false ? { refusalLinks: false } : {}),
+            });
+            listed = await engine.remoteMcpTools(slug, access.headers);
+          } else {
+            listed = await engine.remoteOperations(slug);
+          }
+          return {
+            slug,
+            protocol: def.protocol,
+            tools: listed.tools.map((tool) => {
+              const usable = isToolName(tool.name);
+              return { ...tool, usable, allowed: usable && remoteToolAllowed(def.toolFilter, tool.name) };
+            }),
+            truncated: listed.truncated === true,
+            skipped: listed.skipped,
+          };
+        } catch (error) {
+          if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
+          throw checks.asRefusal(error);
+        }
+      },
+    );
+  }
+
+  /**
    * What the caller must enforce for one remote tool of a connector: approval and DM-only. Refused
    * (not_granted) unless the principal may use the connector, with the same answer whether or not
    * one of that name exists. open-connect never runs tools, so it can't enforce these.
@@ -425,6 +497,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       isAdmin,
     },
     listAvailableConnectors,
+    listRemoteTools,
     connectorPolicy,
   };
 }

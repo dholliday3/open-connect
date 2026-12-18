@@ -26,7 +26,7 @@ import {
   mcpServerUrl,
   sameUrl,
 } from "./mcp.js";
-import { hostAllowance, NO_ALLOWANCE, unsafeUrl } from "./net.js";
+import { checkedFetch, hostAllowance, NO_ALLOWANCE, pinnedFetch, unsafeUrl } from "./net.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -43,6 +43,7 @@ import {
   isGoogleOAuth,
 } from "./providers/google.js";
 import { hubIdFrom, introspectUrl } from "./providers/hubspot.js";
+import { OPENAPI_MAX_BYTES, openApiOperations } from "./remote-tools.js";
 import { createSigned, isSignedProvider, SIGNED_PROVIDERS } from "./signed.js";
 import {
   checkSlackWorkspace,
@@ -425,6 +426,47 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     return (personal ? personalMcp : connectorMcp).probe(url);
+  }
+
+  /** An MCP connection's tools, asked with the principal's headers through the connection's guarded fetch. */
+  function remoteMcpTools(connection: string, headers: Record<string, string>) {
+    return mcpFor(connection).listTools(providerFor(connection), headers);
+  }
+
+  /**
+   * An openapi connector's operations, from its specUrl through the guarded fetch: allowHosts for an
+   * org connector, public addresses only for a personal one. No credential is sent.
+   */
+  async function remoteOperations(connection: string) {
+    const loaded = snapshot.connectors.get(connection);
+    const specUrl = loaded?.def.specUrl;
+    if (!loaded || specUrl === undefined) {
+      throw new OpenConnectError("config_error", `Connection "${connection}" has no OpenAPI spec.`);
+    }
+    const allow = loaded.def.ownerScope === "org" ? allowance : NO_ALLOWANCE;
+    const specFetch = options.fetch
+      ? checkedFetch(options.fetch, allow, true, OPENAPI_MAX_BYTES)
+      : pinnedFetch(allow, OPENAPI_MAX_BYTES);
+    let text: string;
+    try {
+      const response = await specFetch(specUrl, { headers: { accept: "application/json" } });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Refusal(
+          "provider_error",
+          `The connector's OpenAPI spec answered HTTP ${response.status}.`,
+          { providerStatus: response.status },
+        );
+      }
+      text = await response.text();
+    } catch (error) {
+      if (isRefusal(error)) throw error;
+      throw new Refusal(
+        "provider_error",
+        "open-connect couldn't fetch the connector's OpenAPI spec. Try again.",
+      );
+    }
+    return openApiOperations(text);
   }
 
   function loadConnector(def: ConnectorDefinition) {
@@ -1816,6 +1858,8 @@ export function createEngine(options: OpenConnectOptions) {
     ensureDefinitions,
     checkConnector,
     probeMcp,
+    remoteMcpTools,
+    remoteOperations,
     connectorIdOf,
     rowBelongs,
     isStatic,

@@ -265,6 +265,66 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     };
   }
 
+  /** The token path without its audit event: the grant check, the tool filter (when `filter`), refresh, the scope check. */
+  async function issue(request: TokenRequest, filter: boolean): Promise<TokenResult> {
+    await engine.ensureDefinitions();
+    const tool = await grantCheck(request);
+    if (filter) filterCheck(request);
+    const links = request.refusalLinks !== false;
+    if (appMode(request.connection) === "github") {
+      return github.installationToken(request, tool, owner(tool, request.principal));
+    }
+    if (engine.isSigned(request.connection)) {
+      const signed = await engine.signedAccess(
+        request.connection,
+        owner(tool, request.principal),
+        tool.token,
+        tool.scopes ?? [],
+      );
+      return resultOf(signed);
+    }
+    const access = async (row: CredentialRow) => {
+      const missing = missingScopes(tool, row);
+      if (missing.length === 0) return;
+      const shared = row.principal.type === "app";
+      throw new Refusal(
+        "missing_scope",
+        `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${
+          shared ? "Ask an admin to connect the shared connection again." : "Connect it again to grant them."
+        }`,
+        {
+          missingScopes: missing,
+          // No link for the shared credential: see refusalLink in engine.ts.
+          ...(shared || !links || !engine.hasConnectFlow(request.connection)
+            ? {}
+            : {
+                connectUrl: await engine.connectUrl({
+                  connection: request.connection,
+                  principal: row.principal,
+                }),
+              }),
+        },
+      );
+    };
+    const result = await engine.access(request.connection, owner(tool, request.principal), access, {
+      links,
+    });
+    return resultOf(result);
+  }
+
+  /**
+   * A connector's token for listing its remote tools: the grant and scope checks as token() makes
+   * them, but no tool filter, since listing shows every tool. Not audited here; the caller audits.
+   * The token never leaves open-connect.
+   */
+  async function connectorAccess(request: TokenRequest): Promise<TokenResult> {
+    try {
+      return await issue(request, false);
+    } catch (error) {
+      throw asRefusal(error);
+    }
+  }
+
   /** Returns a token for exactly this tool, or throws a Refusal. Every decision is audited. */
   async function token(request: TokenRequest): Promise<TokenResult> {
     const event = {
@@ -279,55 +339,9 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };
     try {
-      await engine.ensureDefinitions();
-      const tool = await grantCheck(request);
-      filterCheck(request);
-      const links = request.refusalLinks !== false;
-      if (appMode(request.connection) === "github") {
-        const result = await github.installationToken(request, tool, owner(tool, request.principal));
-        await engine.audit({ ...event, decision: "allowed" });
-        return result;
-      }
-      if (engine.isSigned(request.connection)) {
-        const signed = await engine.signedAccess(
-          request.connection,
-          owner(tool, request.principal),
-          tool.token,
-          tool.scopes ?? [],
-        );
-        await engine.audit({ ...event, decision: "allowed" });
-        return resultOf(signed);
-      }
-      const access = async (row: CredentialRow) => {
-        const missing = missingScopes(tool, row);
-        if (missing.length === 0) return;
-        const shared = row.principal.type === "app";
-        throw new Refusal(
-          "missing_scope",
-          `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${
-            shared
-              ? "Ask an admin to connect the shared connection again."
-              : "Connect it again to grant them."
-          }`,
-          {
-            missingScopes: missing,
-            // No link for the shared credential: see refusalLink in engine.ts.
-            ...(shared || !links || !engine.hasConnectFlow(request.connection)
-              ? {}
-              : {
-                  connectUrl: await engine.connectUrl({
-                    connection: request.connection,
-                    principal: row.principal,
-                  }),
-                }),
-          },
-        );
-      };
-      const result = await engine.access(request.connection, owner(tool, request.principal), access, {
-        links,
-      });
+      const result = await issue(request, true);
       await engine.audit({ ...event, decision: "allowed" });
-      return resultOf(result);
+      return result;
     } catch (error) {
       const refusal = asRefusal(error);
       await engine.audit({ ...event, decision: "refused", code: refusal.code }).catch(() => undefined);
@@ -457,5 +471,6 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     credentialStatus,
     validPrincipal,
     connectUrl,
+    connectorAccess,
   };
 }

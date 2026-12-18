@@ -30,6 +30,7 @@ import {
   unsafeUrl,
 } from "./net.js";
 import { ProviderCallError } from "./provider-http.js";
+import { listMcpTools, MCP_TOOLS_MAX_BYTES } from "./remote-tools.js";
 import type { Storage } from "./storage.js";
 import type { ConnectionDefinition } from "./types.js";
 
@@ -176,6 +177,13 @@ export function createMcp(deps: {
   const devFetch = deps.fetch
     ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
     : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
+  // The same rules with a larger body cap, for tools/list.
+  const strictToolsFetch = deps.fetch
+    ? checkedFetch(deps.fetch, allowance, true, MCP_TOOLS_MAX_BYTES)
+    : pinnedFetch(allowance, MCP_TOOLS_MAX_BYTES);
+  const devToolsFetch = deps.fetch
+    ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_TOOLS_MAX_BYTES)
+    : pinnedFetch(DEV_ALLOWANCE, MCP_TOOLS_MAX_BYTES);
 
   /** Dev mode: allowed by the caller, and the configured MCP server is on loopback. */
   function devMode(provider: ResolvedProvider): boolean {
@@ -657,5 +665,12 @@ export function createMcp(deps: {
     );
   }
 
-  return { discover, probe, client, authorize, exchange, refresh };
+  /** The MCP server's tools, asked with the credential's headers (which go to the server URL only). */
+  async function listTools(provider: ResolvedProvider, headers: Record<string, string>) {
+    const serverUrl = mcpServerUrl(provider);
+    requireSecure(provider, serverUrl, "an MCP server URL");
+    return listMcpTools(devMode(provider) ? devToolsFetch : strictToolsFetch, serverUrl, headers);
+  }
+
+  return { discover, probe, client, authorize, exchange, refresh, listTools };
 }
