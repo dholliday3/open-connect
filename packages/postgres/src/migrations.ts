@@ -110,6 +110,13 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       ALTER TABLE $schema.audit_events ADD COLUMN remote_tool text;
     `,
   },
+  {
+    version: 4,
+    name: "audit_details",
+    sql: `
+      ALTER TABLE $schema.audit_events ADD COLUMN tool_filter_enforced boolean, ADD COLUMN host text;
+    `,
+  },
 ];
 
 /** A fixed key for the migration lock, so two processes never migrate at once. */

@@ -79,9 +79,11 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 | `--database-url <url>` | `$OPEN_CONNECT_DATABASE_URL`, then `$DATABASE_URL`. Prefer the variable: other users on the machine can see command lines |
 | `--schema <name>` | `open_connect` |
 
-It prints `Applied migrations 1, 2, 3 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
+It prints `Applied migrations 1, 2, 3, 4 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@open-connect/postgres` does the same; the examples call it at startup.
+
+**Upgrading to a version with migration 4.** Migration 4 adds two audit columns: `tool_filter_enforced` (a connector token the eve bridge asked for, which applies the tool filter itself) and `host` (the host an MCP probe reached). Until it runs, audit events are written without them.
 
 **Upgrading to a version with migration 3.** Migration 3 adds the `connector_definitions` and `connector_revision` tables for [self-serve connectors](self-serve.md). Run `migrate` before starting the new version. Until it has run, a process uses no stored connector and reports that once through `onError`; connections in code keep working, the admin API refuses with `unavailable`, and `rotate-key` fails. The tables are picked up at the next check once `migrate` runs.
 

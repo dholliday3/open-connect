@@ -48,6 +48,10 @@ export interface AuditEvent {
   tool?: string;
   /** Self-serve connectors: the remote tool a token was asked for (a tool name, never a secret). */
   remoteTool?: string;
+  /** A connector token asked for with toolFilterEnforced: the caller (the eve bridge) applies the tool filter. */
+  toolFilterEnforced?: true;
+  /** connector_probe: the host probed, never the URL (its path or query could hold what an admin pasted). */
+  host?: string;
   code?: string;
   caller?: string;
 }

@@ -336,6 +336,9 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       ...(isToolName(request?.remoteTool) && !engine.isStatic(String(request?.connection))
         ? { remoteTool: request.remoteTool }
         : {}),
+      ...(request?.toolFilterEnforced === true && !engine.isStatic(String(request?.connection))
+        ? { toolFilterEnforced: true as const }
+        : {}),
       ...(validPrincipal(request?.principal) ? { principal: request.principal } : {}),
       ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };

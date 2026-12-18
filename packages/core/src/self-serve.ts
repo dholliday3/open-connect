@@ -200,20 +200,28 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   async function audited<T>(
-    event: { action: string; connection?: string; actor: Principal; caller?: string },
+    event: {
+      action: string;
+      connection?: string;
+      actor: Principal;
+      caller?: string;
+      /** Filled in by `run` once the actor is authorized: only then is the host recorded. */
+      detail?: { host?: string };
+    },
     run: () => Promise<T>,
   ): Promise<T> {
-    const base = {
+    const fields = {
       action: event.action,
       ...(event.connection !== undefined ? { connection: event.connection } : {}),
       ...(storable(event.actor) ? { principal: event.actor } : {}),
       ...(event.caller !== undefined ? { caller: event.caller } : {}),
     };
+    const base = () => ({ ...fields, ...(event.detail?.host ? { host: event.detail.host } : {}) });
     try {
       const result = await run().catch((error: unknown) => {
         throw missingAsUnavailable(error);
       });
-      await engine.audit({ ...base, decision: "allowed" });
+      await engine.audit({ ...base(), decision: "allowed" });
       return result;
     } catch (error) {
       // The code only: a message could repeat what the admin sent.
@@ -223,7 +231,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           ? error.code
           : "unavailable";
       await engine
-        .audit({ ...base, decision: "refused", code })
+        .audit({ ...base(), decision: "refused", code })
         .catch((auditError) => engine.report(auditError));
       throw error;
     }
@@ -354,11 +362,12 @@ export function createSelfServe(engine: Engine, checks: Checks) {
    * authorization server, whether it takes dynamic registration or client ID metadata documents, its
    * scopes, and how to shape the connector. Stores nothing. Admins probe with org connectors' URL rules
    * (allowHosts applies) unless `ownerScope` is "user"; anyone else only for a personal connector, and
-   * only while allowUserConnectors is on. Audited (action connector_probe), without the URL.
+   * only while allowUserConnectors is on. Audited (action connector_probe), with the URL's host only, once the actor may probe.
    */
   async function probeMcp(url: unknown, opts: ProbeOptions): Promise<McpProbe> {
     const actor = opts?.actor;
-    return audited({ action: "connector_probe", actor, caller: opts?.caller }, async () => {
+    const detail: { host?: string } = {};
+    return audited({ action: "connector_probe", actor, caller: opts?.caller, detail }, async () => {
       checkActor(actor);
       if (opts.ownerScope !== undefined && opts.ownerScope !== "org" && opts.ownerScope !== "user") {
         throw new OpenConnectError("bad_request", 'ownerScope must be "org" or "user".');
@@ -377,6 +386,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         );
       }
       const href = parseUrl(url);
+      detail.host = new URL(href).host;
       return engine.probeMcp(href, !admin || opts.ownerScope === "user");
     });
   }

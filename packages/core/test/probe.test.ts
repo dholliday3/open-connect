@@ -170,6 +170,8 @@ describe("admin.probeMcp", () => {
         decision: "allowed",
         principal: root,
         caller: "admin-ui",
+        // The host only: a URL's path or query could carry something the admin pasted by mistake.
+        host: new URL(server.serverUrl).host,
       }),
     ]);
   });

@@ -531,8 +531,15 @@ describe("self-serve connectors: refusals", () => {
     expect((await refusal(ask({ toolFilterEnforced: true }, carol))).code).toBe("not_granted");
     expect((await ask({ toolFilterEnforced: true })).token).toMatch(/^mcp_at/);
     const [allowed] = await s.storage.listAudit({ limit: 1 });
-    expect(allowed).toMatchObject({ action: "token", decision: "allowed", tool: "notes" });
+    expect(allowed).toMatchObject({
+      action: "token",
+      decision: "allowed",
+      tool: "notes",
+      toolFilterEnforced: true,
+    });
     expect(allowed!.remoteTool).toBeUndefined();
+    await ask({ remoteTool: "search" });
+    expect((await s.storage.listAudit({ limit: 1 }))[0]!.toolFilterEnforced).toBeUndefined();
   });
 
   it("gives a personal connector to its owner only", async () => {

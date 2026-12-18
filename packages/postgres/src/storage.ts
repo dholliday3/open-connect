@@ -529,12 +529,16 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     },
 
     async appendAudit(event) {
-      // remote_tool is named only when set, so audits work before migration 3 adds the column.
-      const remote = event.remoteTool !== undefined;
+      // Columns from migrations 3 and 4 are named only when set, so audits work before those run.
+      const extra: [string, unknown][] = [
+        ...(event.remoteTool !== undefined ? [["remote_tool", event.remoteTool] as [string, unknown]] : []),
+        ...(event.toolFilterEnforced === true ? [["tool_filter_enforced", true] as [string, unknown]] : []),
+        ...(event.host !== undefined ? [["host", event.host] as [string, unknown]] : []),
+      ];
       await query(
         `INSERT INTO ${schema}.audit_events
-           (at, action, decision, connection, principal_type, principal_id, tool, code, caller${remote ? ", remote_tool" : ""})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9${remote ? ", $10" : ""})`,
+           (at, action, decision, connection, principal_type, principal_id, tool, code, caller${extra.map(([column]) => `, ${column}`).join("")})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9${extra.map((_, i) => `, $${10 + i}`).join("")})`,
         [
           time(event.at),
           event.action,
@@ -545,7 +549,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           event.tool ?? null,
           event.code ?? null,
           event.caller ?? null,
-          ...(remote ? [event.remoteTool] : []),
+          ...extra.map(([, value]) => value),
         ],
       );
     },
@@ -563,9 +567,13 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         code: string | null;
         caller: string | null;
         remote_tool: string | null;
+        tool_filter_enforced: string | null;
+        host: string | null;
       }>(
         `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller,
-                to_jsonb(e) ->> 'remote_tool' AS remote_tool
+                to_jsonb(e) ->> 'remote_tool' AS remote_tool,
+                to_jsonb(e) ->> 'tool_filter_enforced' AS tool_filter_enforced,
+                to_jsonb(e) ->> 'host' AS host
          FROM ${schema}.audit_events e ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
         limited ? [options.limit] : [],
       );
@@ -579,6 +587,8 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           : {}),
         ...(r.tool !== null ? { tool: r.tool } : {}),
         ...(r.remote_tool !== null ? { remoteTool: r.remote_tool } : {}),
+        ...(r.tool_filter_enforced === "true" ? { toolFilterEnforced: true as const } : {}),
+        ...(r.host !== null ? { host: r.host } : {}),
         ...(r.code !== null ? { code: r.code } : {}),
         ...(r.caller !== null ? { caller: r.caller } : {}),
       }));
