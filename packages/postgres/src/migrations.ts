@@ -2,7 +2,11 @@ import { OpenConnectError } from "@open-connect/core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 
-/** Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema. */
+/**
+ * Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema.
+ * migrate runs them all in one transaction, so a statement that can't run in a transaction block
+ * (CREATE INDEX CONCURRENTLY, for one) doesn't work here.
+ */
 export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
   {
     version: 1,
@@ -71,7 +75,7 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
     sql: `
       CREATE TABLE $schema.credential_leases (
         connection text NOT NULL,
-        principal_type text NOT NULL,
+        principal_type text NOT NULL CHECK (principal_type IN ('user', 'agent', 'app')),
         principal_id text NOT NULL,
         holder text NOT NULL,
         lease_until timestamptz NOT NULL,

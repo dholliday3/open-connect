@@ -66,7 +66,7 @@ Then run `open-connect migrate` as `open_connect` ([step 4](#4-run-the-migration
 - Give your app a second connection string for this role, for example `OPEN_CONNECT_DATABASE_URL`, and use it for open-connect's pool only.
 - Three kinds of role can still read the rows, and Postgres can't stop them: superusers, members of the `open_connect` role, and members of `pg_read_all_data`. They see ciphertext only. Don't make your app's role a member.
 - If the app and open-connect share one role, the schema is only as closed as that role.
-- **Connection poolers.** Any URL works: a direct connection, a session-mode pooler, or a transaction-mode one (PgBouncer in transaction mode, Supabase's and Neon's pooled URLs, serverless). Credential locks are lease rows in Postgres, not session locks, so no query needs to land on the same server connection as another. `postgresStorage(pool, { leaseMs })` sets how long a lock lasts without renewal; the default is 60 seconds ([design.md §8](design.md#8-data-model)).
+- **Connection poolers.** Any URL works: a direct connection, a session-mode pooler, or a transaction-mode one (PgBouncer in transaction mode, Supabase's and Neon's pooled URLs, serverless). Credential locks are lease rows in Postgres, not session locks, so no query needs to land on the same server connection as another. `postgresStorage(pool, { leaseMs })` sets how long a lock lasts without renewal; the default is 60 seconds ([design.md §8](design.md#8-data-model)). The holder renews its lease on the same pool as everything else, so size the pool so renewals aren't starved.
 
 ## 4. Run the migrations
 
@@ -82,6 +82,8 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 It prints `Applied migrations 1, 2 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@open-connect/postgres` does the same; the examples call it at startup.
+
+**Upgrading from a version without migration 2.** Earlier versions locked credentials with Postgres advisory locks; this one uses lease rows. During a rolling deploy, old and new processes don't exclude each other, so two of them can refresh the same credential at once. Stop the old processes before starting new ones, or accept a brief risk of a double refresh, which a provider that rotates refresh tokens may answer by revoking one of them (the user reconnects).
 
 ## 5. Configure it
 

@@ -352,7 +352,55 @@ describe.skipIf(!url)("postgres", () => {
     await admin().query(`UPDATE "${schema}".credential_leases SET lease_until = now() - interval '1 second'`);
   }
 
-  it("refuses a credential write after its lease lapsed, and keeps the newer holder's write", async () => {
+  it("saves a credential under a lease that expired but that nobody took over", async () => {
+    const schema = await freshSchema();
+    const late = postgresStorage(pool(), { schema });
+    await late.withCredentialLock("linear", alice, async () => {
+      // A heartbeat that came late, from pool starvation or a stalled event loop.
+      await expireLeases(schema);
+      await late.saveCredential(credential(alice, "rotated"));
+    });
+    expect((await late.getCredential("linear", alice))?.secret.ciphertext).toBe("rotated");
+  });
+
+  it("deletes a credential under its own lease, live or expired but not taken over", async () => {
+    const schema = await freshSchema();
+    const storage = postgresStorage(pool(), { schema });
+    await storage.saveCredential(credential(alice, "a1"));
+    await storage.saveCredential(credential(bob, "b1"));
+    expect(
+      await storage.withCredentialLock("linear", alice, () => storage.deleteCredential("linear", alice)),
+    ).toBe(true);
+    const deleted = await storage.withCredentialLock("linear", bob, async () => {
+      await expireLeases(schema);
+      return storage.deleteCredential("linear", bob);
+    });
+    expect(deleted).toBe(true);
+    expect(await storage.listCredentials({})).toEqual([]);
+  });
+
+  it("renews a lease that expired while its work still runs, so no other process walks in", async () => {
+    const schema = await freshSchema();
+    const leaseMs = 300;
+    const slow = postgresStorage(pool(), { schema, leaseMs });
+    const other = postgresStorage(pool(), { schema, leaseMs });
+    const order: string[] = [];
+    let waiting: Promise<void> = Promise.resolve();
+    await slow.withCredentialLock("linear", alice, async () => {
+      await expireLeases(schema);
+      // Three beats' time for the heartbeat to renew it, then another process tries.
+      await sleep(leaseMs);
+      waiting = other.withCredentialLock("linear", alice, async () => {
+        order.push("other");
+      });
+      await sleep(3 * leaseMs);
+      order.push("slow");
+    });
+    await waiting;
+    expect(order).toEqual(["slow", "other"]);
+  });
+
+  it("refuses a credential write after another process took over its lease, and keeps the newer write", async () => {
     const schema = await freshSchema();
     // Two storages on separate pools stand in for two processes.
     const stalled = postgresStorage(pool(), { schema });
@@ -361,8 +409,8 @@ describe.skipIf(!url)("postgres", () => {
     await stalled.withCredentialLock("linear", alice, async () => {
       await expireLeases(schema);
       await other.withCredentialLock("linear", alice, () => other.saveCredential(credential(alice, "v2")));
-      await expect(stalled.saveCredential(credential(alice, "stale"))).rejects.toThrow(/lapsed/);
-      await expect(stalled.deleteCredential("linear", alice)).rejects.toThrow(/lapsed/);
+      await expect(stalled.saveCredential(credential(alice, "stale"))).rejects.toThrow(/taken over/);
+      await expect(stalled.deleteCredential("linear", alice)).rejects.toThrow(/taken over/);
     });
     expect((await other.getCredential("linear", alice))?.secret.ciphertext).toBe("v2");
   });
@@ -452,9 +500,22 @@ describe.skipIf(!url)("postgres", () => {
   });
 
   it("refuses a leaseMs that isn't a whole number of milliseconds", () => {
-    for (const leaseMs of [0, 1.5, Number.NaN, -1]) {
+    for (const leaseMs of [300.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => postgresStorage(pool(1), { leaseMs })).toThrow(/leaseMs/);
     }
+  });
+
+  it("refuses a leaseMs so short its heartbeat would hammer the database", () => {
+    for (const leaseMs of [-1, 0, 3, 299]) {
+      expect(() => postgresStorage(pool(1), { leaseMs })).toThrow(/leaseMs/);
+    }
+    expect(() => postgresStorage(pool(1), { leaseMs: 300 })).not.toThrow();
+  });
+
+  it("refuses a leaseMs whose heartbeat interval setTimeout can't hold", () => {
+    const max = 3 * (2 ** 31 - 1);
+    expect(() => postgresStorage(pool(1), { leaseMs: max + 1 })).toThrow(/leaseMs/);
+    expect(() => postgresStorage(pool(1), { leaseMs: max })).not.toThrow();
   });
 
   it("doesn't guard writes that outlive the lock, which no longer holds a lease", async () => {

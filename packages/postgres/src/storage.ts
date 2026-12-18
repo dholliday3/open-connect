@@ -16,6 +16,11 @@ import {
 import type { Pool } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 
+/** setTimeout's longest delay; the heartbeat runs every third of the lease. */
+const MAX_LEASE_MS = 3 * (2 ** 31 - 1);
+/** A floor against hammering the database with heartbeats, not a recommendation. */
+const MIN_LEASE_MS = 300;
+
 /**
  * Two provider calls' worth: the lease outlives one whole provider call even if every heartbeat
  * during it fails, and a holder that dies blocks its credential for at most this long.
@@ -27,7 +32,7 @@ export interface PostgresStorageOptions {
   schema?: string;
   /**
    * How long a credential lock lasts without a heartbeat, in milliseconds. The holder renews it
-   * every third of this while its work runs. Default {@link DEFAULT_LEASE_MS}.
+   * every third of this while its work runs. At least 300; default {@link DEFAULT_LEASE_MS}.
    */
   leaseMs?: number;
 }
@@ -113,6 +118,8 @@ interface Lease {
   principal: Principal;
   holder: string;
   active: boolean;
+  /** Guarded writes started while active, which release waits for. */
+  pending: Set<Promise<unknown>>;
 }
 
 /** Runs fn after every earlier fn for the same key has settled. */
@@ -146,14 +153,17 @@ function keyedQueue() {
 export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}): Storage {
   const schema = quoteSchema(options.schema ?? DEFAULT_SCHEMA);
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-  if (!Number.isSafeInteger(leaseMs) || leaseMs < 3) {
-    throw new OpenConnectError("config_error", "leaseMs must be a whole number of milliseconds, at least 3.");
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < MIN_LEASE_MS || leaseMs > MAX_LEASE_MS) {
+    throw new OpenConnectError(
+      "config_error",
+      `leaseMs must be a whole number of milliseconds from ${MIN_LEASE_MS} to ${MAX_LEASE_MS}.`,
+    );
   }
   const leases = `${schema}.credential_leases`;
   const LEASE_KEY = "connection = $1 AND principal_type = $2 AND principal_id = $3";
   const leaseUntil = (param: string) => `now() + ${param}::double precision * interval '1 millisecond'`;
   // Set while this call chain holds a lease. It goes inactive when fn settles, so work that
-  // outlives fn neither counts as holding the lease nor is refused a lock of its own.
+  // starts after that neither counts as holding the lease nor is refused a lock of its own.
   const locked = new AsyncLocalStorage<Lease>();
   // In one process, callers for the same credential queue here, so only one of them polls.
   const queue = keyedQueue();
@@ -173,8 +183,18 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     // A plain Error, like any storage failure: token() reports it to onError and refuses
     // `unavailable` with "try again", which is what a retry needs.
     return new Error(
-      `The lock on a "${connection}" credential lapsed before this write, so open-connect didn't save it; another process may have changed the credential. Try again. If this repeats, raise leaseMs.`,
+      `The lock on a "${connection}" credential was taken over by another process before this write, so open-connect didn't save it; that process may have changed the credential. Try again. If this repeats, raise leaseMs.`,
     );
+  }
+
+  /** Runs a guarded write, tracked so the lock isn't released while it is in flight. */
+  async function guarded<R>(lease: Lease, write: Promise<R>): Promise<R> {
+    lease.pending.add(write);
+    try {
+      return await write;
+    } finally {
+      lease.pending.delete(write);
+    }
   }
 
   /** Takes the lease if nobody holds an unexpired one. */
@@ -200,7 +220,10 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     ]);
   }
 
-  /** Renews the lease every third of its life until stopped, and stops for good once it is gone. */
+  /**
+   * Renews the lease every third of its life until stopped, even after it expired: holding the
+   * row is what counts, since a takeover always changes the holder. Stops once another holds it.
+   */
   function heartbeat(connection: string, principal: Principal, holder: string) {
     let stopped = false;
     let timer: NodeJS.Timeout | undefined;
@@ -210,11 +233,11 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         () => {
           beat = query(
             `UPDATE ${leases} SET lease_until = ${leaseUntil("$5")}
-           WHERE ${LEASE_KEY} AND holder = $4 AND lease_until > now() RETURNING holder`,
+           WHERE ${LEASE_KEY} AND holder = $4 RETURNING holder`,
             [connection, principal.type, principal.id, holder, leaseMs],
           ).then(
             (rows) => {
-              // Gone or expired: another process may hold it now, and the write guard refuses ours.
+              // Gone or taken over: another process may hold it now, and the write guard refuses ours.
               if (rows.length > 0 && !stopped) schedule();
             },
             () => {
@@ -265,17 +288,14 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
       const lease = heldLease(row.connection, row.principal);
       // Under a lease the write happens only while this holder still has it, checked in the same
       // statement. FOR SHARE makes a takeover of the lease wait for this write to commit.
-      const rows = await query(
+      const write = query(
         `INSERT INTO ${schema}.credentials
            (connection, principal_type, principal_id, id, provider, status, scopes, metadata,
             ciphertext, key_id, expires_at, created_at, updated_at, refreshed_at)
          SELECT $1, $2, $3, $4, $5, $6, $7::text[], $8::jsonb, $9, $10, $11::timestamptz,
            $12::timestamptz, $13::timestamptz, $14::timestamptz
          ${
-           lease
-             ? `WHERE EXISTS (SELECT 1 FROM ${leases} WHERE ${LEASE_KEY} AND holder = $15
-                  AND lease_until > now() FOR SHARE)`
-             : ""
+           lease ? `WHERE EXISTS (SELECT 1 FROM ${leases} WHERE ${LEASE_KEY} AND holder = $15 FOR SHARE)` : ""
          }
          ON CONFLICT (connection, principal_type, principal_id) DO UPDATE SET
            id = EXCLUDED.id, provider = EXCLUDED.provider, status = EXCLUDED.status,
@@ -285,6 +305,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
          RETURNING id`,
         lease ? [...values, lease.holder] : values,
       );
+      const rows = lease ? await guarded(lease, write) : await write;
       if (rows.length === 0) throw leaseLost(row.connection);
     },
 
@@ -298,14 +319,17 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         ]);
         return rows.length > 0;
       }
-      const [result] = await query<{ held: string; deleted: string }>(
-        `WITH lease AS (
-           SELECT 1 FROM ${leases} WHERE ${LEASE_KEY} AND holder = $4 AND lease_until > now() FOR SHARE
+      const [result] = await guarded(
+        lease,
+        query<{ held: string; deleted: string }>(
+          `WITH lease AS (
+           SELECT 1 FROM ${leases} WHERE ${LEASE_KEY} AND holder = $4 FOR SHARE
          ), deleted AS (
            DELETE FROM ${schema}.credentials WHERE ${LEASE_KEY} AND EXISTS (SELECT 1 FROM lease) RETURNING id
          )
          SELECT (SELECT count(*) FROM lease)::text AS held, (SELECT count(*) FROM deleted)::text AS deleted`,
-        [connection, principal.type, principal.id, lease.holder],
+          [connection, principal.type, principal.id, lease.holder],
+        ),
       );
       if (result?.held === "0") throw leaseLost(connection);
       return result?.deleted !== "0";
@@ -352,11 +376,13 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           wait = Math.min(wait * 2, POLL_MAX_MS);
         }
         const stop = heartbeat(connection, principal, holder);
-        const lease: Lease = { connection, principal, holder, active: true };
+        const lease: Lease = { connection, principal, holder, active: true, pending: new Set() };
         try {
           return await locked.run(lease, fn);
         } finally {
           lease.active = false;
+          // Writes fn started and didn't await still count as inside the lock.
+          await Promise.allSettled(lease.pending);
           await stop();
           // If this fails the lease lapses on its own after leaseMs; fn's outcome stands.
           await release(connection, principal, holder).catch(() => undefined);
