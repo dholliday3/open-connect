@@ -49,7 +49,7 @@ describe("open-connect's own catalog: every entry", () => {
       if (spec.proxy?.base_url) urls.push(spec.proxy.base_url);
       for (const url of urls) {
         for (const alternative of url.split(" || ")) {
-          expect(alternative, slug).toMatch(/^(https:\/\/|\$\{connectionConfig\.[A-Za-z0-9_]+\})/);
+          expect(alternative, slug).toMatch(/^(https:\/\/|\$\{connectionConfig\.[A-Za-z0-9_.-]+\})/);
           expect(unfillable(spec, alternative, []), slug).toEqual([]);
         }
       }
@@ -88,9 +88,19 @@ describe("open-connect's own catalog: every entry", () => {
         default:
           expect(spec.proxy?.base_url, slug).toBeTruthy();
       }
-      // An entry that needs no connection settings resolves as is.
+      // An entry that needs no connection settings resolves as is: no required field, and every URL has
+      // an alternative that needs no setting (a value learned per credential doesn't count).
       const required = Object.values(spec.connection_config ?? {}).filter((f) => !f.optional && !f.automated);
-      if (required.length === 0)
+      const learned = new Set([
+        ...(spec.token_response_metadata ?? []),
+        ...Object.entries(spec.connection_config ?? {})
+          .filter(([, field]) => field.automated)
+          .map(([key]) => key),
+      ]);
+      const needsSetting = (alternative: string) =>
+        [...alternative.matchAll(/\$\{connectionConfig\.([^}]+)\}/g)].some(([, key]) => !learned.has(key!));
+      const oneOfRequired = urls.some((url) => url.split(" || ").every(needsSetting));
+      if (required.length === 0 && !oneOfRequired)
         expect(createCatalog({ nangoFallback: false }).get(slug).source).toBe("open-connect");
     },
   );

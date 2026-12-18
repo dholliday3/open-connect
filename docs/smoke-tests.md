@@ -110,7 +110,7 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 
 **Checks.** Refresh audited, new access token, refresh token rotated and saved, and the expiry printed (Notion's guides don't say whether public access tokens expire; open-connect never refreshes a token with no expiry on its own); the tool gets a token; `GET https://api.notion.com/v1/users/me` answers a `user` (the integration's bot).
 
-**Possible gap.** Notion's [refresh reference](https://developers.notion.com/reference/refresh-a-token) lists a `Notion-Version` header as required on the token endpoint; the catalog sends none there (it sends `2022-06-28` on API calls only). If the refresh fails with a 400, rerun with `SMOKE_NOTION_TOKEN_VERSION` set to a version the reference lists: it adds the header through a catalog override (`token_headers`), so you can tell whether that is the cause.
+**Possible gap.** Notion's [refresh reference](https://developers.notion.com/reference/refresh-a-token) lists a `Notion-Version` header as required on the token endpoint; the catalog sends none there (it sends `2022-06-28`, or a connection's `connectionConfig.notion_version`, on API calls only). If the refresh fails with a 400, rerun with `SMOKE_NOTION_TOKEN_VERSION` set to a version the reference lists: it adds the header through a catalog override (`token_headers`), so you can tell whether that is the cause.
 
 ## Slack
 

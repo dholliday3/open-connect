@@ -6,12 +6,26 @@ const SALESFORCE_ENDPOINTS =
 const SALESFORCE_REVOKE =
   "https://help.salesforce.com/s/articleView?id=xcloud.remoteaccess_revoke_token.htm&type=5";
 
+// oauth-scope-parameter-values: "refresh_token, offline_access" are synonyms that allow a refresh token.
+const SALESFORCE_SCOPES =
+  "https://developer.salesforce.com/docs/platform/mobile-sdk/guide/oauth-scope-parameter-values.html";
+
 const SALESFORCE_DOMAIN: Record<string, FieldSchema> = {
   hostname: {
     type: "string",
     title: "My Domain login host",
     description: "Optional: your My Domain host, such as mycompany.my.salesforce.com.",
+    // A host name; a Lightning host (*.lightning.force.com) serves the UI, not OAuth.
+    pattern:
+      "^(?!.*\\.lightning\\.force\\.com$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$",
     optional: true,
+  },
+  // The org's API host, the token response's instance_url.
+  instance_url: {
+    type: "string",
+    title: "Instance URL",
+    pattern: "^https://[A-Za-z0-9.-]+$",
+    automated: true,
   },
 };
 
@@ -24,11 +38,19 @@ function salesforce(display_name: string, login: string): OwnedProvider {
     authorization_url: url("authorize"),
     token_url: url("token"),
     revoke_url: url("revoke"),
+    scope_separator: " ",
+    default_scopes: ["offline_access"],
     // The API host is the org's instance_url from the token response.
     token_response_metadata: ["instance_url", "id"],
+    proxy: { base_url: "${connectionConfig.instance_url}" },
     connection_config: SALESFORCE_DOMAIN,
   };
-  return { spec, source: [SALESFORCE_ENDPOINTS, SALESFORCE_REVOKE], verified: true };
+  return {
+    spec,
+    source: [SALESFORCE_ENDPOINTS, SALESFORCE_REVOKE, SALESFORCE_SCOPES],
+    verified: true,
+    note: "The API base URL is the token response's instance_url, filled per credential.",
+  };
 }
 
 // zoho.com/accounts/protocol/oauth/multi-dc.html: one accounts server per data center.
@@ -40,29 +62,41 @@ const ZOHO_ACCOUNTS = {
     enum: ["com", "eu", "in", "com.au", "jp", "sa", "uk"],
     optional: true,
   },
-  accountsServer: {
+  // Zoho's callback names the accounts server as accounts-server.
+  "accounts-server": {
     type: "string",
     title: "Accounts server",
     description: "Outside the US data center: your accounts server, such as https://accounts.zoho.eu.",
     pattern: "^https://accounts\\.(zoho\\.(com|eu|in|com\\.au|jp|sa|uk)|zohocloud\\.ca)$",
     optional: true,
   },
+  // The token response's api_domain, such as https://www.zohoapis.eu: learned per credential.
+  api_domain: {
+    type: "string",
+    title: "API domain",
+    pattern: "^https://[A-Za-z0-9.-]+$",
+    automated: true,
+  },
 } satisfies Record<string, FieldSchema>;
 
-function zoho(display_name: string, extra: string[]): OwnedProvider {
+// multi-dc: "Use this domain in all API endpoints", such as https://www.zohoapis.eu/crm/v7/Leads.
+const ZOHO_API = "https://www.zohoapis.${connectionConfig.extension} || ${connectionConfig.api_domain}";
+
+function zoho(display_name: string, extra: string[], base = ZOHO_API, note = ""): OwnedProvider {
   return {
     spec: {
       display_name,
       auth_mode: "OAUTH2",
       authorization_url:
-        "https://accounts.zoho.${connectionConfig.extension}/oauth/v2/auth || ${connectionConfig.accountsServer}/oauth/v2/auth || https://accounts.zoho.com/oauth/v2/auth",
+        "https://accounts.zoho.${connectionConfig.extension}/oauth/v2/auth || ${connectionConfig.accounts-server}/oauth/v2/auth || https://accounts.zoho.com/oauth/v2/auth",
       token_url:
-        "https://accounts.zoho.${connectionConfig.extension}/oauth/v2/token || ${connectionConfig.accountsServer}/oauth/v2/token || https://accounts.zoho.com/oauth/v2/token",
+        "https://accounts.zoho.${connectionConfig.extension}/oauth/v2/token || ${connectionConfig.accounts-server}/oauth/v2/token || https://accounts.zoho.com/oauth/v2/token",
       // "If you want to generate the refresh token, set this value as offline."
       authorization_params: { access_type: "offline" },
       scope_separator: ",",
       // The service API host is the token response's api_domain.
       token_response_metadata: ["api_domain"],
+      proxy: { base_url: base },
       connection_config: ZOHO_ACCOUNTS,
     },
     source: [
@@ -72,7 +106,7 @@ function zoho(display_name: string, extra: string[]): OwnedProvider {
       ...extra,
     ],
     verified: true,
-    note: "No revoke_url: the revoke path's exact form couldn't be confirmed from the pages read.",
+    note: `${note}No revoke_url: the revoke path's exact form couldn't be confirmed from the pages read.`,
   };
 }
 
@@ -118,15 +152,32 @@ export const CRM: OwnedCatalog = {
       token_request_auth_method: "basic",
       // "The base URL path, including the company_domain, where the requests can be sent to."
       token_response_metadata: ["api_domain"],
+      proxy: { base_url: "${connectionConfig.api_domain}/api" },
+      connection_config: {
+        api_domain: {
+          type: "string",
+          title: "API domain",
+          pattern: "^https://[A-Za-z0-9.-]+$",
+          automated: true,
+        },
+      },
     },
     source: ["https://pipedrive.readme.io/docs/marketplace-oauth-authorization"],
     verified: true,
-    note: "No revoke_url or fixed API base URL on the page read; calls go to the token response's api_domain.",
+    note: "No revoke_url on the page read. The API base URL is the token response's api_domain plus /api (paths under /v1 or /v2), filled per credential.",
   },
-  zoho: zoho("Zoho", []),
-  "zoho-crm": zoho("Zoho CRM", ["https://www.zoho.com/crm/developer/docs/api/v8/oauth-overview.html"]),
-  "zoho-desk": zoho("Zoho Desk", []),
-  "zoho-books": zoho("Zoho Books", []),
+  zoho: zoho("Zoho", ["https://www.zoho.com/crm/developer/docs/api/v8/multi-dc.html"]),
+  "zoho-crm": zoho("Zoho CRM", [
+    "https://www.zoho.com/crm/developer/docs/api/v8/oauth-overview.html",
+    "https://www.zoho.com/crm/developer/docs/api/v8/multi-dc.html",
+  ]),
+  "zoho-desk": zoho(
+    "Zoho Desk",
+    ["https://desk.zoho.com/DeskAPIDocument"],
+    "https://desk.zoho.com/api",
+    "API paths are under /v1. Desk has a host per data center (desk.zoho.eu, desk.zoho.in, desk.zoho.com.au, desk.zoho.jp, desk.zohocloud.ca and others): outside the US, override proxy.base_url. ",
+  ),
+  "zoho-books": zoho("Zoho Books", ["https://www.zoho.com/crm/developer/docs/api/v8/multi-dc.html"]),
   intercom: {
     spec: {
       display_name: "Intercom",
@@ -134,7 +185,8 @@ export const CRM: OwnedCatalog = {
       authorization_url:
         "https://app.${connectionConfig.region}.intercom.com/oauth || https://app.intercom.com/oauth",
       token_url: "https://api.intercom.io/auth/eagle/token",
-      proxy: { base_url: "https://api.intercom.io" },
+      // rest-apis: US https://api.intercom.io, EU https://api.eu.intercom.io, AU https://api.au.intercom.io.
+      proxy: { base_url: "https://api.${connectionConfig.region}.intercom.io || https://api.intercom.io" },
       connection_config: {
         region: {
           type: "string",
@@ -147,9 +199,10 @@ export const CRM: OwnedCatalog = {
     },
     source: [
       "https://developers.intercom.com/docs/build-an-integration/learn-more/authentication/setting-up-oauth",
+      "https://developers.intercom.com/building-apps/docs/rest-apis",
     ],
     verified: true,
-    note: "EU and AU workspaces authorize at app.eu.intercom.com and app.au.intercom.com (set region); the token and API host is the same for every region. Tokens don't expire and there is no refresh token. Scopes are set on the app.",
+    note: "EU and AU workspaces (set region) authorize at app.eu.intercom.com or app.au.intercom.com and call api.eu.intercom.io or api.au.intercom.io; the OAuth page gives one token URL for every region. Tokens don't expire and there is no refresh token. Scopes are set on the app.",
   },
   zendesk: {
     spec: {
@@ -157,6 +210,10 @@ export const CRM: OwnedCatalog = {
       auth_mode: "OAUTH2",
       authorization_url: "https://${connectionConfig.subdomain}.zendesk.com/oauth/authorizations/new",
       token_url: "https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens",
+      // expires_in (300 to 172,800 seconds) on the token and refresh requests asks for an expiring
+      // access token, which brings a refresh token; 1800 is Zendesk's stated default.
+      token_params: { expires_in: "1800" },
+      refresh_params: { expires_in: "1800" },
       scope_separator: " ",
       proxy: { base_url: "https://${connectionConfig.subdomain}.zendesk.com" },
       connection_config: {

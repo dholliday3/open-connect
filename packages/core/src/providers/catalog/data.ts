@@ -14,8 +14,9 @@ export const DATA: OwnedCatalog = {
         subdomain: {
           type: "string",
           title: "Cloud region",
-          description: "us for US Cloud (us.posthog.com), eu for EU Cloud (eu.posthog.com).",
-          enum: ["us", "eu"],
+          description:
+            "us or eu for the private API (us.posthog.com, eu.posthog.com); us.i or eu.i for the public ingestion hosts.",
+          enum: ["us", "eu", "us.i", "eu.i"],
         },
       },
       credentials: {
@@ -24,7 +25,7 @@ export const DATA: OwnedCatalog = {
     },
     source: ["https://posthog.com/docs/api", "https://posthog.com/docs/api/personal-api-keys.md"],
     verified: true,
-    note: "Personal API key. The phx_ prefix is from the secret-scanning list on the API overview page. Self-hosted: override proxy.base_url.",
+    note: "Personal API key. The phx_ prefix is from the secret-scanning list on the API overview page. us.i and eu.i are the public POST-only ingestion hosts (capture, flags), which take a project token, not a personal key. Self-hosted: override proxy.base_url.",
   },
   clickhouse: {
     spec: {
@@ -52,7 +53,11 @@ export const DATA: OwnedCatalog = {
       },
       proxy: {
         base_url: "https://${connectionConfig.subdomain}.snowflakecomputing.com",
-        headers: { "X-Snowflake-Authorization-Token-Type": "KEYPAIR_JWT" },
+        headers: {
+          authorization: "Bearer ${accessToken}",
+          accept: "application/json",
+          "X-Snowflake-Authorization-Token-Type": "KEYPAIR_JWT",
+        },
       },
       connection_config: {
         subdomain: {
@@ -70,7 +75,10 @@ export const DATA: OwnedCatalog = {
         userName: { type: "string", title: "User", description: "The Snowflake user the key belongs to." },
       },
     },
-    source: ["https://docs.snowflake.com/en/developer-guide/sql-api/authenticating"],
+    source: [
+      "https://docs.snowflake.com/en/developer-guide/sql-api/authenticating",
+      "https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests",
+    ],
     verified: true,
     note: "open-connect signs the JWT in code (iss ACCOUNT.USER.SHA256:fingerprint, sub ACCOUNT.USER, at most one hour).",
   },

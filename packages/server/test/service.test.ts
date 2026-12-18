@@ -128,7 +128,8 @@ describe("GitHub narrowing, baseUrl and metadata through the client and the serv
         },
       ],
     });
-    hubspot = await startFakeProvider({ hubId: HUB_ID });
+    // The hubspot entry turns PKCE off (HubSpot doesn't document it for a client with a secret).
+    hubspot = await startFakeProvider({ hubId: HUB_ID, pkce: false });
     service = createService({
       storage: memoryStorage(),
       encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },

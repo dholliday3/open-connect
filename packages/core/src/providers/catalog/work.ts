@@ -1,4 +1,4 @@
-import type { ProviderSpec } from "../../catalog.js";
+import type { FieldSchema, ProviderSpec } from "../../catalog.js";
 import type { OwnedCatalog } from "./types.js";
 
 const ATLASSIAN_JIRA = "https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/";
@@ -15,6 +15,15 @@ const ATLASSIAN_OAUTH: Omit<ProviderSpec, "display_name"> = {
   body_format: "json",
 };
 const NO_ATLASSIAN_REVOKE = "No revoke_url: the 3LO pages document none.";
+// The site's own host (acme in acme.atlassian.net): basic-auth calls go there, and 3LO apps match it
+// against accessible-resources to pick the cloud id.
+const ATLASSIAN_SUBDOMAIN: FieldSchema = {
+  type: "string",
+  title: "Site",
+  description: "The acme in acme.atlassian.net.",
+  pattern: "^[A-Za-z0-9][A-Za-z0-9-]*$",
+};
+const ATLASSIAN_SITE: Record<string, FieldSchema> = { subdomain: { ...ATLASSIAN_SUBDOMAIN, optional: true } };
 
 export const WORK: OwnedCatalog = {
   slack: {
@@ -45,9 +54,10 @@ export const WORK: OwnedCatalog = {
       "https://docs.slack.dev/reference/methods/oauth.v2.access",
       "https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks",
       "https://docs.slack.dev/authentication/using-token-rotation",
+      "https://docs.slack.dev/authentication/using-pkce",
     ],
     verified: true,
-    note: "No revoke_url: Slack revokes with auth.revoke, which takes the token being revoked as its own credential, not RFC 7009.",
+    note: "No PKCE: it is optional for Slack, and turning it on marks the app a public client, one way. No revoke_url: Slack revokes with auth.revoke, which takes the token being revoked as its own credential, not RFC 7009.",
   },
   "slack-mcp": {
     spec: {
@@ -92,14 +102,30 @@ export const WORK: OwnedCatalog = {
       authorization_params: { owner: "user" },
       token_request_auth_method: "basic",
       body_format: "json",
-      proxy: { base_url: "https://api.notion.com" },
+      proxy: {
+        base_url: "https://api.notion.com",
+        // Every API call needs Notion-Version. 2022-06-28 is the version these connections have always
+        // sent; Notion has "no plans to stop supporting older API versions". Set notion_version to move.
+        headers: { "notion-version": "${connectionConfig.notion_version} || 2022-06-28" },
+      },
+      connection_config: {
+        notion_version: {
+          type: "string",
+          title: "Notion API version",
+          description:
+            "Optional: the Notion-Version sent on API calls, such as 2026-03-11. Default 2022-06-28.",
+          pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+          optional: true,
+        },
+      },
     },
     source: [
       "https://developers.notion.com/docs/authorization",
       "https://developers.notion.com/reference/revoke-token.md",
+      "https://developers.notion.com/reference/versioning.md",
     ],
     verified: true,
-    note: "Notion's API also needs a Notion-Version header on every call; the caller sets it.",
+    note: "API calls send Notion-Version 2022-06-28 unless connectionConfig.notion_version names another (Notion's versioning page lists 2026-03-11 as the newest; 2025-09-03 and 2026-03-11 change the database endpoints). No version is sent to the token endpoint.",
   },
   "notion-mcp": {
     spec: {
@@ -245,9 +271,25 @@ export const WORK: OwnedCatalog = {
     note: "No revoke_url: GitHub revokes through its REST API with Basic client auth, not RFC 7009.",
   },
   "github-app": {
-    spec: { display_name: "GitHub App", auth_mode: "APP", proxy: { base_url: "https://api.github.com" } },
+    spec: {
+      display_name: "GitHub App",
+      auth_mode: "APP",
+      proxy: { base_url: "https://api.github.com" },
+      // Learned at install time: GitHub sends installation_id to the setup URL; appPublicLink is the
+      // app's public page (https://github.com/apps/<slug>), where installs start.
+      connection_config: {
+        appPublicLink: {
+          type: "string",
+          title: "App public link",
+          pattern: "^https://\\S+$",
+          automated: true,
+        },
+        installation_id: { type: "string", title: "Installation id", pattern: "^\\d+$", automated: true },
+      },
+    },
     source: [
       "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app",
+      "https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/about-the-setup-url",
     ],
     verified: true,
     note: "open-connect signs the app JWT and mints installation tokens itself (github.ts); the entry only names the API.",
@@ -256,11 +298,29 @@ export const WORK: OwnedCatalog = {
     spec: {
       display_name: "GitHub (personal access token)",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.github.com", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://api.github.com",
+        headers: {
+          authorization: "Bearer ${apiKey}",
+          accept: "application/vnd.github+json",
+          // 2022-11-28 is GitHub's default version, supported until March 10, 2028.
+          "x-github-api-version": "${connectionConfig.version} || 2022-11-28",
+        },
+      },
+      connection_config: {
+        version: {
+          type: "string",
+          title: "REST API version",
+          description: "Optional: the X-GitHub-Api-Version to send, such as 2026-03-10. Default 2022-11-28.",
+          pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+          optional: true,
+        },
+      },
       credentials: { apiKey: { type: "string", title: "Personal access token", secret: true } },
     },
     source: [
       "https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api",
+      "https://docs.github.com/en/rest/about-the-rest-api/api-versions",
       "https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps",
     ],
     verified: true,
@@ -317,10 +377,15 @@ export const WORK: OwnedCatalog = {
       authorization_url: "https://bitbucket.org/site/oauth2/authorize",
       token_url: "https://bitbucket.org/site/oauth2/access_token",
       token_request_auth_method: "basic",
+      // "All Bitbucket Cloud requests start with the https://api.bitbucket.org/2.0 prefix".
+      proxy: { base_url: "https://api.bitbucket.org" },
     },
-    source: ["https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/"],
+    source: [
+      "https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/",
+      "https://confluence.atlassian.com/bitbucket/use-the-bitbucket-rest-apis-222724129.html",
+    ],
     verified: false,
-    note: "Scopes are set on the consumer, not per request. The API base URL isn't on the pages read, so it is left out.",
+    note: "Scopes are set on the consumer, not per request. API paths are under /2.0. The OAuth page names no revoke endpoint.",
   },
   atlassian: {
     spec: { display_name: "Atlassian", ...ATLASSIAN_OAUTH, proxy: { base_url: "https://api.atlassian.com" } },
@@ -329,7 +394,12 @@ export const WORK: OwnedCatalog = {
     note: NO_ATLASSIAN_REVOKE,
   },
   jira: {
-    spec: { display_name: "Jira", ...ATLASSIAN_OAUTH, proxy: { base_url: "https://api.atlassian.com" } },
+    spec: {
+      display_name: "Jira",
+      ...ATLASSIAN_OAUTH,
+      proxy: { base_url: "https://api.atlassian.com" },
+      connection_config: ATLASSIAN_SITE,
+    },
     source: [ATLASSIAN_JIRA],
     verified: true,
     note: `${NO_ATLASSIAN_REVOKE} Calls go to https://api.atlassian.com/ex/jira/{cloudid}/…; the cloud id comes from accessible-resources after connect.`,
@@ -339,10 +409,49 @@ export const WORK: OwnedCatalog = {
       display_name: "Confluence",
       ...ATLASSIAN_OAUTH,
       proxy: { base_url: "https://api.atlassian.com" },
+      connection_config: ATLASSIAN_SITE,
     },
     source: [ATLASSIAN_CONFLUENCE],
     verified: true,
     note: `${NO_ATLASSIAN_REVOKE} Calls go to https://api.atlassian.com/ex/confluence/{cloudid}/…; the cloud id comes from accessible-resources after connect.`,
+  },
+  "jira-basic": {
+    spec: {
+      display_name: "Jira (API token)",
+      auth_mode: "BASIC",
+      proxy: { base_url: "https://${connectionConfig.subdomain}.atlassian.net" },
+      connection_config: {
+        subdomain: ATLASSIAN_SUBDOMAIN,
+      },
+      credentials: {
+        username: { type: "string", title: "Atlassian account email", secret: false },
+        password: { type: "string", title: "API token", secret: true },
+      },
+    },
+    source: ["https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/"],
+    verified: true,
+    note: "The username is the account's email and the password an API token. REST paths are under /rest/api.",
+  },
+  "confluence-basic": {
+    spec: {
+      display_name: "Confluence (API token)",
+      auth_mode: "BASIC",
+      proxy: {
+        base_url: "https://${connectionConfig.subdomain}.atlassian.net",
+        // The page's curl examples send Content-Type: application/json.
+        headers: { "content-type": "application/json" },
+      },
+      connection_config: {
+        subdomain: ATLASSIAN_SUBDOMAIN,
+      },
+      credentials: {
+        username: { type: "string", title: "Atlassian account email", secret: false },
+        password: { type: "string", title: "API token", secret: true },
+      },
+    },
+    source: ["https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/"],
+    verified: true,
+    note: "The username is the account's email and the password an API token. REST paths are under /wiki/rest/api.",
   },
   "atlassian-mcp": {
     spec: {

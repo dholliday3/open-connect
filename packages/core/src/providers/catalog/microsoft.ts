@@ -1,4 +1,4 @@
-import type { ProviderSpec } from "../../catalog.js";
+import type { FieldSchema, ProviderSpec } from "../../catalog.js";
 import type { OwnedCatalog, OwnedProvider } from "./types.js";
 
 // Endpoints and client auth methods; the issuer is per tenant.
@@ -11,23 +11,29 @@ const GRAPH = "https://learn.microsoft.com/en-us/graph/overview";
 const NO_REVOKE =
   "No revoke_url: Microsoft documents no RFC 7009 endpoint; refresh tokens are revoked by the sign-in service or an admin (learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens).";
 
-const TENANT = {
-  tenant: {
-    type: "string",
-    title: "Tenant",
-    description: "common, organizations, consumers, or your tenant ID or domain. Default common.",
-    // AUTH_CODE: "Valid values are common, organizations, consumers, and tenant identifiers" (GUID or domain).
-    pattern: "^[A-Za-z0-9][A-Za-z0-9.-]*$",
-    optional: true,
-  },
-} as const;
+// AUTH_CODE: "Valid values are common, organizations, consumers, and tenant identifiers" (GUID or domain).
+const TENANT_FIELD: Readonly<FieldSchema> = Object.freeze({
+  type: "string",
+  title: "Tenant",
+  description: "common, organizations, consumers, or your tenant ID or domain. Default common.",
+  pattern: "^[A-Za-z0-9][A-Za-z0-9.-]*$",
+  optional: true,
+});
 
 function endpoint(path: "authorize" | "token", fallback: string): string {
   return `https://login.microsoftonline.com/\${connectionConfig.tenant}/oauth2/v2.0/${path} || https://login.microsoftonline.com/${fallback}/oauth2/v2.0/${path}`;
 }
 
-/** A Microsoft Graph user-OAuth entry; `fallback` is the tenant used when none is configured. */
-function graph(display_name: string, fallback = "common"): OwnedProvider {
+/**
+ * A Microsoft user-OAuth entry; `fallback` is the tenant used when none is configured, `base` the
+ * API host (Microsoft Graph unless given).
+ */
+function graph(
+  display_name: string,
+  fallback = "common",
+  base = "https://graph.microsoft.com",
+  source: string[] = [GRAPH],
+): OwnedProvider {
   const spec: ProviderSpec = {
     display_name,
     auth_mode: "OAUTH2",
@@ -35,10 +41,11 @@ function graph(display_name: string, fallback = "common"): OwnedProvider {
     token_url: endpoint("token", fallback),
     scope_separator: " ",
     default_scopes: ["offline_access"],
-    proxy: { base_url: "https://graph.microsoft.com" },
-    connection_config: TENANT,
+    proxy: { base_url: base },
+    // Each entry gets its own copy, so no two entries share an object.
+    connection_config: { tenant: { ...TENANT_FIELD } },
   };
-  return { spec, source: [DISCOVERY, AUTH_CODE, GRAPH], verified: true, note: NO_REVOKE };
+  return { spec, source: [DISCOVERY, AUTH_CODE, ...source], verified: true, note: NO_REVOKE };
 }
 
 export const MICROSOFT: OwnedCatalog = {
@@ -47,7 +54,14 @@ export const MICROSOFT: OwnedCatalog = {
   "microsoft-tenant-specific": graph("Microsoft (single tenant)", "organizations"),
   outlook: graph("Outlook"),
   "one-drive": graph("OneDrive"),
-  "one-drive-personal": graph("OneDrive (personal)", "consumers"),
+  // direct-endpoint-differences: personal OneDrive called directly "must use the
+  // https://api.onedrive.com/v1.0 endpoint" (Microsoft Graph reaches the same drives).
+  "one-drive-personal": {
+    ...graph("OneDrive (personal)", "consumers", "https://api.onedrive.com", [
+      "https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/direct-endpoint-differences",
+    ]),
+    note: `API paths are under /v1.0. To use Microsoft Graph instead, override proxy.base_url with https://graph.microsoft.com. ${NO_REVOKE}`,
+  },
   "sharepoint-online": graph("SharePoint Online"),
   "microsoft-teams": graph("Microsoft Teams"),
   "microsoft-excel": graph("Microsoft Excel"),
@@ -65,7 +79,7 @@ export const MICROSOFT: OwnedCatalog = {
       default_scopes: ["https://graph.microsoft.com/.default"],
       proxy: { base_url: "https://graph.microsoft.com" },
       connection_config: {
-        tenantId: { ...TENANT.tenant, description: "Your tenant ID or domain.", optional: false },
+        tenantId: { ...TENANT_FIELD, description: "Your tenant ID or domain.", optional: false },
       },
     },
     source: [

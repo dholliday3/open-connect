@@ -1,4 +1,16 @@
+import type { FieldSchema } from "../../catalog.js";
 import type { OwnedCatalog } from "./types.js";
+
+/** Supabase's MCP server, limited to one project by ?project_ref= when a ref is given. */
+const SUPABASE_MCP_URL =
+  "https://mcp.supabase.com/mcp?project_ref=${connectionConfig.projectRef} || https://mcp.supabase.com/mcp";
+const SUPABASE_PROJECT_REF: Readonly<FieldSchema> = Object.freeze({
+  type: "string",
+  title: "Project ref",
+  description: "Optional: limit the server to one project, by its ref (the id in its supabase.co host).",
+  pattern: "^[a-z0-9]+$",
+  optional: true,
+});
 
 /**
  * Hosted MCP servers that aren't grouped with their vendor's API entry, and the generic entry. Each
@@ -14,14 +26,38 @@ export const MCP: OwnedCatalog = {
     },
     source: ["https://mcp.sentry.dev/.well-known/oauth-protected-resource/mcp"],
     verified: true,
+    note: "The server's protected-resource metadata names https://mcp.sentry.dev/mcp as the resource; Nango's entry used the bare host.",
   },
+  // Your own MCP server on Cloudflare Workers: any URL, like mcp-generic.
   "cloudflare-mcp": {
     spec: {
-      display_name: "Cloudflare MCP",
+      display_name: "Cloudflare Workers MCP (your server)",
+      auth_mode: "MCP_OAUTH2_GENERIC",
+      mcp_server_url: "${connectionConfig.mcp_server_url}",
+      proxy: { base_url: "${connectionConfig.mcp_server_url}" },
+      connection_config: {
+        mcp_server_url: {
+          type: "string",
+          title: "MCP server URL",
+          description: "Your Worker's MCP endpoint, such as https://my-mcp.example.workers.dev/mcp.",
+          pattern: "^https://\\S+$",
+        },
+      },
+    },
+    source: ["https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization"],
+    verified: true,
+    note: "For Cloudflare's own hosted API server, use cloudflare-api-mcp.",
+  },
+  "cloudflare-api-mcp": {
+    spec: {
+      display_name: "Cloudflare API MCP",
       auth_mode: "MCP_OAUTH2",
       mcp_server_url: "https://mcp.cloudflare.com/mcp",
     },
-    source: ["https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp"],
+    source: [
+      "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/index.md",
+      "https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp",
+    ],
     verified: true,
   },
   "miro-mcp": {
@@ -44,14 +80,33 @@ export const MCP: OwnedCatalog = {
     source: ["https://mcp.neon.tech/.well-known/oauth-protected-resource/mcp"],
     verified: true,
   },
+  // A personal access token, sent as a Bearer; ?project_ref scopes the server to one project.
   "supabase-mcp": {
     spec: {
-      display_name: "Supabase MCP",
-      auth_mode: "MCP_OAUTH2",
-      mcp_server_url: "https://mcp.supabase.com/mcp",
+      display_name: "Supabase MCP (access token)",
+      auth_mode: "API_KEY",
+      mcp_server_url: SUPABASE_MCP_URL,
+      proxy: { base_url: "https://mcp.supabase.com", headers: { authorization: "Bearer ${apiKey}" } },
+      connection_config: { projectRef: { ...SUPABASE_PROJECT_REF } },
+      credentials: { apiKey: { type: "string", title: "Personal access token", secret: true } },
     },
-    source: ["https://mcp.supabase.com/.well-known/oauth-protected-resource/mcp"],
+    source: ["https://supabase.com/docs/guides/ai-tools/mcp.md"],
     verified: true,
+    note: "For OAuth sign-in to the same server, use supabase-mcp-oauth.",
+  },
+  "supabase-mcp-oauth": {
+    spec: {
+      display_name: "Supabase MCP (OAuth)",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: SUPABASE_MCP_URL,
+      connection_config: { projectRef: { ...SUPABASE_PROJECT_REF } },
+    },
+    source: [
+      "https://supabase.com/docs/guides/ai-tools/mcp.md",
+      "https://mcp.supabase.com/.well-known/oauth-protected-resource/mcp",
+    ],
+    verified: true,
+    note: "projectRef, when given, limits the server to that project with ?project_ref=, as on supabase-mcp.",
   },
   "amplitude-mcp": {
     spec: {
@@ -91,11 +146,26 @@ export const MCP: OwnedCatalog = {
   },
   "render-mcp": {
     spec: {
-      display_name: "Render MCP",
+      display_name: "Render MCP (API key)",
+      auth_mode: "API_KEY",
+      mcp_server_url: "https://mcp.render.com/mcp",
+      proxy: { base_url: "https://mcp.render.com", headers: { authorization: "Bearer ${apiKey}" } },
+      credentials: { apiKey: { type: "string", title: "Render API key", secret: true } },
+    },
+    source: ["https://render.com/docs/mcp-server"],
+    verified: true,
+    note: "For OAuth sign-in to the same server, use render-mcp-oauth.",
+  },
+  "render-mcp-oauth": {
+    spec: {
+      display_name: "Render MCP (OAuth)",
       auth_mode: "MCP_OAUTH2",
       mcp_server_url: "https://mcp.render.com/mcp",
     },
-    source: ["https://mcp.render.com/.well-known/oauth-protected-resource/mcp"],
+    source: [
+      "https://render.com/docs/mcp-server",
+      "https://mcp.render.com/.well-known/oauth-protected-resource/mcp",
+    ],
     verified: true,
   },
   "vercel-mcp": {
@@ -145,10 +215,11 @@ export const MCP: OwnedCatalog = {
     spec: {
       display_name: "Netlify MCP",
       auth_mode: "MCP_OAUTH2",
-      mcp_server_url: "https://netlify-mcp.netlify.app/mcp",
+      mcp_server_url: "https://mcp.netlify.com/mcp",
     },
-    source: ["https://netlify-mcp.netlify.app/.well-known/oauth-protected-resource/mcp"],
+    source: ["https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/"],
     verified: true,
+    note: "Netlify's docs give https://mcp.netlify.com/mcp for new connections; the older netlify-mcp.netlify.app/mcp still works.",
   },
   "mcp-generic": {
     spec: {
