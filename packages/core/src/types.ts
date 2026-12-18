@@ -241,6 +241,14 @@ export interface TokenRequest {
    * Required when the connector has a tool filter, and refused `not_granted` when the filter blocks it.
    */
   remoteTool?: string;
+  /**
+   * Self-serve connectors, library only (the service never forwards it): the caller has already
+   * kept the model to the connector's tool filter and can't name the remote tool on each request,
+   * as with eve, whose token callback is told no tool name. A request with this and no `remoteTool`
+   * isn't refused for naming none; a `remoteTool` that is named is still checked against the filter.
+   * Only the eve bridge's connector auth sets it, after giving eve the filter.
+   */
+  toolFilterEnforced?: boolean;
 }
 
 export interface TokenResult {

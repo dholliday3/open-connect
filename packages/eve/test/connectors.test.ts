@@ -1,0 +1,402 @@
+import {
+  type AvailableConnector,
+  type ConnectorInput,
+  memoryStorage,
+  type OpenConnect,
+  type OpenConnectOptions,
+  openConnect,
+  type Principal,
+  type Storage,
+} from "@open-connect/core";
+import { type FakeMcpServer, startFakeMcpServer } from "@open-connect/fake-provider";
+import {
+  type AuthorizationDefinition,
+  type ConnectionAuthResolver,
+  type DynamicConnectionDefinition,
+  type DynamicContext,
+  type InteractiveAuthorizationDefinition,
+  isConnectionAuthorizationFailedError,
+  isConnectionAuthorizationRequiredError,
+} from "eve/connections";
+import type { ApprovalContext } from "eve/tools/approval";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  allowedIn,
+  approvalFor,
+  connectorConnection,
+  connectorConnections,
+  type PrincipalMapper,
+  toolFilterFor,
+} from "../src/index.js";
+
+const BASE = "https://agent.example.com/connect";
+const root: Principal = { type: "user", id: "root" };
+// eve's Slack channel names a person `slack:<team>:<user>`.
+const ALICE = "slack:T1:U1";
+const CAROL = "slack:T1:U3";
+const alice: Principal = { type: "user", id: ALICE };
+
+const servers: FakeMcpServer[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => server.close()));
+});
+
+interface Setup {
+  connect: OpenConnect;
+  storage: Storage;
+  errors: Error[];
+  lists: { count: number };
+}
+
+function setup(extra: Partial<OpenConnectOptions> = {}): Setup {
+  const storage = memoryStorage();
+  const errors: Error[] = [];
+  const connect = openConnect({
+    storage,
+    encryptionKeys: { current: "k1", keys: { k1: Buffer.alloc(32, 7).toString("base64") } },
+    baseUrl: BASE,
+    allowBearerLinks: true,
+    connections: {},
+    tools: {},
+    grants: { "open-connect:admin": ["user:root"] },
+    groups: (principal) => (principal.id === ALICE ? ["support"] : []),
+    onError: (error) => errors.push(error),
+    definitionsRefreshMs: 0,
+    ...extra,
+  });
+  const lists = { count: 0 };
+  const list = connect.listAvailableConnectors;
+  connect.listAvailableConnectors = (principal) => {
+    lists.count += 1;
+    return list(principal);
+  };
+  return { connect, storage, errors, lists };
+}
+
+function connector(extra: Partial<ConnectorInput> = {}): ConnectorInput {
+  return {
+    slug: "notes",
+    name: "Notes",
+    description: "Team notes",
+    protocol: "mcp",
+    url: "https://mcp.notes.example/mcp",
+    authMode: "user",
+    allowedGroups: ["support"],
+    dmOnly: false,
+    ...extra,
+  };
+}
+
+/** "none": eve reports no space for the conversation. */
+type Space = "direct" | "shared" | "none";
+
+/** The part of eve's DynamicContext the helper reads, with a memo that caches like eve's. */
+function dynamicContext(
+  principalId: string | null,
+  space: Space = "direct",
+  turn = "turn-1",
+): Pick<DynamicContext, "session" | "conversation" | "turn" | "memo"> & { keys: unknown[] } {
+  const auth =
+    principalId === null
+      ? null
+      : {
+          attributes: {},
+          authenticator: "slack-webhook",
+          issuer: "slack:T1",
+          principalId,
+          principalType: "user",
+        };
+  const cache = new Map<string, unknown>();
+  const keys: unknown[] = [];
+  return {
+    keys,
+    session: { id: "s1", auth: { current: auth, initiator: auth } },
+    ...(space === "none" ? {} : { conversation: { space: { id: "c1", type: space } } }),
+    turn: { id: turn, status: "running", input: [] },
+    memo: (async (key: unknown, fn: (occurrence: unknown) => unknown) => {
+      keys.push(key);
+      const k = JSON.stringify(key);
+      if (!cache.has(k)) cache.set(k, JSON.parse(JSON.stringify(await fn({}))));
+      return cache.get(k);
+    }) as DynamicContext["memo"],
+  } as unknown as Pick<DynamicContext, "session" | "conversation" | "turn" | "memo"> & { keys: unknown[] };
+}
+
+function approvalContext(toolName: string): ApprovalContext {
+  return { toolName } as unknown as ApprovalContext;
+}
+
+interface Defined {
+  url?: string;
+  spec?: unknown;
+  description: string;
+  instanceKey?: string;
+  tools?: unknown;
+  operations?: unknown;
+  auth?: unknown;
+  approval?: unknown;
+}
+
+function defined(definition: DynamicConnectionDefinition | undefined): Defined {
+  expect(definition).toBeDefined();
+  return definition as unknown as Defined;
+}
+
+async function thrown(promise: Promise<unknown>): Promise<Error> {
+  const error = await promise.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(Error);
+  return error as Error;
+}
+
+describe("connectorConnections refusals", () => {
+  it("offers nothing to a caller the mapping refuses, fails or doesn't know, and nothing ungranted", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector(), root);
+    // A turn with no caller is eve's app, which isn't granted the connector.
+    expect(await connectorConnections(s.connect, dynamicContext(null))).toEqual({});
+    // A person without the grant.
+    expect(await connectorConnections(s.connect, dynamicContext(CAROL))).toEqual({});
+    // A mapping that refuses, returns something that isn't a principal, or throws.
+    const refuse: PrincipalMapper = () => null;
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE), { principal: refuse })).toBeNull();
+    const odd: PrincipalMapper = () => ({ type: "robot", id: "x" }) as unknown as Principal;
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE), { principal: odd })).toBeNull();
+    const failing: PrincipalMapper = () => {
+      throw new Error("directory down: PLANTED-secret");
+    };
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE), { principal: failing })).toBeNull();
+    expect(s.errors.map((e) => e.message)).toContain("directory down: PLANTED-secret");
+  });
+
+  it("offers nothing when the connector list can't be read, rather than failing the turn", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector(), root);
+    s.connect.listAvailableConnectors = () => Promise.reject(new Error("database down"));
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE))).toBeNull();
+    expect(s.errors.map((e) => e.message)).toContain("database down");
+  });
+
+  it("leaves a DM-only connector out of a shared conversation and one eve doesn't describe", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector({ dmOnly: true }), root);
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE, "shared"))).toEqual({});
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE, "none"))).toEqual({});
+    expect(Object.keys((await connectorConnections(s.connect, dynamicContext(ALICE, "direct")))!)).toEqual([
+      "notes",
+    ]);
+    expect(allowedIn({ dmOnly: true }, "direct")).toBe(true);
+    expect(allowedIn({ dmOnly: true }, "shared")).toBe(false);
+    expect(allowedIn({ dmOnly: true }, undefined)).toBe(false);
+    expect(allowedIn({ dmOnly: false }, "shared")).toBe(true);
+  });
+
+  it("leaves out personal connectors unless the host opts in, and a shared connector nobody connected", async () => {
+    const s = setup({ allowUserConnectors: true });
+    await s.connect.admin.saveConnector(
+      connector({ slug: "mine", ownerScope: "user", owner: alice, allowedGroups: [] }),
+      alice,
+    );
+    await s.connect.admin.saveConnector(connector({ slug: "shared-notes", authMode: "app" }), root);
+    expect(await connectorConnections(s.connect, dynamicContext(ALICE))).toEqual({});
+    const opted = await connectorConnections(s.connect, dynamicContext(ALICE), { includePersonal: true });
+    expect(Object.keys(opted!)).toEqual(["mine"]);
+    // The host's own filter applies after the built-in checks.
+    expect(
+      await connectorConnections(s.connect, dynamicContext(ALICE), {
+        includePersonal: true,
+        filter: (c) => c.slug !== "mine",
+      }),
+    ).toEqual({});
+  });
+});
+
+describe("approvalFor", () => {
+  const policy = approvalFor({
+    slug: "notes",
+    approval: { default: "never", perTool: { delete_note: "always", tag_note: "once" } },
+  });
+
+  it("asks every time for a tool that isn't this connection's, whatever the default", () => {
+    expect(policy(approvalContext("other__search"))).toBe("user-approval");
+    expect(policy(approvalContext("search"))).toBe("user-approval");
+    expect(policy(approvalContext("notesx__search"))).toBe("user-approval");
+  });
+
+  it("uses a tool's own mode, else the default, and eve's own policies for each", () => {
+    expect(policy(approvalContext("notes__search"))).toBe("not-applicable");
+    expect(policy(approvalContext("notes__delete_note"))).toBe("user-approval");
+    // eve's once() asks when it has no record of an earlier approval.
+    expect(policy(approvalContext("notes__tag_note"))).toBe("user-approval");
+    // A name that only looks like an object key doesn't pick up a mode.
+    expect(policy(approvalContext("notes__constructor"))).toBe("not-applicable");
+    const renamed = approvalFor({ slug: "notes", approval: { default: "always" } }, "team-notes");
+    expect(renamed(approvalContext("notes__search"))).toBe("user-approval");
+    const never = approvalFor({ slug: "notes", approval: { default: "never" } }, "team-notes");
+    expect(never(approvalContext("team-notes__search"))).toBe("not-applicable");
+  });
+});
+
+describe("toolFilterFor", () => {
+  it("turns open-connect's allow and block lists into eve's one list", () => {
+    expect(toolFilterFor({})).toBeUndefined();
+    expect(toolFilterFor({ toolFilter: {} })).toBeUndefined();
+    expect(toolFilterFor({ toolFilter: { allow: ["a", "b"], block: ["b"] } })).toEqual({ allow: ["a"] });
+    expect(toolFilterFor({ toolFilter: { allow: ["b"], block: ["b"] } })).toEqual({ allow: [] });
+    expect(toolFilterFor({ toolFilter: { block: ["c"] } })).toEqual({ block: ["c"] });
+  });
+});
+
+describe("connectorConnections", () => {
+  it("reads the list once per turn and caller through eve's memo", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector(), root);
+    const ctx = dynamicContext(ALICE);
+    await connectorConnections(s.connect, ctx);
+    await connectorConnections(s.connect, ctx);
+    expect(s.lists.count).toBe(1);
+    expect(ctx.keys[0]).toEqual(["open-connect:connectors", `user:${ALICE}`, "turn-1"]);
+  });
+
+  it("gives eve an MCP connection with the connector's URL, id, filter, approval and open-connect auth", async () => {
+    const s = setup();
+    const { connector: saved } = await s.connect.admin.saveConnector(
+      connector({
+        toolFilter: { allow: ["search", "delete"], block: ["delete"] },
+        approval: { default: "always", perTool: { search: "never" } },
+      }),
+      root,
+    );
+    const set = (await connectorConnections(s.connect, dynamicContext(ALICE)))!;
+    const notes = defined(set.notes);
+    expect(notes).toMatchObject({
+      url: "https://mcp.notes.example/mcp",
+      description: "Team notes",
+      instanceKey: `open-connect:notes:${saved.id}`,
+      tools: { allow: ["search"] },
+    });
+    expect(typeof notes.approval).toBe("function");
+    const approval = notes.approval as (ctx: ApprovalContext) => unknown;
+    expect(approval(approvalContext("notes__search"))).toBe("not-applicable");
+    expect(approval(approvalContext("notes__other"))).toBe("user-approval");
+    const auth = notes.auth as InteractiveAuthorizationDefinition;
+    expect(auth.principalType).toBe("user");
+    expect(auth.displayName).toBe("Notes");
+    // The connector changes: so does its instance key.
+    await s.connect.admin.deleteConnector("notes", root);
+    const { connector: again } = await s.connect.admin.saveConnector(connector(), root);
+    expect(again.id).not.toBe(saved.id);
+  });
+
+  it("gives eve an OpenAPI connection with the spec URL and the filter as operations", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      connector({
+        slug: "billing",
+        name: "Billing",
+        description: undefined,
+        protocol: "openapi",
+        provider: "sybill",
+        url: undefined,
+        specUrl: "https://api.billing.example/openapi.json",
+        toolFilter: { block: ["refund"] },
+      }),
+      root,
+    );
+    const set = (await connectorConnections(s.connect, dynamicContext(ALICE)))!;
+    expect(defined(set.billing)).toMatchObject({
+      spec: "https://api.billing.example/openapi.json",
+      description: "Billing",
+      operations: { block: ["refund"] },
+    });
+  });
+});
+
+describe("connector auth", () => {
+  async function connected(): Promise<{ s: Setup; server: FakeMcpServer; available: AvailableConnector }> {
+    const server = await startFakeMcpServer();
+    servers.push(server);
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      connector({ url: server.serverUrl, toolFilter: { allow: ["search"] } }),
+      root,
+    );
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    return { s, server, available: available! };
+  }
+
+  function interactive(s: Setup, available: AvailableConnector): InteractiveAuthorizationDefinition {
+    const definition = defined(connectorConnection(s.connect, available) ?? undefined);
+    return definition.auth as InteractiveAuthorizationDefinition;
+  }
+
+  it("asks eve for a sign-in until the person connects, then gives the token though eve names no remote tool", async () => {
+    const { s, server, available } = await connected();
+    const auth = interactive(s, available);
+    const who = { type: "user", id: ALICE, issuer: "slack:T1" } as const;
+    const needed = await thrown(auth.getToken({ principal: who } as Parameters<typeof auth.getToken>[0]));
+    expect(isConnectionAuthorizationRequiredError(needed)).toBe(true);
+    const started = await auth.startAuthorization!({
+      principal: who,
+      callbackUrl: "https://agent.example.com/eve/v1/connections/notes/callback/a1/h1",
+    } as Parameters<NonNullable<typeof auth.startAuthorization>>[0]);
+    const link = (started as { challenge: { url: string } }).challenge.url;
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const callback = new URL(await server.approve(begun.url));
+    await s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    const token = await auth.getToken({ principal: who } as Parameters<typeof auth.getToken>[0]);
+    expect(token.token).toMatch(/^mcp_at/);
+    const [event] = await s.storage.listAudit({ limit: 1 });
+    expect(event).toMatchObject({ action: "token", decision: "allowed", tool: "notes" });
+  });
+
+  it("refuses the token on the next call once the grant goes, with no token in the error", async () => {
+    const { s, available } = await connected();
+    const auth = interactive(s, available);
+    const who = { type: "user", id: CAROL, issuer: "slack:T1" } as const;
+    const refused = await thrown(auth.getToken({ principal: who } as Parameters<typeof auth.getToken>[0]));
+    expect(isConnectionAuthorizationFailedError(refused)).toBe(true);
+    expect(refused.message).not.toMatch(/mcp_at|mcp_rt/);
+  });
+
+  it("checks a shared connector's grant against the caller, not the app", async () => {
+    const server = await startFakeMcpServer();
+    servers.push(server);
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(connector({ url: server.serverUrl, authMode: "app" }), root);
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    const resolver = defined(connectorConnection(s.connect, available!) ?? undefined)
+      .auth as ConnectionAuthResolver;
+    expect(typeof resolver).toBe("function");
+    const ctx = (id: string) =>
+      ({
+        session: {
+          id: "s1",
+          auth: {
+            current: {
+              attributes: {},
+              authenticator: "slack-webhook",
+              issuer: "slack:T1",
+              principalId: id,
+              principalType: "user",
+            },
+          },
+        },
+      }) as unknown as Parameters<ConnectionAuthResolver>[0];
+    const forCarol = (await resolver(ctx(CAROL))) as AuthorizationDefinition & {
+      getToken: () => Promise<unknown>;
+    };
+    const refused = await thrown(forCarol.getToken());
+    expect(isConnectionAuthorizationFailedError(refused)).toBe(true);
+    expect((refused as Error & { reason?: string }).reason).toBe("not_granted");
+    const forAlice = (await resolver(ctx(ALICE))) as AuthorizationDefinition & {
+      getToken: () => Promise<unknown>;
+    };
+    // Granted, but nobody connected the shared credential.
+    const missing = await thrown(forAlice.getToken());
+    expect((missing as Error & { reason?: string }).reason).toBe("not_connected");
+  });
+});

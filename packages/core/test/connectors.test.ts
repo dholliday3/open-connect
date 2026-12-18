@@ -517,6 +517,24 @@ describe("self-serve connectors: refusals", () => {
     expect(odd.code).toBe("not_granted");
   });
 
+  it("lets a caller that enforces the tool filter itself leave the remote tool out, and nothing more", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server, { toolFilter: { allow: ["search"] } }), root);
+    await connectorConnect(s, server);
+    const ask = (extra: Record<string, unknown>, principal = alice) =>
+      s.connect.token({ connection: "notes", principal, tool: "notes", ...extra });
+    // Refusals first: a named tool is still checked, only `true` counts, and the grant check stands.
+    expect((await refusal(ask({ toolFilterEnforced: true, remoteTool: "delete" }))).code).toBe("not_granted");
+    expect((await refusal(ask({ toolFilterEnforced: "yes" }))).code).toBe("not_granted");
+    expect((await refusal(ask({ toolFilterEnforced: 1 }))).code).toBe("not_granted");
+    expect((await refusal(ask({ toolFilterEnforced: true }, carol))).code).toBe("not_granted");
+    expect((await ask({ toolFilterEnforced: true })).token).toMatch(/^mcp_at/);
+    const [allowed] = await s.storage.listAudit({ limit: 1 });
+    expect(allowed).toMatchObject({ action: "token", decision: "allowed", tool: "notes" });
+    expect(allowed!.remoteTool).toBeUndefined();
+  });
+
   it("gives a personal connector to its owner only", async () => {
     const server = await mcpServer();
     const front = publicFront(server);

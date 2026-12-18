@@ -310,7 +310,7 @@ describe("identity check at the callback", () => {
       {
         verifyConnect: async (context) => {
           seen.push(context);
-          return true;
+          return true as const;
         },
       },
     );

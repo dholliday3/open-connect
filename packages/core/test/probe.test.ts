@@ -21,12 +21,13 @@ afterEach(async () => {
 });
 
 /** A bare server on 127.0.0.1 answering with `handle`. */
-async function rawServer(
-  handle: (
-    path: string,
-    origin: string,
-  ) => { status: number; headers?: Record<string, string>; body?: string },
-): Promise<string> {
+interface RawAnswer {
+  status: number;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+async function rawServer(handle: (path: string, origin: string) => RawAnswer): Promise<string> {
   let origin = "";
   const server = createServer((request, response) => {
     const answer = handle(new URL(request.url ?? "/", origin).pathname, origin);
@@ -93,15 +94,16 @@ describe("admin.probeMcp refusals", () => {
 
   it("follows no redirect to another origin", async () => {
     const elsewhere = await rawServer(() => ({ status: 200, body: "{}" }));
-    const origin = await rawServer((path, self) =>
-      path === "/mcp"
-        ? {
-            status: 401,
-            headers: { "www-authenticate": `Bearer resource_metadata="${self}/prm"` },
-          }
-        : path === "/prm"
-          ? { status: 302, headers: { location: `${elsewhere}/prm` } }
-          : { status: 404 },
+    const origin = await rawServer(
+      (path, self): RawAnswer =>
+        path === "/mcp"
+          ? {
+              status: 401,
+              headers: { "www-authenticate": `Bearer resource_metadata="${self}/prm"` },
+            }
+          : path === "/prm"
+            ? { status: 302, headers: { location: `${elsewhere}/prm` } }
+            : { status: 404 },
     );
     const s = setup({ allowHosts: ["127.0.0.1"] });
     const result = await s.connect.admin.probeMcp(`${origin}/mcp`, { actor: root });
@@ -112,10 +114,11 @@ describe("admin.probeMcp refusals", () => {
 
   it("stops reading a body past the size cap", async () => {
     const huge = JSON.stringify({ resource: "x", pad: "x".repeat(MCP_MAX_BYTES) });
-    const origin = await rawServer((path, self) =>
-      path === "/mcp"
-        ? { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${self}/prm"` } }
-        : { status: 200, body: huge },
+    const origin = await rawServer(
+      (path, self): RawAnswer =>
+        path === "/mcp"
+          ? { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${self}/prm"` } }
+          : { status: 200, body: huge },
     );
     const s = setup({ allowHosts: ["127.0.0.1"] });
     const result = await s.connect.admin.probeMcp(`${origin}/mcp`, { actor: root });

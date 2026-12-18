@@ -179,6 +179,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     if (engine.isStatic(request.connection)) return;
     const loaded = engine.connectors().get(request.connection);
     if (!loaded) return;
+    if (request.remoteTool === undefined && request.toolFilterEnforced === true) return;
     if (!remoteToolAllowed(loaded.def.toolFilter, request.remoteTool)) {
       throw new Refusal(
         "not_granted",
