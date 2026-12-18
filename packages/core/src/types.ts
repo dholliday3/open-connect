@@ -254,6 +254,12 @@ export interface TokenRequest {
    * Only the eve bridge's connector auth sets it, after giving eve the filter.
    */
   toolFilterEnforced?: boolean;
+  /**
+   * The API call this token is for, when the connection signs each request (OAUTH1, NetSuite TBA, or
+   * catalog headers that read the request's endpoint). The answer's headers are good for exactly this
+   * request; `url` must be on the provider's API base URL. Ignored by every other connection.
+   */
+  request?: { method: string; url: string; form?: Record<string, string> };
 }
 
 export interface TokenResult {

@@ -1,10 +1,13 @@
 import {
   type AuthMode,
+  CREDENTIAL_MODES,
   createCatalog,
   type DeferredField,
   type FieldSchema,
   type ProviderSpec,
   type ResolvedProvider,
+  SUPPORTED_AUTH_MODES,
+  UNBUILT_MODES,
   catalog as withFallback,
 } from "./catalog.js";
 import {
@@ -24,6 +27,13 @@ import {
   connectorCapability,
   synthesize,
 } from "./connectors.js";
+import {
+  credentialedHeaders,
+  credentialedProblem,
+  derive,
+  enteredFields,
+  headersPerRequest,
+} from "./credentialed.js";
 import {
   connectorAad,
   connectorConfigAad,
@@ -57,6 +67,7 @@ import {
   unsafeAddress,
   unsafeUrl,
 } from "./net.js";
+import { type OAuth1Keys, oauth1Header, oauth1Method, oauth1TokenCall } from "./oauth1.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -112,7 +123,23 @@ export interface CredentialSecret {
   clientSecret?: string;
   /** Token-response metadata that is itself a secret, such as Slack's incoming webhook URL. */
   metadata?: Record<string, unknown>;
+  /** OAUTH1: the access token's secret, which signs each request. */
+  tokenSecret?: string;
+  /** TWO_STEP: values from the token answer's headers that API calls send back (`_cookies`). */
+  saved?: Record<string, string>;
 }
+
+/** A request a per-request signature is made for (OAUTH1, TBA, catalog headers that read `${endpoint}`). */
+export interface SignRequest {
+  method: string;
+  url: string;
+  /** Form-encoded body parameters, which an OAuth 1.0a signature covers. */
+  form?: Record<string, string>;
+}
+
+/** RFC 9110 §9: the methods a signed request may name. */
+const SIGN_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const LONE_SURROGATE = /\p{Cs}/u;
 
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
 export const FLOW_TTL_MS = 10 * 60 * 1000;
@@ -122,9 +149,19 @@ const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
 
-const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
+const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
-export const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
+export const FORM_MODES: ReadonlySet<AuthMode> = new Set([
+  "API_KEY",
+  "BASIC",
+  "TWO_STEP",
+  "JWT",
+  "SIGNATURE",
+  "BILL",
+  "TBA",
+]);
+/** Auth modes whose every request is signed (OAuth 1.0a), so token() needs the request. */
+const SIGNING_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH1", "TBA"]);
 /** The catalog auth modes an openapi connector may use: every mode a connection in code runs but MCP (its own protocol). */
 const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
   "OAUTH2",
@@ -134,6 +171,11 @@ const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set([
   "JWT",
   "TWO_STEP",
   "APP",
+  "OAUTH1",
+  "TBA",
+  "SIGNATURE",
+  "BILL",
+  "NONE",
 ]);
 
 /** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
@@ -342,6 +384,34 @@ function connectRuleProblem(
   return undefined;
 }
 
+/**
+ * Why open-connect can't run this entry's auth as declared, or undefined: the credentialed modes'
+ * shapes (credentialed.ts) and OAuth 1.0a's signature method. Signed providers run their own code.
+ */
+function authShapeProblem(
+  spec: ProviderSpec,
+  provider: string,
+  config: Record<string, string>,
+): string | undefined {
+  if (isSignedProvider(provider)) return undefined;
+  if (CREDENTIAL_MODES.has(spec.auth_mode)) return credentialedProblem(spec, config);
+  if (spec.auth_mode === "OAUTH1") {
+    try {
+      oauth1Method(provider, spec.signature_method);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    for (const field of ["request_url", "authorization_url", "token_url"] as const) {
+      if (typeof spec[field] !== "string")
+        return `the catalog gives provider "${provider}" no ${field}, so open-connect can't run its OAuth 1.0a sign-in.`;
+    }
+  }
+  if (spec.auth_mode === "TBA" && typeof config.accountId !== "string") {
+    return "connectionConfig needs accountId: NetSuite's signatures carry it as the realm.";
+  }
+  return undefined;
+}
+
 export function createEngine(options: OpenConnectOptions) {
   const catalog = createCatalog(options.catalog);
   const keyring = new Keyring(options.encryptionKeys);
@@ -367,8 +437,13 @@ export function createEngine(options: OpenConnectOptions) {
         `Connection "${name}": clientMetadataUrl must be an https URL with a path, where your client ID metadata document is served.`,
       );
     }
-    // JWT and TWO_STEP are signed in code per provider, and APP is GitHub's: any other has no flow to run.
     const mode = catalog.authMode(def.provider, def.overrides);
+    if (mode !== undefined && !SUPPORTED_AUTH_MODES.includes(mode)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": provider "${def.provider}" uses auth mode ${String(mode).slice(0, 32)}, which open-connect doesn't run. ${UNBUILT_MODES[String(mode)] ?? ""}`.trim(),
+      );
+    }
     if (catalog.source(def.provider) === undefined && withFallback.source(def.provider) === "nango") {
       throw new OpenConnectError(
         "config_error",
@@ -385,11 +460,14 @@ export function createEngine(options: OpenConnectOptions) {
         );
       }
     }
-    if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(def.provider)) {
-      throw new OpenConnectError(
-        "config_error",
-        `Connection "${name}": provider "${def.provider}" uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
+    const rawSpec = catalog.spec(def.provider);
+    if (rawSpec && mode !== undefined) {
+      const why = authShapeProblem(
+        { ...rawSpec, ...def.overrides, auth_mode: mode },
+        def.provider,
+        def.connectionConfig ?? {},
       );
+      if (why) throw new OpenConnectError("config_error", `Connection "${name}": ${why}`);
     }
     if (def.provider === "github-app" ? mode !== "APP" : mode === "APP") {
       throw new OpenConnectError(
@@ -546,12 +624,7 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     // Signed and app modes run code written per provider, as for a connection in code.
-    const signedMode = mode === "JWT" || mode === "TWO_STEP";
-    if (signedMode && !isSignedProvider(providerName)) {
-      throw fail(
-        `provider uses ${mode}, which open-connect supports only for ${[...SIGNED_PROVIDERS].join(" and ")}.`,
-      );
-    }
+    const signedMode = (mode === "JWT" || mode === "TWO_STEP") && isSignedProvider(providerName);
     if (mode === "APP" && providerName !== "github-app") {
       throw fail('auth mode APP is supported only for provider "github-app".');
     }
@@ -565,7 +638,10 @@ export function createEngine(options: OpenConnectOptions) {
         }
       : spec;
     const config = fields.connectionConfig ?? {};
-    const configProblem = connectionConfigProblem(merged, providerName, config) ?? unfilledProblem(merged);
+    const configProblem =
+      connectionConfigProblem(merged, providerName, config) ??
+      (CREDENTIAL_MODES.has(mode) && !signedMode ? undefined : unfilledProblem(merged)) ??
+      authShapeProblem(merged, providerName, config);
     if (configProblem) throw fail(configProblem);
     let provider: ResolvedProvider;
     try {
@@ -595,7 +671,13 @@ export function createEngine(options: OpenConnectOptions) {
     }
     // A token URL built from a value learned per credential (Sentry's installation id) was dropped.
     const needed =
-      mode === "OAUTH2" ? ["authorization_url", "token_url"] : mode === "OAUTH2_CC" ? ["token_url"] : [];
+      mode === "OAUTH2"
+        ? ["authorization_url", "token_url"]
+        : mode === "OAUTH2_CC"
+          ? ["token_url"]
+          : mode === "OAUTH1"
+            ? ["request_url", "authorization_url", "token_url"]
+            : [];
     const dropped = needed.find(
       (field) => typeof (provider as unknown as Record<string, unknown>)[field] !== "string",
     );
@@ -679,13 +761,26 @@ export function createEngine(options: OpenConnectOptions) {
     }
     if (mode === "OAUTH2" && fields.clientId === undefined)
       throw fail("this provider needs clientId and clientSecret.");
-    if (FORM_MODES.has(mode) && (fields.clientId !== undefined || hasSecret)) {
+    if (SIGNING_MODES.has(mode) && (fields.clientId === undefined || !hasSecret)) {
       throw fail(
-        "API-key and basic-auth providers take no OAuth client; leave clientId and clientSecret out.",
+        mode === "TBA"
+          ? "NetSuite token-based auth needs clientId and clientSecret: the integration record's consumer key and secret."
+          : "OAuth 1.0a needs clientId and clientSecret: the app's consumer key and secret.",
       );
     }
-    if (FORM_MODES.has(mode) && fields.scopes.length > 0) {
-      throw fail("API-key and basic-auth credentials carry no scopes; leave scopes empty.");
+    // Signed providers (Google service accounts, Snowflake key pairs) keep their own rules above.
+    const formMode = FORM_MODES.has(mode) && !isSignedProvider(providerName);
+    if ((formMode && mode !== "TBA") || mode === "NONE") {
+      if (fields.clientId !== undefined || hasSecret) {
+        throw fail(
+          mode === "NONE"
+            ? "this provider needs no credential; leave clientId and clientSecret out."
+            : "providers whose credential is entered in a form take no OAuth client; leave clientId and clientSecret out.",
+        );
+      }
+    }
+    if ((formMode || mode === "NONE") && fields.scopes.length > 0) {
+      throw fail("this provider's credentials carry no scopes; leave scopes empty.");
     }
     if (hasSecret && fields.clientId === undefined) throw fail("clientSecret needs clientId.");
     if (fields.protocol === "mcp" && hasSecret && fields.authorizationServer === undefined) {
@@ -1194,6 +1289,9 @@ export function createEngine(options: OpenConnectOptions) {
 
   /** The credential fields a person fills in, from the catalog's credentials schema. */
   function credentialSchema(provider: ResolvedProvider): [string, FieldSchema][] {
+    if (CREDENTIAL_MODES.has(provider.auth_mode) || provider.auth_mode === "TBA") {
+      return Object.entries(enteredFields(provider));
+    }
     const fallback: Record<string, FieldSchema> =
       provider.auth_mode === "BASIC"
         ? { username: { title: "Username", secret: false }, password: { title: "Password", secret: true } }
@@ -1271,6 +1369,15 @@ export function createEngine(options: OpenConnectOptions) {
         "config_error",
         `Connection "${session.connection}" uses ${provider.auth_mode}, which has no connect flow.`,
       );
+    }
+    if (provider.auth_mode === "OAUTH1") {
+      try {
+        return await beginOAuth1(session, provider, def, returnTo);
+      } catch (error) {
+        // The request token failed before the person left: the link still works for a retry.
+        await storage.saveFlow(session);
+        throw error;
+      }
     }
     const requested = stringList(session.data.scopes);
     let scopes = consentScopes(session.connection, provider, requested, session.principal);
@@ -1367,6 +1474,172 @@ export function createEngine(options: OpenConnectOptions) {
     };
   }
 
+  /** OAUTH1: the consumer key pair the connection holds, signing with the catalog's method. */
+  function consumerOf(provider: ResolvedProvider, def: ConnectionDefinition): OAuth1Keys {
+    if (!def.clientId || !def.clientSecret) {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection for "${provider.name}" needs clientId and clientSecret, the consumer key and secret.`,
+      );
+    }
+    const method =
+      provider.auth_mode === "TBA" ? "HMAC-SHA256" : oauth1Method(provider.name, provider.signature_method);
+    return { consumerKey: def.clientId, consumerSecret: def.clientSecret, method };
+  }
+
+  /**
+   * OAuth 1.0a (RFC 5849 §2.1-2.2): gets a request token, keeps its secret sealed in the state, and
+   * sends the person to authorize it. The state rides in the callback URL and is checked like OAuth
+   * 2.0 state: random, used once, short-lived, bound to this browser and principal.
+   */
+  async function beginOAuth1(
+    session: FlowRow,
+    provider: ResolvedProvider,
+    def: ConnectionDefinition,
+    returnTo: string | undefined,
+  ): Promise<BeginConnectResult> {
+    if (!provider.request_url || !provider.authorization_url || !provider.token_url) {
+      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no OAuth 1.0a endpoints.`);
+    }
+    const scopes = consentScopes(
+      session.connection,
+      provider,
+      stringList(session.data.scopes),
+      session.principal,
+    );
+    const state = randomToken();
+    const browserNonce = randomToken();
+    const stateId = sha256(state);
+    let answer: Record<string, string>;
+    try {
+      answer = await oauth1TokenCall(
+        fetchFor(session.connection),
+        provider.request_url,
+        { ...consumerOf(provider, def), extra: { oauth_callback: `${callbackUrl}?state=${state}` } },
+        fillRecord(
+          provider.request_params,
+          tokenVars(def),
+          `Provider "${provider.name}" field request_params`,
+        ),
+        now(),
+      );
+    } catch (error) {
+      if (error instanceof ProviderCallError) {
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} refused the request token. ${error.message}`,
+          {
+            providerStatus: error.status,
+          },
+        );
+      }
+      throw error;
+    }
+    const requestToken = answer.oauth_token;
+    const requestSecret = answer.oauth_token_secret;
+    if (!requestToken || requestSecret === undefined) {
+      throw new Refusal("provider_error", `${provider.display_name} answered the request token without one.`);
+    }
+    await storage.saveFlow({
+      id: stateId,
+      kind: "oauth_state",
+      connection: session.connection,
+      principal: session.principal,
+      expiresAt: now() + FLOW_TTL_MS,
+      data: {
+        scopes,
+        browser: sha256(browserNonce),
+        ...(returnTo ? { returnTo } : {}),
+        oauth1: {
+          token: sha256(requestToken),
+          secret: keyring.seal(`${requestToken}\u0000${requestSecret}`, `state\u0000${stateId}`),
+        },
+        ...connectorData(session.connection),
+      },
+    });
+    const params = new URLSearchParams({ oauth_token: requestToken });
+    if (scopes.length > 0) params.set("scope", scopes.join(provider.scope_separator ?? " "));
+    for (const [key, value] of Object.entries(provider.authorization_params ?? {})) params.set(key, value);
+    const url = new URL(provider.authorization_url);
+    return {
+      kind: "redirect",
+      url: `${url.origin}${url.pathname}?${url.search ? `${url.search.slice(1)}&` : ""}${params.toString()}`,
+      browserNonce,
+      cookieKey: stateCookieKey(state),
+      connection: session.connection,
+    };
+  }
+
+  /** OAUTH1: trades the authorized request token for the access token pair (RFC 5849 §2.3). */
+  async function finishOAuth1(
+    flow: FlowRow,
+    query: URLSearchParams,
+    provider: ResolvedProvider,
+    def: ConnectionDefinition,
+  ): Promise<{ tokens: ParsedTokens; tokenSecret: string }> {
+    const stored = flow.data.oauth1 as { token?: unknown; secret?: unknown } | undefined;
+    const sealed = sealedValue(stored?.secret);
+    const verifier = query.get("oauth_verifier");
+    const returned = query.get("oauth_token");
+    if (!sealed || typeof stored?.token !== "string" || !verifier || !returned) {
+      throw new OpenConnectError(
+        "flow_error",
+        "The callback has no authorized token. Start the connect flow again.",
+      );
+    }
+    // The token the provider sends back must be the one this sign-in asked it to authorize.
+    if (!safeEqual(sha256(returned), stored.token)) {
+      throw new OpenConnectError(
+        "flow_error",
+        "The callback names another sign-in's token. Start the connect flow again.",
+      );
+    }
+    const [requestToken, requestSecret] = keyring.open(sealed, `state\u0000${flow.id}`).split("\u0000");
+    let answer: Record<string, string>;
+    try {
+      answer = await oauth1TokenCall(
+        fetchFor(flow.connection),
+        provider.token_url!,
+        {
+          ...consumerOf(provider, def),
+          token: requestToken!,
+          tokenSecret: requestSecret!,
+          extra: { oauth_verifier: verifier },
+        },
+        {},
+        now(),
+      );
+    } catch (error) {
+      if (error instanceof ProviderCallError) {
+        await audit({
+          action: "connect",
+          decision: "refused",
+          connection: flow.connection,
+          principal: flow.principal,
+          code: "provider_error",
+        });
+        throw new Refusal(
+          "provider_error",
+          `${provider.display_name} refused the token exchange. ${error.message}`,
+          {
+            providerStatus: error.status,
+          },
+        );
+      }
+      throw error;
+    }
+    if (!answer.oauth_token || answer.oauth_token_secret === undefined) {
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} answered the token exchange without a token.`,
+      );
+    }
+    return {
+      tokens: { accessToken: answer.oauth_token, expiresAt: null, metadata: {}, secretMetadata: {} },
+      tokenSecret: answer.oauth_token_secret,
+    };
+  }
+
   function tokenVars(def: ConnectionDefinition): TemplateVars {
     return {
       connectionConfig: def.connectionConfig ?? {},
@@ -1387,7 +1660,11 @@ export function createEngine(options: OpenConnectOptions) {
     requestedScopes: string[],
     previous: CredentialRow | null,
     keepRefresh?: string,
-    extra: { clientSecret?: string | undefined; metadata?: Record<string, unknown> } = {},
+    extra: {
+      clientSecret?: string | undefined;
+      metadata?: Record<string, unknown>;
+      tokenSecret?: string;
+    } = {},
   ): Promise<CredentialRow> {
     const at = now();
     const refreshToken = tokens.refreshToken ?? keepRefresh;
@@ -1411,6 +1688,7 @@ export function createEngine(options: OpenConnectOptions) {
         accessToken: tokens.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
         ...(extra.clientSecret ? { clientSecret: extra.clientSecret } : {}),
+        ...(extra.tokenSecret !== undefined ? { tokenSecret: extra.tokenSecret } : {}),
         ...(Object.keys(secretMetadata).length > 0 ? { metadata: secretMetadata } : {}),
       }),
       expiresAt: tokens.expiresAt,
@@ -1732,7 +2010,8 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     const returnTo = typeof flow.data.returnTo === "string" ? flow.data.returnTo : undefined;
-    const providerError = query.get("error");
+    // Twitter and other OAuth 1.0a providers send `denied` when the person refuses.
+    const providerError = query.get("error") ?? (query.has("denied") ? "access_denied" : null);
     // The provider's own error code, such as access_denied when the person clicked Deny (RFC 6749 §4.1.2.1).
     const denial = providerError
       ? /^[A-Za-z0-9_.-]{1,64}$/.test(providerError)
@@ -1765,10 +2044,47 @@ export function createEngine(options: OpenConnectOptions) {
           `The provider didn't grant access (${code}). Try connecting again.`,
         );
       }
+      checkFlowConnector(flow);
+      if (flow.data.oauth1 !== undefined) {
+        const def = definition(flow.connection);
+        const provider = providerFor(flow.connection);
+        if (provider.auth_mode !== "OAUTH1") {
+          throw new OpenConnectError(
+            "flow_error",
+            "This connection changed while you signed in. Start the connect flow again.",
+          );
+        }
+        const { tokens, tokenSecret } = await finishOAuth1(flow, query, provider, def);
+        const scopes = stringList(flow.data.scopes) ?? [];
+        await admit(flow, def, provider, tokens, undefined);
+        await storage.withCredentialLock(flow.connection, flow.principal, async () => {
+          const previous = await storage.getCredential(flow.connection, flow.principal);
+          await storeTokens(
+            flow.connection,
+            flow.principal,
+            provider,
+            tokens,
+            scopes,
+            previous?.status === "active" ? previous : null,
+            undefined,
+            {
+              tokenSecret,
+            },
+          );
+        });
+        await audit({
+          action: "connect",
+          decision: "allowed",
+          connection: flow.connection,
+          principal: flow.principal,
+        }).catch((error: unknown) => {
+          if (error instanceof Error) options.onError?.(error);
+        });
+        return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
+      }
       const code = query.get("code");
       if (!code)
         throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
-      checkFlowConnector(flow);
       const def = definition(flow.connection);
       const provider = providerFor(flow.connection);
       const sealedVerifier = sealedValue(flow.data.verifier);
@@ -1970,7 +2286,9 @@ export function createEngine(options: OpenConnectOptions) {
       if (value !== "" && schema.pattern && !new RegExp(schema.pattern).test(value)) {
         throw new OpenConnectError("bad_request", `${title} doesn't look right. Check it and try again.`);
       }
-      if (name === "apiKey") secret.apiKey = value;
+      if (CREDENTIAL_MODES.has(provider.auth_mode) || provider.auth_mode === "TBA") {
+        if (value !== "") secret.fields = { ...secret.fields, [name]: value };
+      } else if (name === "apiKey") secret.apiKey = value;
       else if (name === "username") secret.username = value;
       else if (name === "password") secret.password = value;
       else secret.fields = { ...secret.fields, [name]: value };
@@ -1982,6 +2300,130 @@ export function createEngine(options: OpenConnectOptions) {
     return secret;
   }
 
+  /** Checks a URL a credentialed token request builds from a typed value or an earlier answer. */
+  async function credentialUrlCheck(connection: string, url: string, field: string): Promise<void> {
+    const allow = allowanceFor(connection);
+    const why = unsafeUrl(url, allow) ?? (await unsafeAddress(url, allow));
+    if (why !== undefined && why !== "didn't resolve") {
+      throw new Refusal("provider_error", `The ${field} this credential builds can't be used: it ${why}.`);
+    }
+  }
+
+  /** Makes a credentialed token (credentialed.ts) from the typed fields; the secret to store. */
+  async function derived(
+    connection: string,
+    provider: ResolvedProvider,
+    fields: Record<string, string>,
+    refreshToken: string | undefined,
+  ): Promise<{ secret: CredentialSecret; expiresAt: number | null; metadata: Record<string, unknown> }> {
+    const def = definition(connection);
+    const made = await derive({
+      provider,
+      fields,
+      connectionConfig: def.connectionConfig ?? {},
+      refreshToken,
+      fetch: fetchFor(connection),
+      guardedFetch: isStatic(connection) ? orgProviderFetch : fetchFor(connection),
+      now: now(),
+      checkUrl: (url, field) => credentialUrlCheck(connection, url, field),
+    });
+    return {
+      secret: {
+        fields,
+        accessToken: made.accessToken,
+        ...(made.refreshToken ? { refreshToken: made.refreshToken } : {}),
+        ...(Object.keys(made.saved).length > 0 ? { saved: made.saved } : {}),
+        ...(Object.keys(made.secretMetadata).length > 0 ? { metadata: made.secretMetadata } : {}),
+      },
+      expiresAt: made.expiresAt,
+      metadata: made.metadata,
+    };
+  }
+
+  /**
+   * TWO_STEP, JWT, SIGNATURE, BILL: makes the token again from the stored fields, with the refresh
+   * token where the catalog declares a refresh request. The provider turning the stored values down
+   * (401, 403, or invalid_grant/invalid_client) marks the credential revoked.
+   */
+  async function rederive(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+    links: boolean,
+  ): Promise<CredentialRow> {
+    const secret = openSecret(row);
+    let made: Awaited<ReturnType<typeof derived>>;
+    try {
+      try {
+        made = await derived(connection, provider, secret.fields ?? {}, secret.refreshToken);
+      } catch (error) {
+        // A refused refresh token: the stored values can still make a new one from the start.
+        const refreshes =
+          provider.refresh_token_params !== undefined || provider.refresh_token_headers !== undefined;
+        if (
+          !(error instanceof ProviderCallError) ||
+          !secret.refreshToken ||
+          !refreshes ||
+          error.status >= 500 ||
+          error.status === 0
+        )
+          throw error;
+        made = await derived(connection, provider, secret.fields ?? {}, undefined);
+      }
+    } catch (error) {
+      if (isRefusal(error)) {
+        await audit({ action: "refresh", decision: "refused", connection, principal, code: error.code });
+        throw error;
+      }
+      if (!(error instanceof ProviderCallError)) throw error;
+      const dead =
+        error.status === 401 ||
+        error.status === 403 ||
+        (error.status < 500 &&
+          error.errorCode !== undefined &&
+          (REVOKED_REFRESH_ERRORS.has(error.errorCode) || error.errorCode === DEAD_CLIENT_ERROR));
+      if (dead) {
+        await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
+        await audit({
+          action: "refresh",
+          decision: "refused",
+          connection,
+          principal,
+          code: "reconsent_required",
+        });
+        throw await reconsentRefusal(
+          connection,
+          principal,
+          `${provider.display_name} no longer accepts the stored credentials.`,
+          links,
+        );
+      }
+      await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} failed to make a new token. ${error.message} Try again.`,
+        {
+          providerStatus: error.status,
+          ...(error.errorCode ? { providerError: error.errorCode } : {}),
+        },
+      );
+    }
+    const at = now();
+    const saved: CredentialRow = {
+      ...row,
+      status: "active",
+      metadata: { ...row.metadata, ...made.metadata, ...connectorData(connection) },
+      secret: sealSecret(connection, principal, made.secret),
+      expiresAt: made.expiresAt,
+      updatedAt: at,
+      refreshedAt: at,
+    };
+    await storage.saveCredential(saved);
+    await audit({ action: "refresh", decision: "allowed", connection, principal });
+    return saved;
+  }
+
   /** Stores an API key or basic-auth credential, checked against the catalog's credentials schema. */
   async function saveCredentials(input: {
     connection: string;
@@ -1991,16 +2433,40 @@ export function createEngine(options: OpenConnectOptions) {
     checkPrincipal(input.principal);
     await ensureDefinitions();
     const provider = providerFor(input.connection);
-    if (!FORM_MODES.has(provider.auth_mode)) {
+    if (!FORM_MODES.has(provider.auth_mode) || isSignedProvider(definition(input.connection).provider)) {
       throw new OpenConnectError(
         "bad_request",
-        `Connection "${input.connection}" uses ${provider.auth_mode}; only API_KEY and BASIC connections take credentials.`,
+        `Connection "${input.connection}" uses ${provider.auth_mode}; it takes no credentials typed in a form.`,
       );
     }
     const secret = checkFields(provider, input.credentials);
     await storage.withCredentialLock(input.connection, input.principal, async () => {
       const previous = await storage.getCredential(input.connection, input.principal);
       const at = now();
+      let made: { secret: CredentialSecret; expiresAt: number | null; metadata: Record<string, unknown> } = {
+        secret,
+        expiresAt: null,
+        metadata: {},
+      };
+      if (CREDENTIAL_MODES.has(provider.auth_mode)) {
+        try {
+          made = await derived(input.connection, provider, secret.fields ?? {}, undefined);
+        } catch (error) {
+          if (!(error instanceof ProviderCallError)) throw error;
+          await audit({
+            action: "connect",
+            decision: "refused",
+            connection: input.connection,
+            principal: input.principal,
+            code: "provider_error",
+          });
+          // The person gets another try: the provider turned these values down (status only, never its body).
+          throw new OpenConnectError(
+            "bad_request",
+            `${provider.display_name} didn't accept these credentials (${error.message.replace(/\.$/, "")}). Check them and try again.`,
+          );
+        }
+      }
       await storage.saveCredential({
         id: previous?.id ?? randomToken(16),
         connection: input.connection,
@@ -2008,12 +2474,13 @@ export function createEngine(options: OpenConnectOptions) {
         provider: provider.name,
         status: "active",
         scopes: [],
-        metadata: connectorData(input.connection),
-        secret: sealSecret(input.connection, input.principal, secret),
-        expiresAt: null,
+        metadata: { ...made.metadata, ...connectorData(input.connection) },
+        secret: sealSecret(input.connection, input.principal, made.secret),
+        expiresAt: made.expiresAt,
         createdAt: previous?.createdAt ?? at,
         updatedAt: at,
-        refreshedAt: null,
+        // A token made just now: its lifetime counts from here, not from the first connect.
+        refreshedAt: made.expiresAt !== null ? at : null,
       });
     });
     await audit({
@@ -2057,7 +2524,54 @@ export function createEngine(options: OpenConnectOptions) {
     return row.expiresAt - at <= buffer;
   }
 
-  function headersFor(provider: ResolvedProvider, secret: CredentialSecret, def: ConnectionDefinition) {
+  function headersFor(
+    provider: ResolvedProvider,
+    secret: CredentialSecret,
+    def: ConnectionDefinition,
+    request?: SignRequest,
+    baseUrl?: string,
+  ) {
+    if (
+      CREDENTIAL_MODES.has(provider.auth_mode) &&
+      secret.accessToken !== undefined &&
+      !isSignedProvider(def.provider)
+    ) {
+      return credentialedHeaders(
+        provider,
+        secret.fields ?? {},
+        secret.saved ?? {},
+        secret.accessToken,
+        def.connectionConfig ?? {},
+        now(),
+        request && baseUrl ? endpointOf(request.url, baseUrl) : undefined,
+      );
+    }
+    if (SIGNING_MODES.has(provider.auth_mode) && request) {
+      const consumer = consumerOf(provider, def);
+      const keys: OAuth1Keys =
+        provider.auth_mode === "TBA"
+          ? {
+              ...consumer,
+              token: secret.fields?.tokenId ?? "",
+              tokenSecret: secret.fields?.tokenSecret ?? "",
+              // NetSuite's realm is the account id, upper case, with "_" for "-".
+              realm: (def.connectionConfig?.accountId ?? "").replaceAll("-", "_").toUpperCase(),
+            }
+          : { ...consumer, token: secret.accessToken ?? "", tokenSecret: secret.tokenSecret ?? "" };
+      const plain: Record<string, string> = {};
+      for (const [name, template] of Object.entries(provider.proxy?.headers ?? {})) {
+        try {
+          plain[name.toLowerCase()] = fillTemplate(
+            template,
+            { connectionConfig: def.connectionConfig ?? {} },
+            name,
+          );
+        } catch {
+          // As below: a header that needs a value we don't hold is left to the caller.
+        }
+      }
+      return { ...plain, authorization: oauth1Header(request, keys, now()) };
+    }
     const headers: Record<string, string> = {};
     const vars: TemplateVars = {
       connectionConfig: def.connectionConfig ?? {},
@@ -2081,14 +2595,90 @@ export function createEngine(options: OpenConnectOptions) {
         // A header that needs a value we don't hold (or a catalog function) is left to the caller.
       }
     }
-    if (secret.accessToken) headers.authorization = `Bearer ${secret.accessToken}`;
+    if (secret.accessToken && provider.auth_mode !== "NONE")
+      headers.authorization = `Bearer ${secret.accessToken}`;
     if (secret.username !== undefined && secret.password !== undefined && provider.auth_mode === "BASIC") {
       headers.authorization = `Basic ${Buffer.from(`${secret.username}:${secret.password}`).toString("base64")}`;
     }
     return headers;
   }
 
-  function tokenOf(secret: CredentialSecret, headers: Record<string, string>): string {
+  /** The request's path and query under the API base: what `${endpoint}` in the catalog's headers reads. */
+  function endpointOf(url: string, baseUrl: string): string {
+    const target = new URL(url);
+    const base = new URL(baseUrl);
+    const prefix = base.pathname.replace(/\/+$/, "");
+    const path = target.pathname.startsWith(prefix) ? target.pathname.slice(prefix.length) : target.pathname;
+    return `${path || "/"}${target.search}`;
+  }
+
+  /**
+   * A request a signature is made for must go to the provider's own API: same origin as its API base,
+   * under its path. Anything else is refused, so a signature is never made for another host.
+   */
+  function checkSignRequest(
+    connection: string,
+    provider: ResolvedProvider,
+    request: unknown,
+    baseUrl: string | undefined,
+  ): SignRequest {
+    const refuse = (why: string) =>
+      new Refusal(
+        "not_granted",
+        `Connection "${connection}" signs each request for ${provider.display_name}: ${why}`,
+      );
+    if (!request || typeof request !== "object") {
+      throw refuse(
+        "pass request: { method, url } for the call you will make, and send it with the headers you get back.",
+      );
+    }
+    const { method, url, form } = request as Record<string, unknown>;
+    if (typeof method !== "string" || !SIGN_METHODS.has(method.toUpperCase())) {
+      throw refuse(`request.method must be one of ${[...SIGN_METHODS].join(", ")}.`);
+    }
+    // A lone surrogate has no UTF-8 form, so it can't be percent-encoded into the signature.
+    if (
+      form !== undefined &&
+      (!form ||
+        typeof form !== "object" ||
+        Array.isArray(form) ||
+        Object.entries(form).some(
+          ([name, value]) => typeof value !== "string" || LONE_SURROGATE.test(name + value),
+        ))
+    ) {
+      throw refuse("request.form must map names to text.");
+    }
+    if (!baseUrl) throw refuse("the provider has no API base URL to check the request against.");
+    let target: URL;
+    try {
+      target = new URL(String(url));
+    } catch {
+      throw refuse("request.url must be an absolute URL.");
+    }
+    const base = new URL(baseUrl);
+    const prefix = base.pathname.replace(/\/+$/, "");
+    if (
+      target.origin !== base.origin ||
+      (prefix !== "" && target.pathname !== prefix && !target.pathname.startsWith(`${prefix}/`)) ||
+      target.username !== "" ||
+      target.password !== ""
+    ) {
+      throw refuse("request.url must be on the provider's API base URL.");
+    }
+    return {
+      method: method.toUpperCase(),
+      url: target.toString(),
+      ...(form ? { form: form as Record<string, string> } : {}),
+    };
+  }
+
+  function tokenOf(
+    provider: ResolvedProvider,
+    secret: CredentialSecret,
+    headers: Record<string, string>,
+  ): string {
+    // A signed request's token is its Authorization header: the token alone signs nothing.
+    if (SIGNING_MODES.has(provider.auth_mode) && headers.authorization) return headers.authorization;
     if (secret.accessToken) return secret.accessToken;
     if (secret.apiKey) return secret.apiKey;
     const basic = headers.authorization;
@@ -2230,6 +2820,8 @@ export function createEngine(options: OpenConnectOptions) {
     row: CredentialRow,
     links: boolean,
   ): Promise<CredentialRow> {
+    if (CREDENTIAL_MODES.has(provider.auth_mode))
+      return rederive(connection, principal, provider, row, links);
     await checkMcpServer(connection, principal, provider, row, links);
     const def = definition(connection);
     const secret = openSecret(row);
@@ -2482,11 +3074,14 @@ export function createEngine(options: OpenConnectOptions) {
     connection: string,
     principal: Principal,
     beforeUse?: (row: CredentialRow) => void | Promise<void>,
-    { links = true }: { links?: boolean } = {},
+    { links = true, request }: { links?: boolean; request?: unknown } = {},
   ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
     const provider = providerFor(connection);
+    const perRequest =
+      SIGNING_MODES.has(provider.auth_mode) ||
+      (CREDENTIAL_MODES.has(provider.auth_mode) && headersPerRequest(provider));
     const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
     let row = await storage.getCredential(connection, owner);
     if (!row && provider.auth_mode !== "OAUTH2_CC")
@@ -2534,13 +3129,14 @@ export function createEngine(options: OpenConnectOptions) {
       });
     }
     const secret = openSecret(row);
-    const headers = headersFor(provider, secret, def);
     // An API base learned per credential is filled from it, or the token is refused: never handed out without one.
     const baseUrl =
       provider.proxy?.base_url ??
       (await learnedUrl(connection, owner, provider, row, "proxy.base_url", links));
+    const signFor = perRequest ? checkSignRequest(connection, provider, request, baseUrl) : undefined;
+    const headers = headersFor(provider, secret, def, signFor, baseUrl);
     return {
-      token: tokenOf(secret, headers),
+      token: tokenOf(provider, secret, headers),
       ...(row.expiresAt !== null ? { expiresAt: row.expiresAt } : {}),
       headers,
       ...(baseUrl ? { baseUrl } : {}),
@@ -2564,6 +3160,19 @@ export function createEngine(options: OpenConnectOptions) {
     return {
       token: minted.accessToken,
       expiresAt: minted.expiresAt,
+      headers,
+      ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
+      metadata: {},
+    };
+  }
+
+  /** NONE: nothing to store or sign; the catalog's headers and API base, and an empty token. */
+  function openAccess(connection: string): Omit<AccessResult, "row"> {
+    const def = definition(connection);
+    const provider = providerFor(connection);
+    const headers = headersFor(provider, {}, def);
+    return {
+      token: "",
       headers,
       ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
       metadata: {},
@@ -2640,6 +3249,9 @@ export function createEngine(options: OpenConnectOptions) {
     access,
     hasConnectFlow: (connection: string) => hasConnectFlow(connection),
     isSigned: (connection: string) => isSignedProvider(definition(connection).provider),
+    /** NONE: the provider takes no credential, so every granted principal can use it. */
+    isOpen: (connection: string) => providerFor(connection).auth_mode === "NONE",
+    openAccess,
     signedAccess,
     signedUsable: signed.usable,
     disconnect,

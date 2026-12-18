@@ -1,3 +1,4 @@
+import { CREDENTIAL_MODES } from "./catalog.js";
 import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed } from "./connectors.js";
 import type { AccessResult, ConnectSessionInput, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
@@ -284,6 +285,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       );
       return resultOf(signed);
     }
+    if (engine.isOpen(request.connection)) return resultOf(engine.openAccess(request.connection));
     const access = async (row: CredentialRow) => {
       const missing = missingScopes(tool, row);
       if (missing.length === 0) return;
@@ -309,6 +311,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     };
     const result = await engine.access(request.connection, owner(tool, request.principal), access, {
       links,
+      request: request.request,
     });
     return resultOf(result);
   }
@@ -359,6 +362,8 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
    */
   function deadEnd(row: CredentialRow): boolean {
     if (row.expiresAt === null || row.expiresAt > engine.now()) return false;
+    // A token made from stored fields is made again at use.
+    if (CREDENTIAL_MODES.has(engine.providerFor(row.connection).auth_mode)) return false;
     return !engine.openSecret(row).refreshToken;
   }
 
@@ -395,6 +400,10 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         continue;
       }
       const provider = engine.providerFor(tool.connection);
+      if (provider.auth_mode === "NONE") {
+        names.push(name);
+        continue;
+      }
       if (isGitHubApp(provider)) {
         const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
         if (
@@ -453,6 +462,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       return { status: usable ? "connected" : "not_connected" };
     }
     const provider = engine.providerFor(tool.connection);
+    if (provider.auth_mode === "NONE") return { status: "connected" };
     // Client credentials: the app's row, minted on first use, so none yet still counts as connected.
     const clientCredentials = provider.auth_mode === "OAUTH2_CC";
     const row = await engine.storage.getCredential(

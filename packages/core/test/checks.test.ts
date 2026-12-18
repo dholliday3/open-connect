@@ -433,10 +433,11 @@ describe("configuration is checked at startup", () => {
       }
       throw new Error("openConnect accepted the connection");
     };
-    // JWT and TWO_STEP entries other than the two open-connect signs itself, and APP other than GitHub's.
+    // Modes with no catalog-declared shape to run, a JWT entry with no JWT template, and APP other than GitHub's.
     const cases: OpenConnectOptions["connections"][] = [
-      { apple: { provider: "apple-app-store" } },
-      { servicetitan: { provider: "servicetitan" } },
+      { aws: { provider: "aws-sigv4" } },
+      { crisp: { provider: "crisp-plugin-install" } },
+      { custom: { provider: "github-app-oauth" } },
       { app: { provider: "linear", overrides: { auth_mode: "APP" } } },
       { jwt: { provider: "linear", overrides: { auth_mode: "JWT" } } },
       { github: { provider: "github-app", overrides: { auth_mode: "OAUTH2" } } },

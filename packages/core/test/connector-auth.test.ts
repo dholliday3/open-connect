@@ -12,6 +12,7 @@ import {
   snowflakeJwtProblem,
   startFakeGitHub,
   startFakeProvider,
+  startFakeRare,
   startFakeSlack,
 } from "@open-connect/fake-provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -240,13 +241,22 @@ describe("connectionConfig on a connector: refusals", () => {
     expect(connectionConfigProblem(auth0, "auth0-cc", AUTH0)).toBeUndefined();
   });
 
-  it("refuses a provider whose templates need values open-connect never fills", async () => {
+  it("refuses a provider whose token request open-connect can't make as declared", async () => {
     const s = setup();
-    // A TWO_STEP provider other than the two signed in code.
+    // Sage Intacct's TWO_STEP login is an XML body.
     const refused = await badRequest(
-      s.connect.admin.saveConnector(connector({ provider: "tableau", authMode: "app" }), root),
+      s.connect.admin.saveConnector(connector({ provider: "sage-intacct", authMode: "app" }), root),
     );
-    expect(refused.message).toMatch(/supports only for google-service-account and snowflake-jwt/);
+    expect(refused.message).toMatch(/body_format is xml/);
+    // Any other TWO_STEP entry saves, its host from connectionConfig.
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "tableau",
+        authMode: "app",
+        connectionConfig: { hostname: "tableau.acme.com", version: "3.24" },
+      }),
+      root,
+    );
   });
 
   it("refuses a secret connectionConfig key the catalog also puts where reads or callers see it", () => {
@@ -1614,5 +1624,157 @@ describe("connector input refusals", () => {
       force: "false",
       n: "2",
     });
+  });
+});
+
+describe("the catalog's rarer modes as connectors (OAUTH1, TBA, TWO_STEP, JWT, SIGNATURE, BILL, NONE)", () => {
+  /** Like router, but tells the fake which public URL was signed (OAuth 1.0a signs the URL). */
+  function forwarding(routes: Record<string, string>): typeof fetch {
+    return async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      for (const [from, to] of Object.entries(routes)) {
+        if (url.startsWith(from)) {
+          const headers = new Headers(init?.headers);
+          headers.set("x-forwarded-url", url);
+          return fetch(to + url.slice(from.length), { ...init, headers });
+        }
+      }
+      return new Response(JSON.stringify({ error: "no_route" }), { status: 404 });
+    };
+  }
+
+  it.each([
+    [
+      "twitter (OAUTH1)",
+      { provider: "twitter", authMode: "user" as const, clientId: "ck", clientSecret: SECRET },
+    ],
+    [
+      "netsuite-tba (TBA)",
+      {
+        provider: "netsuite-tba",
+        authMode: "user" as const,
+        clientId: "ck",
+        clientSecret: SECRET,
+        connectionConfig: { accountId: "1234567-sb1" },
+      },
+    ],
+    ["agencyzoom (TWO_STEP)", { provider: "agencyzoom", authMode: "app" as const }],
+    [
+      "ghost-admin (JWT)",
+      {
+        provider: "ghost-admin",
+        authMode: "app" as const,
+        connectionConfig: { adminDomain: "acme.ghost.io", version: "v5.0" },
+      },
+    ],
+    ["emarsys (SIGNATURE)", { provider: "emarsys", authMode: "app" as const }],
+    ["bill (BILL)", { provider: "bill", authMode: "app" as const }],
+    ["youcanbook-me-public (NONE)", { provider: "youcanbook-me-public", authMode: "app" as const }],
+  ])("saves %s", async (_name, extra) => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector(extra), root);
+    expect(s.errors).toEqual([]);
+    await expectNoLeak(s, SECRET);
+  });
+
+  it.each([
+    [
+      "discogs's PLAINTEXT signing",
+      { provider: "discogs", authMode: "user" as const, clientId: "ck", clientSecret: SECRET },
+      /PLAINTEXT/,
+    ],
+    [
+      "an OAUTH1 connector without its consumer secret",
+      { provider: "twitter", authMode: "user" as const, clientId: "ck" },
+      /clientSecret/,
+    ],
+    [
+      "TBA without the account id",
+      { provider: "netsuite-tba", authMode: "user" as const, clientId: "ck", clientSecret: SECRET },
+      /accountId/,
+    ],
+    [
+      "scopes on a credential that carries none",
+      { provider: "agencyzoom", authMode: "app" as const, scopes: ["read"] },
+      /carry no scopes/,
+    ],
+    [
+      "an OAuth client on a form mode",
+      { provider: "emarsys", authMode: "app" as const, clientId: "ck", clientSecret: SECRET },
+      /client/,
+    ],
+    [
+      "a SAML assertion",
+      {
+        provider: "sap-success-factors",
+        authMode: "app" as const,
+        connectionConfig: { apiServer: "api4.sapsf.com", companyId: "ACME01" },
+      },
+      /saml/,
+    ],
+    ["a credential in the API query", { provider: "shopvox", authMode: "app" as const }, /proxy\.query/],
+  ])("refuses %s", async (_name, extra, why) => {
+    const s = setup();
+    const refused = await badRequest(s.connect.admin.saveConnector(connector(extra), root));
+    expect(refused.message).toMatch(why);
+    expect(refused.message).not.toContain(SECRET);
+  });
+
+  it("logs a TWO_STEP app connector in with the admin's values and hands out its token", async () => {
+    const fake = await startFakeRare();
+    fakes.push(fake);
+    const s = setup({
+      fetch: forwarding({
+        "https://api.agencyzoom.com/v1/api/auth/login": `${fake.url}/login`,
+        "https://api.agencyzoom.com": fake.url,
+      }),
+    });
+    await s.connect.admin.saveConnector(connector({ provider: "agencyzoom", authMode: "app" }), root);
+    const link = await s.connect.connectUrl({ connection: "svc", principal: APP_PRINCIPAL });
+    const form = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (form.kind !== "form") throw new Error("expected a form");
+    await s.connect.engine.submitForm(form.formToken, { username: "ada", password: "correct horse" });
+    const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+    expect(token.baseUrl).toBe("https://api.agencyzoom.com");
+    expect(fake.bearers.has(token.token)).toBe(true);
+    await expectNoLeak(s, "correct horse", token.token);
+  });
+
+  it("signs a person's OAUTH1 connector requests inside open-connect", async () => {
+    const fake = await startFakeRare();
+    fakes.push(fake);
+    const s = setup({
+      fetch: forwarding({
+        "https://api.twitter.com/oauth/request_token": `${fake.url}/oauth1/request_token`,
+        "https://api.twitter.com/oauth/access_token": `${fake.url}/oauth1/access_token`,
+      }),
+    });
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "twitter",
+        authMode: "user",
+        clientId: fake.quirks.consumerKey,
+        clientSecret: fake.quirks.consumerSecret,
+      }),
+      root,
+    );
+    const link = await s.connect.connectUrl({ connection: "svc", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    expect(begun.url.startsWith("https://api.twitter.com/oauth/authorize?oauth_token=")).toBe(true);
+    const callback = new URL(fake.approveOAuth1(begun.url));
+    await s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    const url = "https://api.twitter.com/api/2/users/me";
+    const signed = await s.connect.token({
+      connection: "svc",
+      principal: alice,
+      tool: "svc",
+      request: { method: "GET", url },
+    });
+    const answer = await forwarding({ "https://api.twitter.com": fake.url })(url, {
+      headers: signed.headers,
+    });
+    expect(await answer.json()).toEqual({ via: "oauth1" });
+    await expectNoLeak(s, fake.quirks.consumerSecret);
   });
 });
