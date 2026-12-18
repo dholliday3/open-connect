@@ -46,7 +46,7 @@ A row the engine can't use (an unknown provider, a URL the rules refuse, a clien
 
 ## How changes reach every process
 
-Each write (save, delete, a key rotation's re-seal) bumps one revision counter (`connector_revision`) in the same statement. Every entry point (`token`, `listTools`, `connectUrl`, the connect routes, `disconnect`, the reads below) first checks it: at most once per `definitionsRefreshMs`, it reads the counter (one small query) and reloads the connectors only when it moved.
+Each write (save, delete, a key rotation's re-seal) bumps one revision counter (`connector_revision`) in the same transaction, and stamps the row it wrote with that revision as its `version`. Every entry point (`token`, `listTools`, `connectUrl`, the connect routes, `disconnect`, the reads below) first checks it: at most once per `definitionsRefreshMs`, it reads the counter (one small query) and reloads the connectors only when it moved.
 
 - `definitionsRefreshMs` defaults to 5000 (our choice): a change reaches other processes within about five seconds. `0` checks on every call.
 - A write through this process's admin API reloads this process at once.
@@ -55,7 +55,8 @@ Each write (save, delete, a key rotation's re-seal) bumps one revision counter (
 ## Security defaults
 
 - **URLs.** A connector's own URLs (`url`, `specUrl`, a catalog MCP entry's server URL) are checked at save and again at load. The URLs the MCP discovery finds from there (authorization servers, metadata, registration, token endpoints) are checked when they are fetched. Every fetch goes through the guarded fetch: https only, no user name or password in the URL, no loopback, private, link-local or CGNAT address, DNS pinned (design §9). Connectors never get MCP dev mode, which only MCP URLs written in code get, so a stored loopback URL can't turn the guard off. The only exception is the engine's `allowHosts` option (default empty), for tests and self-hosted internal servers, and it applies to org connectors only: a personal connector never gets it, at save, at load or at fetch time, so a person can't point their own connector at an internal host the operator allowed for an org one. For `openapi`, the OAuth endpoints are the catalog's own, never the row's.
-- **Personal connectors are off** unless the engine sets `allowUserConnectors: true`. When on, a person may create, change and delete their own (owner must be themselves, `authMode` must be `user`, `allowedGroups` must be empty) without being an admin.
+- **Personal connectors are off** unless the engine sets `allowUserConnectors: true`. When on, a person may create, change and delete their own (owner must be themselves, `authMode` must be `user`, `allowedGroups` must be empty) without being an admin, up to `maxUserConnectorsPerOwner` of them (default 20, our choice: room for the services one person uses, while one person can't fill the table every process loads). One more is refused `not_granted`.
+- **Writes are checked against what they read.** A save or delete decides who may make it from the row it read, then writes only while the row is still that one: a create only while the slug is still free, a change or delete only while the row's `version` is the one read. Otherwise it is refused with `conflict` and nothing is written, so a person's create can't overwrite an admin's that landed meanwhile, and a stale read never decides which secret is kept.
 - **Admins.** Every other write needs the actor to hold `open-connect:admin` through a grant in code.
 - **Every write is audited** (`connector_save`, `connector_delete`) with the actor and the service caller, allowed or refused with its code. The client secret is never in an audit event, an error message, a read or a log line; tests check this.
 - **Credentials don't outlive their connector.** Each connector has a random `id`, new whenever it is created or its target changes (protocol, provider, url, authMode, clientId, authorizationServer, owner). Credentials and connect links record it, and one recorded for another id is refused (`reconsent_required` for a credential, `flow_error` for a link). Deleting a connector also deletes every principal's credential for it (revoking at the provider first where the catalog names a revoke URL) and its MCP client registrations. Repointing one deletes them too, without revoking: by then the connector names the new target, not the one the tokens came from.
@@ -84,11 +85,13 @@ const connect = openConnect({
   grants: { "open-connect:admin": ["group:platform"] },
   groups: (principal) => lookUpGroups(principal),
   allowUserConnectors: false, // the default
+  maxUserConnectorsPerOwner: 20, // the default
   definitionsRefreshMs: 5000, // the default
 });
 
 // Admin. Writes throw Refusal("not_granted") without open-connect:admin, OpenConnectError("bad_request")
-// naming the field (never its value), or OpenConnectError("conflict") for a stale expectedRevision.
+// naming the field (never its value), or OpenConnectError("conflict") for a stale expectedRevision or a
+// connector another write changed since this one read it.
 const { revision, connectors } = await connect.admin.listConnectors();
 await connect.admin.getConnector("notes"); // ConnectorInfo | null
 await connect.admin.saveConnector(
@@ -134,6 +137,7 @@ Caller config:
   },
   "grants": { "open-connect:admin": ["group:platform"] },
   "allowUserConnectors": false,
+  "maxUserConnectorsPerOwner": 20,
   "definitionsRefreshMs": 5000,
   "allowHosts": []
 }

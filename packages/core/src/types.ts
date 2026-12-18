@@ -151,6 +151,11 @@ export interface OpenConnectOptions {
   /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */
   allowUserConnectors?: boolean;
   /**
+   * The most personal connectors one owner may have. Default 20, our choice: room for the services
+   * one person uses, while a person can't fill the table that every process loads.
+   */
+  maxUserConnectorsPerOwner?: number;
+  /**
    * How long the engine trusts its copy of the self-serve connectors before it reads the revision
    * counter again (one small query), in milliseconds. 0 reads it on every call. Default 5000, our
    * choice: an admin's change reaches other processes within about five seconds.

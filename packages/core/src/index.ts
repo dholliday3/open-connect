@@ -41,6 +41,8 @@ export type {
   FlowKind,
   FlowRow,
   RegistrationRow,
+  SaveDefinitionOptions,
+  SaveDefinitionResult,
   Storage,
 } from "./storage.js";
 export { checkSlug, memoryStorage, nestedLockError } from "./storage.js";

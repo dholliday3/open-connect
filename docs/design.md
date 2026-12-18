@@ -472,8 +472,8 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 | `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
 | `credential_leases` | the credential lock: connection, principal, a random holder id, and when the lease runs out by the database clock |
-| `connector_definitions` | self-serve connectors: slug, id, the connector as JSON, its OAuth client secret sealed (key id stored), created and updated times |
-| `connector_revision` | one row: a counter every connector write bumps in the same statement, which each process reads to know when to reload |
+| `connector_definitions` | self-serve connectors: slug, id, version (the revision of the write that stored it), the connector as JSON, its OAuth client secret sealed (key id stored), created and updated times |
+| `connector_revision` | one row: a counter every connector write locks and bumps in the same transaction, which each process reads to know when to reload |
 | `schema_migrations` | version, name, applied at |
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.

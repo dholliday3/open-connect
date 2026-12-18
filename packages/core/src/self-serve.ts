@@ -221,7 +221,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         typeof clientSecret === "string" ? keyring.seal(clientSecret, connectorAad(fields.slug)) : kept;
       engine.checkConnector(fields, secret !== null);
       const at = engine.now();
-      const def: ConnectorDefinition = {
+      const row: Omit<ConnectorDefinition, "version"> = {
         ...fields,
         id: existing && !moved ? existing.id : randomToken(),
         clientSecret: secret,
@@ -229,16 +229,26 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         createdAt: existing?.createdAt ?? at,
         updatedAt: at,
       };
-      const revision = await storage.saveDefinition(
-        def,
-        opts.expectedRevision !== undefined ? { expectedRevision: opts.expectedRevision } : {},
-      );
-      if (revision === null) {
+      // Written only while the row is still the one authorized above (or still absent).
+      const saved = await storage.saveDefinition(row, {
+        expectedVersion: existing?.version ?? null,
+        ...(opts.expectedRevision !== undefined ? { expectedRevision: opts.expectedRevision } : {}),
+        ...(fields.ownerScope === "user" ? { ownerLimit: engine.maxUserConnectorsPerOwner } : {}),
+      });
+      if ("refused" in saved) {
+        if (saved.refused === "owner_limit") {
+          throw new Refusal(
+            "not_granted",
+            `This owner already has ${engine.maxUserConnectorsPerOwner} personal connectors, the most allowed. Delete one first.`,
+          );
+        }
         throw new OpenConnectError(
           "conflict",
           "The connectors changed since this edit was loaded. Load them again and redo the edit.",
         );
       }
+      const { revision } = saved;
+      const def: ConnectorDefinition = { ...row, version: revision };
       await engine.ensureDefinitions(true);
       // A repointed connector's credentials can't be used (their id is the old one); delete them too.
       if (moved) await purge(fields.slug, opts.caller);
@@ -263,7 +273,13 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         // Revoke while the connector still exists (the revoke needs its client), then forget it.
         await engine.ensureDefinitions(true);
         const credentialsDeleted = await purge(slug, opts.caller);
-        const deleted = await storage.deleteDefinition(slug);
+        const deleted = await storage.deleteDefinition(slug, { expectedVersion: existing.version });
+        if (!deleted && (await storage.getDefinition(slug)) !== null) {
+          throw new OpenConnectError(
+            "conflict",
+            "The connector changed since it was loaded. Load it again before deleting it.",
+          );
+        }
         await engine.ensureDefinitions(true);
         // A connect that finished between the purge and the delete stamped the old id; remove it too.
         const late = await purge(slug, opts.caller);

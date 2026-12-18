@@ -86,11 +86,17 @@ export interface ConnectorDefinition extends ConnectorFields {
   createdBy: Principal;
   createdAt: number;
   updatedAt: number;
+  /**
+   * The revision of the write that last stored this row. Storage sets it; a save names the version
+   * it read, so a write made meanwhile is never overwritten.
+   */
+  version: number;
 }
 
 /** A connector as every read returns it: never the client secret. */
 export interface ConnectorInfo extends ConnectorFields {
   id: string;
+  version: number;
   hasClientSecret: boolean;
   createdBy: Principal;
   createdAt: number;

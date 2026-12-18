@@ -37,7 +37,7 @@ function credential(connection: string, principal: Principal, keyring = old): Cr
   };
 }
 
-function connector(slug: string, keyring = old): ConnectorDefinition {
+function connector(slug: string, keyring = old): Omit<ConnectorDefinition, "version"> {
   return {
     slug,
     id: `id-${slug}`,

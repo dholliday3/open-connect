@@ -47,7 +47,9 @@ function flow(id: string, overrides: Partial<FlowRow> = {}): FlowRow {
   };
 }
 
-function connector(slug: string, overrides: Partial<ConnectorDefinition> = {}): ConnectorDefinition {
+type ConnectorRow = Omit<ConnectorDefinition, "version">;
+
+function connector(slug: string, overrides: Partial<ConnectorRow> = {}): ConnectorRow {
   return {
     slug,
     id: `id-${slug}`,
@@ -262,7 +264,7 @@ export function storageConformance(
       expect(await s.listDefinitions()).toEqual([]);
       expect(await s.getDefinition("notes")).toBeNull();
       const notes = connector("notes");
-      expect(await s.saveDefinition(notes)).toBe(1);
+      expect(await s.saveDefinition(notes)).toEqual({ revision: 1 });
       const personal = connector("a-mine", {
         ownerScope: "user",
         owner: bob,
@@ -274,9 +276,9 @@ export function storageConformance(
         provider: "linear",
       });
       delete personal.url;
-      expect(await s.saveDefinition(personal)).toBe(2);
-      expect(await s.getDefinition("notes")).toEqual(notes);
-      expect(await s.getDefinition("a-mine")).toEqual(personal);
+      expect(await s.saveDefinition(personal)).toEqual({ revision: 2 });
+      expect(await s.getDefinition("notes")).toEqual({ ...notes, version: 1 });
+      expect(await s.getDefinition("a-mine")).toEqual({ ...personal, version: 2 });
       expect((await s.listDefinitions()).map((row) => row.slug)).toEqual(["a-mine", "notes"]);
       expect(await s.definitionsRevision()).toBe(2);
     });
@@ -285,7 +287,7 @@ export function storageConformance(
       await s.saveDefinition(connector("notes"));
       await s.saveDefinition(connector("notes", { name: "Renamed", id: "id-2", clientSecret: null }));
       const read = await s.getDefinition("notes");
-      expect(read).toMatchObject({ name: "Renamed", id: "id-2", clientSecret: null });
+      expect(read).toMatchObject({ name: "Renamed", id: "id-2", clientSecret: null, version: 2 });
       read!.scopes.push("admin");
       read!.allowedGroups.push("everyone");
       expect((await s.getDefinition("notes"))!.scopes).toEqual(["read", "write"]);
@@ -294,13 +296,15 @@ export function storageConformance(
     });
 
     it("saves a connector only while the revision is the expected one", async () => {
-      expect(await s.saveDefinition(connector("notes"), { expectedRevision: 0 })).toBe(1);
-      expect(
-        await s.saveDefinition(connector("notes", { name: "Stale" }), { expectedRevision: 0 }),
-      ).toBeNull();
+      expect(await s.saveDefinition(connector("notes"), { expectedRevision: 0 })).toEqual({ revision: 1 });
+      expect(await s.saveDefinition(connector("notes", { name: "Stale" }), { expectedRevision: 0 })).toEqual({
+        refused: "conflict",
+      });
       expect((await s.getDefinition("notes"))!.name).toBe("Connector notes");
       expect(await s.definitionsRevision()).toBe(1);
-      expect(await s.saveDefinition(connector("notes", { name: "Fresh" }), { expectedRevision: 1 })).toBe(2);
+      expect(await s.saveDefinition(connector("notes", { name: "Fresh" }), { expectedRevision: 1 })).toEqual({
+        revision: 2,
+      });
       expect((await s.getDefinition("notes"))!.name).toBe("Fresh");
     });
 
@@ -309,10 +313,46 @@ export function storageConformance(
         s.saveDefinition(connector("one"), { expectedRevision: 0 }),
         s.saveDefinition(connector("two"), { expectedRevision: 0 }),
       ]);
-      expect(results.filter((r) => r === 1)).toHaveLength(1);
-      expect(results.filter((r) => r === null)).toHaveLength(1);
+      expect(results).toContainEqual({ revision: 1 });
+      expect(results).toContainEqual({ refused: "conflict" });
       expect(await s.listDefinitions()).toHaveLength(1);
       expect(await s.definitionsRevision()).toBe(1);
+    });
+
+    it("creates a connector only while there is none, and replaces one only at the version read", async () => {
+      // Two creates of one slug, each having read that it was free: the second must not overwrite.
+      const creates = await Promise.all([
+        s.saveDefinition(connector("notes", { name: "First" }), { expectedVersion: null }),
+        s.saveDefinition(connector("notes", { name: "Second" }), { expectedVersion: null }),
+      ]);
+      expect(creates).toContainEqual({ revision: 1 });
+      expect(creates).toContainEqual({ refused: "conflict" });
+      const stored = await s.getDefinition("notes");
+      expect(stored!.version).toBe(1);
+      await s.saveDefinition(connector("other"));
+      expect(await s.saveDefinition(connector("notes", { name: "Stale" }), { expectedVersion: 0 })).toEqual({
+        refused: "conflict",
+      });
+      expect(await s.getDefinition("notes")).toEqual(stored);
+      expect(await s.saveDefinition(connector("notes", { name: "Fresh" }), { expectedVersion: 1 })).toEqual({
+        revision: 3,
+      });
+      expect(await s.getDefinition("notes")).toMatchObject({ name: "Fresh", version: 3 });
+      expect(await s.definitionsRevision()).toBe(3);
+    });
+
+    it("refuses a personal connector past its owner's limit, counting only that owner's others", async () => {
+      const mine = (slug: string, owner = bob) =>
+        connector(slug, { ownerScope: "user", owner, allowedGroups: [], clientSecret: null });
+      expect(await s.saveDefinition(mine("b-one"), { ownerLimit: 2 })).toEqual({ revision: 1 });
+      expect(await s.saveDefinition(mine("b-two"), { ownerLimit: 2 })).toEqual({ revision: 2 });
+      await s.saveDefinition(connector("org"));
+      expect(await s.saveDefinition(mine("a-alice", alice), { ownerLimit: 2 })).toEqual({ revision: 4 });
+      expect(await s.saveDefinition(mine("b-three"), { ownerLimit: 2 })).toEqual({ refused: "owner_limit" });
+      expect(await s.getDefinition("b-three")).toBeNull();
+      // Replacing one of the owner's own isn't one more.
+      expect(await s.saveDefinition(mine("b-two"), { ownerLimit: 2 })).toEqual({ revision: 5 });
+      expect(await s.definitionsRevision()).toBe(5);
     });
 
     it("refuses a slug that isn't one", async () => {
@@ -320,16 +360,21 @@ export function storageConformance(
         await expect(s.saveDefinition(connector(slug))).rejects.toThrow(/slug/);
       }
       expect(await s.definitionsRevision()).toBe(0);
-      expect(await s.saveDefinition(connector("a".repeat(63)))).toBe(1);
+      expect(await s.saveDefinition(connector("a".repeat(63)))).toEqual({ revision: 1 });
     });
 
-    it("deletes a connector and bumps the revision only when it deleted", async () => {
+    it("deletes a connector, only at the version read when given, bumping the revision when it deleted", async () => {
       await s.saveDefinition(connector("notes"));
-      expect(await s.deleteDefinition("notes")).toBe(true);
+      expect(await s.deleteDefinition("notes", { expectedVersion: 0 })).toBe(false);
+      expect(await s.getDefinition("notes")).not.toBeNull();
+      expect(await s.definitionsRevision()).toBe(1);
+      expect(await s.deleteDefinition("notes", { expectedVersion: 1 })).toBe(true);
       expect(await s.definitionsRevision()).toBe(2);
       expect(await s.deleteDefinition("notes")).toBe(false);
       expect(await s.definitionsRevision()).toBe(2);
       expect(await s.getDefinition("notes")).toBeNull();
+      await s.saveDefinition(connector("notes"));
+      expect(await s.deleteDefinition("notes")).toBe(true);
     });
 
     it("swaps a connector's secret only while it still holds the expected one", async () => {
@@ -338,7 +383,7 @@ export function storageConformance(
       expect(await s.swapDefinitionSecret("notes", { ciphertext: "v1.other", keyId: "k1" }, to)).toBe(false);
       expect(await s.definitionsRevision()).toBe(1);
       expect(await s.swapDefinitionSecret("notes", { ciphertext: "v1.notes", keyId: "k1" }, to)).toBe(true);
-      expect((await s.getDefinition("notes"))!.clientSecret).toEqual(to);
+      expect(await s.getDefinition("notes")).toMatchObject({ clientSecret: to, version: 2 });
       expect(await s.definitionsRevision()).toBe(2);
       await s.saveDefinition(connector("public", { clientSecret: null }));
       expect(await s.swapDefinitionSecret("public", { ciphertext: "v1.public", keyId: "k1" }, to)).toBe(

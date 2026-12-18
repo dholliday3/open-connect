@@ -58,6 +58,8 @@ export interface ServiceConfig {
   allowUserConnectors?: boolean;
   /** How often each process checks for connector changes, in milliseconds. Default 5000. */
   definitionsRefreshMs?: number;
+  /** The most personal connectors one owner may have. Default 20. */
+  maxUserConnectorsPerOwner?: number;
 }
 
 function configError(message: string): OpenConnectError {
@@ -101,6 +103,7 @@ export function checkConfig(value: unknown): ServiceConfig {
     allowHosts,
     allowUserConnectors,
     definitionsRefreshMs,
+    maxUserConnectorsPerOwner,
   } = value;
   if (!isPlainObject(connections)) throw configError('The config needs "connections", an object.');
   if (!isPlainObject(callers) || Object.keys(callers).length === 0) {
@@ -137,6 +140,9 @@ export function checkConfig(value: unknown): ServiceConfig {
   }
   if (definitionsRefreshMs !== undefined && typeof definitionsRefreshMs !== "number") {
     throw configError('"definitionsRefreshMs" must be a number of milliseconds.');
+  }
+  if (maxUserConnectorsPerOwner !== undefined && typeof maxUserConnectorsPerOwner !== "number") {
+    throw configError('"maxUserConnectorsPerOwner" must be a number.');
   }
   return value as unknown as ServiceConfig;
 }

@@ -92,6 +92,7 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       CREATE TABLE $schema.connector_definitions (
         slug text PRIMARY KEY CHECK (slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
         id text NOT NULL,
+        version bigint NOT NULL,
         data jsonb NOT NULL,
         ciphertext text,
         key_id text,

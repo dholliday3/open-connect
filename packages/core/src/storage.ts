@@ -63,6 +63,21 @@ export interface RegistrationRow {
   createdAt: number;
 }
 
+/** A connector write's outcome: the new revision, or why storage didn't write. */
+export type SaveDefinitionResult =
+  | { revision: number }
+  /** `conflict`: the revision or the row's version wasn't the expected one. `owner_limit`: see ownerLimit. */
+  | { refused: "conflict" | "owner_limit" };
+
+export interface SaveDefinitionOptions {
+  /** Write only while the revision counter is still this. */
+  expectedRevision?: number;
+  /** Write only while the row's version is still this; null: only while there is no row. */
+  expectedVersion?: number | null;
+  /** A personal connector: write only while its owner has fewer than this many others. */
+  ownerLimit?: number;
+}
+
 /** Where open-connect keeps its rows. Every credential lookup names the principal. */
 export interface Storage {
   getCredential(connection: string, principal: Principal): Promise<CredentialRow | null>;
@@ -102,16 +117,26 @@ export interface Storage {
   listDefinitions(): Promise<ConnectorDefinition[]>;
   getDefinition(slug: string): Promise<ConnectorDefinition | null>;
   /**
-   * Inserts or replaces the connector and bumps the revision, in one atomic step. With
-   * `expectedRevision`, writes only while the revision is still that, and returns null otherwise.
-   * Returns the new revision. Refuses a slug that isn't one (CONNECTOR_SLUG).
+   * Inserts or replaces the connector and bumps the revision, in one atomic step, after the checks
+   * the options ask for; the stored row's version becomes the new revision (`row.version` is
+   * ignored). Concurrent writes are ordered, so each check sees every write before it. Refuses a
+   * slug that isn't one (CONNECTOR_SLUG).
    */
-  saveDefinition(row: ConnectorDefinition, options?: { expectedRevision?: number }): Promise<number | null>;
-  /** Deletes the connector and bumps the revision, atomically. Returns whether it deleted. */
-  deleteDefinition(slug: string): Promise<boolean>;
+  saveDefinition(
+    row: Omit<ConnectorDefinition, "version">,
+    options?: SaveDefinitionOptions,
+  ): Promise<SaveDefinitionResult>;
+  /**
+   * Deletes the connector and bumps the revision, atomically; with `expectedVersion`, only while
+   * the row's version is still that. Returns whether it deleted.
+   */
+  deleteDefinition(slug: string, options?: { expectedVersion?: number }): Promise<boolean>;
   /** A counter every connector write bumps, so a process can tell cheaply that its copy is stale. */
   definitionsRevision(): Promise<number>;
-  /** Like swapRegistrationSecret, for a connector's client secret; bumps the revision when it swaps. */
+  /**
+   * Like swapRegistrationSecret, for a connector's client secret; bumps the revision when it swaps,
+   * and the row's version with it.
+   */
   swapDefinitionSecret(slug: string, from: Sealed, to: Sealed): Promise<boolean>;
 }
 
@@ -241,13 +266,33 @@ export function memoryStorage(): Storage {
     },
     async saveDefinition(row, options = {}) {
       checkSlug(row.slug);
-      if (options.expectedRevision !== undefined && options.expectedRevision !== revision) return null;
-      definitions.set(row.slug, clone(row));
+      if (options.expectedRevision !== undefined && options.expectedRevision !== revision) {
+        return { refused: "conflict" };
+      }
+      const current = definitions.get(row.slug);
+      if (options.expectedVersion !== undefined && (current?.version ?? null) !== options.expectedVersion) {
+        return { refused: "conflict" };
+      }
+      const owner = row.ownerScope === "user" ? row.owner : undefined;
+      if (options.ownerLimit !== undefined && owner) {
+        const owned = [...definitions.values()].filter(
+          (other) =>
+            other.slug !== row.slug &&
+            other.ownerScope === "user" &&
+            other.owner !== undefined &&
+            principalKey(other.owner) === principalKey(owner),
+        ).length;
+        if (owned >= options.ownerLimit) return { refused: "owner_limit" };
+      }
       revision += 1;
-      return revision;
+      definitions.set(row.slug, clone({ ...row, version: revision }));
+      return { revision };
     },
-    async deleteDefinition(slug) {
-      if (!definitions.delete(slug)) return false;
+    async deleteDefinition(slug, options = {}) {
+      const current = definitions.get(slug);
+      if (!current) return false;
+      if (options.expectedVersion !== undefined && current.version !== options.expectedVersion) return false;
+      definitions.delete(slug);
       revision += 1;
       return true;
     },
@@ -265,6 +310,7 @@ export function memoryStorage(): Storage {
       }
       row.clientSecret = { ...to };
       revision += 1;
+      row.version = revision;
       return true;
     },
   };

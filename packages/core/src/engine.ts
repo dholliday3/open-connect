@@ -95,6 +95,9 @@ const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "API_K
 /** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
 export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
 
+/** Our choice (OpenConnectOptions.maxUserConnectorsPerOwner): room for one person's services, not a flood. */
+export const DEFAULT_MAX_USER_CONNECTORS_PER_OWNER = 20;
+
 /** A stored connector as the engine sees it: in use, or ignored with the reason. */
 export interface LoadedConnector {
   def: ConnectorDefinition;
@@ -266,6 +269,14 @@ export function createEngine(options: OpenConnectOptions) {
     throw new OpenConnectError(
       "config_error",
       "definitionsRefreshMs must be a whole number of milliseconds, 0 or more.",
+    );
+  }
+  const maxUserConnectorsPerOwner =
+    options.maxUserConnectorsPerOwner ?? DEFAULT_MAX_USER_CONNECTORS_PER_OWNER;
+  if (!Number.isSafeInteger(maxUserConnectorsPerOwner) || maxUserConnectorsPerOwner < 1) {
+    throw new OpenConnectError(
+      "config_error",
+      "maxUserConnectorsPerOwner must be a whole number, 1 or more.",
     );
   }
   const allowance = hostAllowance(options.allowHosts ?? []);
@@ -1756,6 +1767,7 @@ export function createEngine(options: OpenConnectOptions) {
     tools: () => snapshot.tools,
     grants: () => snapshot.grants,
     staticGrants,
+    maxUserConnectorsPerOwner,
     /** Every stored connector, active or ignored, as of the last ensureDefinitions. */
     connectors: () => snapshot.connectors,
   };

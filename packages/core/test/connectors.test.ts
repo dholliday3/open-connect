@@ -154,7 +154,7 @@ async function badRequest(promise: Promise<unknown>): Promise<OpenConnectError> 
 }
 
 /** A stored row as an admin's save would leave it, written straight to storage. */
-function row(fields: Partial<ConnectorDefinition>): ConnectorDefinition {
+function row(fields: Partial<ConnectorDefinition>): Omit<ConnectorDefinition, "version"> {
   return {
     slug: "notes",
     id: "id-1",
@@ -371,6 +371,58 @@ describe("self-serve connectors: refusals", () => {
     expect((await refusal(s.connect.admin.saveConnector(takeover, alice))).code).toBe("not_granted");
     expect((await refusal(s.connect.admin.deleteConnector("bobs", alice))).code).toBe("not_granted");
     expect((await s.storage.getDefinition("bobs"))!.owner).toEqual(bob);
+  });
+
+  it("refuses a personal create that raced an admin's create of the same slug, leaving the admin's", async () => {
+    const storage = memoryStorage();
+    const s = setup({ allowUserConnectors: true, storage });
+    const base = {
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    } as const;
+    const read = storage.getDefinition.bind(storage);
+    let raced = false;
+    // The admin's save lands between alice's read (no row yet) and her write.
+    storage.getDefinition = async (slug) => {
+      const seen = await read(slug);
+      if (!raced) {
+        raced = true;
+        await s.connect.admin.saveConnector({ ...base, slug: "notes", allowedGroups: ["support"] }, root);
+      }
+      return seen;
+    };
+    const mine: ConnectorInput = { ...base, slug: "notes", ownerScope: "user", owner: alice };
+    const error = await failure(s.connect.admin.saveConnector(mine, alice));
+    expect(error).toMatchObject({ code: "conflict" });
+    expect(await read("notes")).toMatchObject({ ownerScope: "org", allowedGroups: ["support"] });
+  });
+
+  it("refuses a personal connector past maxUserConnectorsPerOwner, and a limit that isn't one at startup", async () => {
+    for (const maxUserConnectorsPerOwner of [0, 1.5, Number.NaN]) {
+      expect(() => setup({ maxUserConnectorsPerOwner })).toThrow(/maxUserConnectorsPerOwner/);
+    }
+    const s = setup({ allowUserConnectors: true, maxUserConnectorsPerOwner: 2 });
+    const mine = (slug: string, owner = alice): ConnectorInput => ({
+      slug,
+      name: slug,
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+      ownerScope: "user",
+      owner,
+    });
+    await s.connect.admin.saveConnector(mine("a-one"), alice);
+    await s.connect.admin.saveConnector(mine("a-two"), alice);
+    await s.connect.admin.saveConnector(mine("b-one", bob), bob);
+    const refused = await refusal(s.connect.admin.saveConnector(mine("a-three"), alice));
+    expect(refused.code).toBe("not_granted");
+    expect(refused.message).toMatch(/already has 2 personal connectors/);
+    expect(await s.storage.getDefinition("a-three")).toBeNull();
+    // Changing one of hers isn't one more.
+    await s.connect.admin.saveConnector({ ...mine("a-two"), name: "Renamed" }, alice);
+    expect((await s.storage.getDefinition("a-two"))!.name).toBe("Renamed");
   });
 
   it.each([
