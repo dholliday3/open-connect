@@ -329,7 +329,7 @@ It returns `{ token, headers, expiresAt?, baseUrl?, metadata? }`:
 - `baseUrl` is the provider's API base with this connection's host filled in (self-hosted PostHog, Metabase).
 - `metadata` holds only allowlisted keys, today HubSpot's `portalId`.
 - GitHub App tools take `repositories` (required unless the tool sets `allRepositories: true`) and, optionally, narrower `permissions`.
-- If the provider answers a call with 401, pass the token back once as `rejectedToken` on the next `token()` call: when it is still the token open-connect holds and it can make another (a refresh token, a login, client credentials, a GitHub App installation token), it makes one first. Otherwise it is ignored. Retry the provider call once with what comes back, not in a loop.
+- If the provider answers a call with 401, pass the token back once as `rejectedToken` on the next `token()` call: when it is still the token open-connect holds and it can make another (a refresh token, a login, client credentials, a GitHub App installation token), it makes one first. Otherwise, or when that token was made less than a minute ago, it is ignored. Retry the provider call once with what comes back, not in a loop.
 
 Every call writes an audit event, allowed or refused: `connect.audit.list({ limit: 50 })`. `connect.listTools(principal)` returns the tools that would pass both checks now, without calling any provider, so you can show a model only those.
 
@@ -381,7 +381,7 @@ await connect.github.linkInstallation({ connection: "github", principal: APP_PRI
 
 **Google service account.** `{ provider: "google-service-account", privateKey, connectionConfig: { serviceAccountEmailAddress, delegatedAccessEmailAddress? }, impersonate }`. `user` tools act as the email `impersonate` returns for the principal; `app` and `bot` tools act as `delegatedAccessEmailAddress`, or as the service account. Nothing to connect.
 
-**Snowflake.** `{ provider: "snowflake-jwt", privateKey, connectionConfig: { subdomain, accountIdentifier, userName } }`, with tools on `token: "app"` or `"bot"` and no scopes. `accountIdentifier` and `subdomain` take the org-account form (`MYORG-MYACCOUNT`) or a legacy locator with the region and cloud Snowflake lists for it (`xy12345.us-east-2.aws`, `xy12345.us-east-1`); the JWT uses the locator without its region.
+**Snowflake.** `{ provider: "snowflake-jwt", privateKey, connectionConfig: { subdomain, accountIdentifier, userName } }`, with tools on `token: "app"` or `"bot"` and no scopes. `accountIdentifier` and `subdomain` take the org-account form (`MYORG-MYACCOUNT`) or a legacy locator with the region and cloud Snowflake lists for it (`xy12345.us-east-2.aws`, `xy12345.us-east-1`); the JWT uses the locator without its region. `accountIdentifier` also takes SQL's `MYORG.MYACCOUNT`, sent as `MYORG-MYACCOUNT`.
 
 **API keys and basic auth** (PostHog, Metabase, ClickHouse, GrowthBook, Sybill). The connect link shows a form built from the catalog's fields. A `user` tool uses each person's own key; an `app` or `bot` tool uses the one connected for `app:app`. Tools on these connections declare no scopes. Self-hosted hosts go in `connectionConfig` or `overrides.proxy.base_url`; see design.md §5.
 

@@ -271,7 +271,7 @@ describe("Snowflake key-pair JWT", () => {
   });
 
   it.each([
-    ["org.account", "myorg.myaccount"],
+    ["org.account with a hyphen in the organization name", "my-org.myaccount"],
     ["a region that needs its cloud segment", "xy12345.us-east-2"],
     ["an unknown cloud", "xy12345.us-east-2.ibm"],
     ["a locator with more segments", "xy12345.us-east-2.aws.extra"],
@@ -293,6 +293,26 @@ describe("Snowflake key-pair JWT", () => {
         /connectionConfig\.subdomain doesn't match/,
       );
     }
+  });
+
+  it("signs for SQL's org.account form with the period made a hyphen, as the JWT needs", async () => {
+    const pair = rsaPair();
+    const connect = openConnect(
+      options({ snowflake: sfConnection(pair.privateKey, "myorg.my_account") }, { "snowflake.query": query }),
+    );
+    const result = await connect.token({
+      connection: "snowflake",
+      principal: alice,
+      tool: "snowflake.query",
+    });
+    expect(
+      snowflakeJwtProblem(result.token, {
+        account: "MYORG-MY_ACCOUNT",
+        user: "SVC_AGENT",
+        publicKeyPem: pair.publicKey,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      }),
+    ).toBeNull();
   });
 
   it.each([

@@ -20,9 +20,9 @@ import {
 } from "@open-connect/core";
 
 /**
- * Our choice: 2 minutes. A token() call can wait out another caller's refresh lease on the same
- * credential (the Postgres storage's default lease, 2 × the 30-second provider timeout) and then make
- * one provider call of its own (30 seconds); 2 minutes covers both with room to spare.
+ * Our choice: 2 minutes. A token() call can wait for another caller's refresh of the same credential
+ * (one 30-second provider call, or the Postgres storage's 60-second default lease if its holder died)
+ * and then make one provider call of its own (30 seconds). A refresh of several calls can take longer.
  */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 

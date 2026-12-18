@@ -1,7 +1,7 @@
 import { CLIENT_ID, CLIENT_SECRET, startFakeProvider } from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keyring } from "../src/crypto.js";
-import { createEngine } from "../src/engine.js";
+import { createEngine, REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
 import { PROVIDER_TIMEOUT_MS } from "../src/provider-http.js";
 import { memoryStorage } from "../src/storage.js";
@@ -101,9 +101,31 @@ describe("client credentials", () => {
 });
 
 describe("a token the provider turned down", () => {
+  it("refreshes at most once a minute however often a caller reports the token it was just given", async () => {
+    h = await harness();
+    await h.connect();
+    h.clock.now += REJECTED_MIN_AGE_MS;
+    const first = await h.engine.access("linear", alice, undefined, {
+      rejected: (await h.engine.access("linear", alice)).token,
+    });
+    const before = h.fake.calls.refresh_token;
+    // A caller retrying a 401 in a loop: each reports the token it was just handed.
+    let held = first.token;
+    for (let i = 0; i < 5; i++) {
+      held = (await h.engine.access("linear", alice, undefined, { rejected: held })).token;
+      h.clock.now += 1000;
+    }
+    expect(held).toBe(first.token);
+    expect(h.fake.calls.refresh_token).toBe(before);
+    h.clock.now += REJECTED_MIN_AGE_MS;
+    expect((await h.engine.access("linear", alice, undefined, { rejected: held })).token).not.toBe(held);
+    expect(h.fake.calls.refresh_token).toBe(before + 1);
+  });
+
   it("refreshes when the caller reports the held token, and ignores any other", async () => {
     h = await harness();
     await h.connect();
+    h.clock.now += REJECTED_MIN_AGE_MS;
     const first = await h.engine.access("linear", alice);
     const before = h.fake.calls.refresh_token;
     expect((await h.engine.access("linear", alice, undefined, { rejected: "some-other-token" })).token).toBe(

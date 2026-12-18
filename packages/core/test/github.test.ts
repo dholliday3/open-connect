@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { type FakeGitHub, GITHUB_APP_ID, startFakeGitHub } from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
@@ -427,9 +428,15 @@ describe("GitHub App token cache", () => {
     const other = await ask(s, { rejectedToken: "ghs_not-the-cached-one" });
     expect(other.token).toBe(first.token);
     expect(fake!.calls.accessTokens).toBe(1);
+    // Under a minute old, it isn't stale: a caller retrying a 401 in a loop doesn't mint token after token.
+    for (let i = 0; i < 3; i++)
+      expect((await ask(s, { rejectedToken: first.token })).token).toBe(first.token);
+    expect(fake!.calls.accessTokens).toBe(1);
+    s.clock.now += REJECTED_MIN_AGE_MS;
     const renewed = await ask(s, { rejectedToken: first.token });
     expect(renewed.token).not.toBe(first.token);
     expect(fake!.calls.accessTokens).toBe(2);
+    s.clock.now += REJECTED_MIN_AGE_MS;
     fake!.installations.delete(1001);
     expect((await refusal(ask(s, { rejectedToken: renewed.token }))).code).toBe("reconsent_required");
   });

@@ -146,6 +146,13 @@ const LONE_SURROGATE = /\p{Cs}/u;
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
 export const FLOW_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * Our choice (design.md §4): a token made less than a minute ago that a caller reports turned down
+ * isn't stale, so another login wouldn't help; it's handed back as is. A caller retrying a 401 in a
+ * loop then costs at most one login, refresh or mint a minute per credential.
+ */
+export const REJECTED_MIN_AGE_MS = 60_000;
+
 // RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
@@ -2521,10 +2528,12 @@ export function createEngine(options: OpenConnectOptions) {
 
   /**
    * Whether the caller reports this row's token as turned down by the provider, and open-connect can
-   * make another: a credentialed login or signature, client credentials, or a refresh token.
+   * make another: a credentialed login or signature, client credentials, or a refresh token. A token
+   * saved less than REJECTED_MIN_AGE_MS ago isn't made again.
    */
   function turnedDown(provider: ResolvedProvider, row: CredentialRow, rejected: string | undefined): boolean {
     if (rejected === undefined || rejected === "") return false;
+    if (now() - row.updatedAt < REJECTED_MIN_AGE_MS) return false;
     const secret = openSecret(row);
     if (secret.accessToken === undefined || !safeEqual(secret.accessToken, rejected)) return false;
     return (

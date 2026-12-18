@@ -1,7 +1,7 @@
 import { createPrivateKey, type KeyObject, sign } from "node:crypto";
 import type { ResolvedProvider } from "./catalog.js";
 import { randomToken, safeEqual } from "./crypto.js";
-import type { Engine } from "./engine.js";
+import { type Engine, REJECTED_MIN_AGE_MS } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { CredentialRow } from "./storage.js";
@@ -360,7 +360,8 @@ export function createGitHub(engine: Engine) {
   /**
    * An installation token for exactly this tool: its declared permissions (or fewer) and the
    * repositories the request names. Kept in memory per installation, permissions and repositories,
-   * and reused while it has half its hour left; a token the caller reports turned down is dropped.
+   * and reused while it has half its hour left; a token the caller reports turned down is dropped
+   * once it is REJECTED_MIN_AGE_MS old.
    */
   async function installationToken(
     request: TokenRequest,
@@ -418,7 +419,13 @@ export function createGitHub(engine: Engine) {
     sweep(now);
     const cached = cache.get(cacheKey);
     const rejected = typeof request.rejectedToken === "string" ? request.rejectedToken : "";
-    if (cached && rejected !== "" && safeEqual(cached.token, rejected)) cache.delete(cacheKey);
+    if (
+      cached &&
+      rejected !== "" &&
+      safeEqual(cached.token, rejected) &&
+      now - cached.issuedAt >= REJECTED_MIN_AGE_MS
+    )
+      cache.delete(cacheKey);
     else if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2)
       return resultOf(cached);
     const running = inflight.get(cacheKey);

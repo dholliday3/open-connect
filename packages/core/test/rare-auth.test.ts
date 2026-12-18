@@ -3,6 +3,7 @@ import { type FakeRare, publicKeyOf, startFakeRare } from "@open-connect/fake-pr
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { credentialedProblem } from "../src/credentialed.js";
+import { REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { signJwt } from "../src/jwt.js";
 import { oauth1Header } from "../src/oauth1.js";
@@ -428,6 +429,16 @@ describe("TWO_STEP: tokens reach the provider", () => {
     });
     expect(stale.token).toBe(first.token);
     expect(logins()).toBe(1);
+    // A token made under a minute ago isn't stale: reporting it doesn't log in again.
+    const young = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(young.token).toBe(first.token);
+    expect(logins()).toBe(1);
+    m.clock.now += REJECTED_MIN_AGE_MS;
     const renewed = await m.connect.token({
       connection: "zoom",
       principal: alice,
