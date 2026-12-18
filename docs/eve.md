@@ -256,7 +256,7 @@ export default defineDynamic((ctx) => connectorConnections(connect, ctx, { princ
 | `url` (MCP) or `specUrl` (OpenAPI) | `url`, or `spec` (eve fetches the spec itself) |
 | `baseUrl` (OpenAPI: the provider's catalog `proxy.base_url`, the base URL `token()` returns) | `baseUrl`, so eve sends the token to the provider's API, never to a server the spec's `servers` names. An OpenAPI connector without one isn't offered |
 | `description`, else `name` | `description` |
-| `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created or repointed |
+| `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created, repointed, or given a new `identity` or `exactScopes` ([self-serve.md](self-serve.md#the-model)) |
 | `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
 | `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
 | `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |

@@ -49,7 +49,7 @@ export interface ConnectorFields {
   protocol: ConnectorProtocol;
   /** MCP: the server URL. */
   url?: string;
-  /** OpenAPI: where the spec is. open-connect checks it but never fetches it. */
+  /** OpenAPI: where the spec is. open-connect fetches it only to list the operations, with no credential. */
   specUrl?: string;
   /** A catalog provider whose auth the connector reuses (an MCP entry, or an OAuth or API-key provider). */
   provider?: string;
@@ -77,7 +77,7 @@ export interface ConnectorFields {
 /** A connector as storage keeps it. The client secret is ciphertext. */
 export interface ConnectorDefinition extends ConnectorFields {
   /**
-   * A random id, new whenever the connector is created or points somewhere else. Credentials and
+   * A random id, new whenever the connector is created, points somewhere else or changes its identity or exactScopes. Credentials and
    * connect flows record it, so a re-created slug never inherits an old connector's tokens.
    */
   id: string;
@@ -132,7 +132,7 @@ export interface AvailableConnector {
   status: ConnectorStatus;
   /** Whether connectUrl can make a link for this principal (never for an `app` connector). */
   canConnect: boolean;
-  /** The connector's id: new whenever it is re-created or points somewhere else (an eve instanceKey). */
+  /** The connector's id: new whenever it is re-created, points somewhere else or changes its connect rules (an eve instanceKey). */
   id: string;
   ownerScope: ConnectorOwnerScope;
   /** MCP: the server URL the token is for. */
