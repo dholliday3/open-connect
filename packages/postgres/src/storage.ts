@@ -48,7 +48,7 @@ const POLL_MAX_MS = 1_000;
 
 /** Postgres' SQLSTATE for a table that doesn't exist. */
 const UNDEFINED_TABLE = "42P01";
-// PostgreSQL's undefined_column: a connector column a later migration adds (5: private keys) is missing.
+// PostgreSQL's undefined_column: a connector column a later migration adds (5: sealed private keys and secret config) is missing.
 const UNDEFINED_COLUMN = "42703";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -121,7 +121,8 @@ function toRegistration(r: RegistrationRecord): RegistrationRow {
 }
 
 const DEFINITION_COLUMNS = `slug, id, version::text AS version, data::text AS data, ciphertext, key_id,
-  private_key_ciphertext, private_key_key_id, ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
+  private_key_ciphertext, private_key_key_id, secret_config_ciphertext, secret_config_key_id,
+  ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
 
 interface DefinitionRecord {
   slug: string;
@@ -132,17 +133,24 @@ interface DefinitionRecord {
   key_id: string | null;
   private_key_ciphertext: string | null;
   private_key_key_id: string | null;
+  secret_config_ciphertext: string | null;
+  secret_config_key_id: string | null;
   created_at: string;
   updated_at: string;
 }
 
 /** Columns hold what is looked up or sealed; the rest of the connector is one JSON value. */
 function toDefinition(r: DefinitionRecord): ConnectorDefinition {
+  const { secretConfigKeys, ...data } = JSON.parse(r.data) as Omit<
+    ConnectorDefinition,
+    "slug" | "id" | "version" | "clientSecret" | "privateKey" | "secretConfig" | "createdAt" | "updatedAt"
+  >;
+  const sealedConfig =
+    r.secret_config_ciphertext !== null && r.secret_config_key_id !== null
+      ? { ciphertext: r.secret_config_ciphertext, keyId: r.secret_config_key_id }
+      : undefined;
   return {
-    ...(JSON.parse(r.data) as Omit<
-      ConnectorDefinition,
-      "slug" | "id" | "version" | "clientSecret" | "privateKey" | "createdAt" | "updatedAt"
-    >),
+    ...data,
     slug: r.slug,
     id: r.id,
     version: Number(r.version),
@@ -151,6 +159,8 @@ function toDefinition(r: DefinitionRecord): ConnectorDefinition {
     ...(r.private_key_ciphertext !== null && r.private_key_key_id !== null
       ? { privateKey: { ciphertext: r.private_key_ciphertext, keyId: r.private_key_key_id } }
       : {}),
+    // The names of the sealed keys go with the sealed value: a row an older process rewrote has neither.
+    ...(sealedConfig ? { secretConfig: sealedConfig, secretConfigKeys: secretConfigKeys ?? [] } : {}),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -676,7 +686,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
 
     async saveDefinition(row, options = {}) {
       checkSlug(row.slug);
-      const { slug, id, clientSecret, privateKey, createdAt, updatedAt, ...data } = row;
+      const { slug, id, clientSecret, privateKey, secretConfig, createdAt, updatedAt, ...data } = row;
       const { version: _ignored, ...fields } = data as typeof data & { version?: number };
       return connectorWrite<SaveDefinitionResult>(async (client, revision) => {
         const refuse = (refused: "conflict" | "owner_limit") => ({ commit: false, result: { refused } });
@@ -704,13 +714,16 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         await client.query(`UPDATE ${schema}.connector_revision SET revision = $1 WHERE only_row`, [next]);
         await client.query(
           `INSERT INTO ${schema}.connector_definitions (slug, id, version, data, ciphertext, key_id,
-             private_key_ciphertext, private_key_key_id, created_at, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $9, $10, $7, $8)
+             private_key_ciphertext, private_key_key_id, secret_config_ciphertext, secret_config_key_id,
+             created_at, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $9, $10, $11, $12, $7, $8)
            ON CONFLICT (slug) DO UPDATE SET
              id = EXCLUDED.id, version = EXCLUDED.version, data = EXCLUDED.data,
              ciphertext = EXCLUDED.ciphertext, key_id = EXCLUDED.key_id,
              private_key_ciphertext = EXCLUDED.private_key_ciphertext,
              private_key_key_id = EXCLUDED.private_key_key_id,
+             secret_config_ciphertext = EXCLUDED.secret_config_ciphertext,
+             secret_config_key_id = EXCLUDED.secret_config_key_id,
              created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
           [
             slug,
@@ -723,6 +736,8 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
             time(updatedAt),
             privateKey?.ciphertext ?? null,
             privateKey?.keyId ?? null,
+            secretConfig?.ciphertext ?? null,
+            secretConfig?.keyId ?? null,
           ],
         );
         return { commit: true, result: { revision: next } };
@@ -758,7 +773,11 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     async swapDefinitionSecret(slug, from, to, field = "clientSecret") {
       // Column names come from this fixed table, never from the caller.
       const [text, keyId] =
-        field === "privateKey" ? ["private_key_ciphertext", "private_key_key_id"] : ["ciphertext", "key_id"];
+        field === "privateKey"
+          ? ["private_key_ciphertext", "private_key_key_id"]
+          : field === "secretConfig"
+            ? ["secret_config_ciphertext", "secret_config_key_id"]
+            : ["ciphertext", "key_id"];
       return connectorWrite(async (client, revision) => {
         const next = revision + 1;
         const { rows } = await client.query(

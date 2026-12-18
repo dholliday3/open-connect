@@ -430,6 +430,37 @@ export function storageConformance(
       expect(read).not.toHaveProperty("privateKey");
     });
 
+    it("keeps a connector's sealed secret config and its key names, and swaps it on its own", async () => {
+      const dd = connector("dd", {
+        connectionConfig: { siteParameter: "datadoghq.com" },
+        secretConfig: { ciphertext: "sc1.dd", keyId: "k1" },
+        secretConfigKeys: ["applicationKey"],
+      });
+      await s.saveDefinition(dd);
+      expect(await s.getDefinition("dd")).toEqual({ ...dd, version: 1 });
+      const to = { ciphertext: "sc2.dd", keyId: "k2" };
+      // Neither the client secret's nor the private key's swap touches it.
+      expect(await s.swapDefinitionSecret("dd", { ciphertext: "sc1.dd", keyId: "k1" }, to)).toBe(false);
+      expect(
+        await s.swapDefinitionSecret("dd", { ciphertext: "sc1.dd", keyId: "k1" }, to, "privateKey"),
+      ).toBe(false);
+      expect(
+        await s.swapDefinitionSecret("dd", { ciphertext: "sc1.dd", keyId: "k1" }, to, "secretConfig"),
+      ).toBe(true);
+      expect(await s.getDefinition("dd")).toMatchObject({
+        secretConfig: to,
+        secretConfigKeys: ["applicationKey"],
+        clientSecret: { ciphertext: "v1.dd", keyId: "k1" },
+        version: 2,
+      });
+      // A save without it removes the sealed value and the key names with it.
+      const { secretConfig: _sealed, secretConfigKeys: _keys, ...without } = dd;
+      await s.saveDefinition(without);
+      const read = await s.getDefinition("dd");
+      expect(read).not.toHaveProperty("secretConfig");
+      expect(read).not.toHaveProperty("secretConfigKeys");
+    });
+
     it("runs locked work for one credential one at a time, and releases on error", async () => {
       const order: string[] = [];
       const work = (label: string) => async () => {

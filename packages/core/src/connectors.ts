@@ -97,8 +97,15 @@ export interface ConnectorDefinition extends ConnectorFields {
    */
   id: string;
   clientSecret: Sealed | null;
-  /** GitHub App or a signed provider (Google service account, Snowflake key pair): the sealed PEM private key. */
+  /**
+   * GitHub App or a signed provider (Google service account, Snowflake key pair): the sealed PEM
+   * private key, bound to the connector's id and slug.
+   */
   privateKey?: Sealed | null;
+  /** The secret connectionConfig values (`secretConfigKeys`), sealed as one JSON object, bound like the private key. */
+  secretConfig?: Sealed | null;
+  /** Which connectionConfig keys are secrets held in `secretConfig`; their values are never in `connectionConfig`. */
+  secretConfigKeys?: string[];
   createdBy: Principal;
   createdAt: number;
   updatedAt: number;
@@ -115,6 +122,8 @@ export interface ConnectorInfo extends ConnectorFields {
   version: number;
   hasClientSecret: boolean;
   hasPrivateKey: boolean;
+  /** The secret connectionConfig keys that are set. Their values are never returned. */
+  secretConfigKeys?: string[];
   createdBy: Principal;
   createdAt: number;
   updatedAt: number;
@@ -125,7 +134,16 @@ export interface ConnectorInfo extends ConnectorFields {
 
 /** What an admin sends to create or change a connector. */
 export interface ConnectorInput
-  extends Omit<ConnectorFields, "scopes" | "approval" | "dmOnly" | "allowedGroups" | "ownerScope"> {
+  extends Omit<
+    ConnectorFields,
+    "scopes" | "approval" | "dmOnly" | "allowedGroups" | "ownerScope" | "connectionConfig"
+  > {
+  /**
+   * Values for the catalog's `${connectionConfig.*}` templates. A secret key (an API key, a password,
+   * a value sent as a credential header) is sealed and never returned: left out, it keeps the stored
+   * value; `null` removes it.
+   */
+  connectionConfig?: Record<string, string | null>;
   scopes?: string[];
   approval?: ApprovalPolicy;
   /** Default: true when `authMode` is `user`. */
@@ -419,6 +437,8 @@ export function parseConnectorInput(value: unknown): {
   fields: ConnectorFields;
   clientSecret: string | null | undefined;
   privateKey: string | null | undefined;
+  /** connectionConfig keys sent as null: remove a stored secret value. */
+  removedConfig: string[];
 } {
   if (!isRecord(value)) throw bad("A connector must be an object.");
   if (Object.keys(value).some((key) => !INPUT_KEYS.has(key))) {
@@ -557,11 +577,13 @@ export function parseConnectorInput(value: unknown): {
     throw bad("exactScopes must be true or false.");
   }
   let connectionConfig: Record<string, string> | undefined;
+  const removedConfig: string[] = [];
   if (v.connectionConfig !== undefined) {
     const config = v.connectionConfig;
     if (!isRecord(config) || Object.keys(config).length > CONNECTOR_LIMITS.configKeys) {
       throw bad(`connectionConfig must map at most ${CONNECTOR_LIMITS.configKeys} keys to text.`);
     }
+    if (Object.keys(config).length === 0) throw bad("connectionConfig sets no key; leave it out instead.");
     connectionConfig = {};
     for (const [key, item] of Object.entries(config)) {
       if (!CONFIG_KEY.test(key)) {
@@ -569,11 +591,10 @@ export function parseConnectorInput(value: unknown): {
           `connectionConfig keys must be 1 to ${CONNECTOR_LIMITS.configKey} letters, digits, "_" or "-".`,
         );
       }
-      connectionConfig[key] = ascii(item, `connectionConfig.${key}`, CONNECTOR_LIMITS.configValue);
+      if (item === null) removedConfig.push(key);
+      else connectionConfig[key] = ascii(item, `connectionConfig.${key}`, CONNECTOR_LIMITS.configValue);
     }
-    if (Object.keys(connectionConfig).length === 0) {
-      throw bad("connectionConfig sets no key; leave it out instead.");
-    }
+    if (Object.keys(connectionConfig).length === 0) connectionConfig = undefined;
   }
   let privateKey: string | null | undefined;
   if (v.privateKey !== undefined && v.privateKey !== null) {
@@ -644,7 +665,7 @@ export function parseConnectorInput(value: unknown): {
     ...(v.allRepositories === true ? { allRepositories: true } : {}),
     ...(v.slackTeamId !== undefined ? { slackTeamId: v.slackTeamId as string } : {}),
   };
-  return { fields, clientSecret, privateKey };
+  return { fields, clientSecret, privateKey, removedConfig };
 }
 
 /** The connection, tool and grant holders a connector stands for. */
@@ -714,7 +735,7 @@ export function policyFor(def: ConnectorFields, remoteTool: string | undefined):
 
 /** A read of a connector: everything but the secret. */
 export function connectorInfo(def: ConnectorDefinition, problem: string | undefined): ConnectorInfo {
-  const { clientSecret, privateKey, ...rest } = def;
+  const { clientSecret, privateKey, secretConfig: _sealed, ...rest } = def;
   return {
     ...structuredClone(rest),
     hasClientSecret: clientSecret !== null,

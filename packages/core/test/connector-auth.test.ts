@@ -16,10 +16,16 @@ import {
 } from "@open-connect/fake-provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { catalog, type ProviderSpec, type ResolvedProvider } from "../src/catalog.js";
-import { connectionConfigProblem, filledHostProblem } from "../src/connection-config.js";
+import {
+  connectionConfigProblem,
+  filledHostProblem,
+  filledUrlProblem,
+  secretConfigKeys,
+} from "../src/connection-config.js";
 import type { ConnectorInput } from "../src/connectors.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { rotateKeys } from "../src/rotate.js";
+import { fillRecord } from "../src/template.js";
 import { APP_PRINCIPAL } from "../src/types.js";
 import { root, SECRET, type Setup, setup } from "./connector-helpers.js";
 import { alice, key } from "./helpers.js";
@@ -226,34 +232,36 @@ describe("connectionConfig on a connector: refusals", () => {
     expect(refused.message).toMatch(/supports only for google-service-account and snowflake-jwt/);
   });
 
-  it("refuses a secret in connectionConfig, which is stored in the clear, and never repeats it", async () => {
+  it("refuses a secret connectionConfig key the catalog also puts where reads or callers see it", () => {
+    // A credential-named query parameter in the API base: the base goes back in reads and token().
+    const spec = {
+      display_name: "Signed",
+      auth_mode: "API_KEY",
+      proxy: { base_url: "https://api.example.com/v1?signature=${connectionConfig.sig}" },
+    } as ProviderSpec;
+    expect(secretConfigKeys(spec, "signed")).toEqual(new Set(["sig"]));
+    expect(connectionConfigProblem(spec, "signed", { sig: "abc" })).toMatch(
+      /connectionConfig\.sig is a secret \(it goes into proxy\.base_url query parameter signature\), but the catalog also puts it in proxy\.base_url/,
+    );
+  });
+
+  it("refuses null for a connectionConfig key that isn't a secret, and never repeats a value", async () => {
     const s = setup();
-    // The catalog marks acumatica's password secret, and its token request needs it.
-    const needed = await badRequest(
+    const refused = await badRequest(
       s.connect.admin.saveConnector(
         connector({
-          provider: "acumatica",
-          clientId: "id",
-          clientSecret: SECRET,
-          connectionConfig: { instanceUrl: "acme.acumatica.com", username: "agent" },
-        }),
+          provider: "datadog",
+          authMode: "user",
+          connectionConfig: { siteParameter: null, applicationKey: "PLANTED_dd_app_key_0123456789abcdef" },
+        } as unknown as ConnectorInput),
         root,
       ),
     );
-    expect(needed.message).toMatch(
-      /token_params\.password needs connectionConfig\.password, which a connector can't set \(it is a secret/,
+    expect(refused.message).toMatch(
+      /connectionConfig\.siteParameter is null, which removes a stored secret value/,
     );
-    // nyne-ai's apiKey isn't marked secret, but its name says it is a credential.
-    const planted = "PLANTED-config-api-key-0123456789abcdef";
-    const named = await badRequest(
-      s.connect.admin.saveConnector(
-        connector({ provider: "nyne-ai", authMode: "user", connectionConfig: { apiKey: planted } }),
-        root,
-      ),
-    );
-    expect(named.message).toMatch(/connectionConfig\.apiKey can't be set on a connector: it is a secret/);
-    expect(named.message).not.toContain(planted);
-    await expectNoLeak(s, planted);
+    expect(refused.message).not.toContain("PLANTED");
+    expect(await s.storage.listDefinitions()).toEqual([]);
   });
 
   it("takes a catalog enum value wherever it lands, and nothing off the list", () => {
@@ -308,14 +316,69 @@ describe("connectionConfig on a connector: refusals", () => {
     }
   });
 
-  it("refuses a template whose fixed tail holds no domain a value can't join", () => {
-    const spec = {
-      display_name: "Joined",
-      auth_mode: "OAUTH2",
-      token_url: "https://${connectionConfig.x}example/token",
-    } as ProviderSpec;
-    const filled = { ...spec, name: "joined", token_url: "https://evilexample/token" } as ResolvedProvider;
-    expect(filledHostProblem(spec, filled, { x: "evil" })).toMatch(/fixes no domain/);
+  it("treats a fixed tail with no registrable domain as a whole host: only the address rules apply", async () => {
+    // ".com" or "example" can't be a provider's domain: the value names the domain, like a whole host.
+    for (const token_url of [
+      "https://${connectionConfig.x}example/token",
+      "https://${connectionConfig.x}.com/token",
+    ]) {
+      const spec = { display_name: "Joined", auth_mode: "OAUTH2", token_url } as ProviderSpec;
+      const filled = {
+        ...spec,
+        name: "joined",
+        token_url: token_url.replace("${connectionConfig.x}", "attacker"),
+      } as ResolvedProvider;
+      expect(filledHostProblem(spec, filled, { x: "attacker" })).toBeUndefined();
+    }
+    // A registrable suffix is held to: a host off it is refused.
+    const zendesk = catalog.spec("zendesk")!;
+    expect(
+      filledUrlProblem(
+        zendesk,
+        "token_url",
+        zendesk.token_url!,
+        "https://acme.zendesk.com.evil.example/oauth/tokens",
+        { subdomain: "acme" },
+      ),
+    ).toMatch(/must stay on a host ending in "\.zendesk\.com"/);
+  });
+
+  it("takes the suffix from the host, not from a port placeholder after it", () => {
+    const unipile = catalog.spec("unipile")!;
+    const base = unipile.proxy!.base_url!;
+    expect(
+      filledUrlProblem(unipile, "proxy.base_url", base, "https://api1.evil.example:13113", {
+        subdomain: "api1",
+        port: "13113",
+      }),
+    ).toMatch(/must stay on a host ending in "\.unipile\.com"/);
+    expect(
+      filledUrlProblem(unipile, "proxy.base_url", base, "https://api1.unipile.com:13113", {
+        subdomain: "api1",
+        port: "13113",
+      }),
+    ).toBeUndefined();
+    for (const port of ["0", "65536", "80a", "-1", "1.5"]) {
+      expect(connectionConfigProblem(unipile, "unipile", { subdomain: "api1", port })).toMatch(
+        /connectionConfig\.port is a port, so it must be a number from 1 to 65535/,
+      );
+    }
+    expect(connectionConfigProblem(unipile, "unipile", { subdomain: "api1", port: "13113" })).toBeUndefined();
+  });
+
+  it("holds a filled host to the catalog's allowed_hosts", () => {
+    const pipedrive = catalog.spec("pipedrive")!;
+    const template = pipedrive.proxy!.base_url!;
+    expect(
+      filledUrlProblem(pipedrive, "proxy.base_url", template, "https://evil.example.com/api", {
+        api_domain: "https://evil.example.com",
+      }),
+    ).toMatch(/must be on one of the provider's domains \(pipedrive\.com\)/);
+    expect(
+      filledUrlProblem(pipedrive, "proxy.base_url", template, "https://acme.pipedrive.com/api", {
+        api_domain: "https://acme.pipedrive.com",
+      }),
+    ).toBeUndefined();
   });
 
   it("refuses a provider whose token or authorization URL needs a value learned per credential", async () => {
@@ -327,7 +390,9 @@ describe("connectionConfig on a connector: refusals", () => {
           root,
         ),
       );
-      expect(refused.message).toMatch(/needs a value the provider learns per credential/);
+      expect(refused.message).toMatch(
+        /needs (connectionConfig\.\S+|a value), which the provider learns per credential/,
+      );
     }
     // A provider the catalog gives no authorization URL at all (Sentry's is an install link).
     const sentry = await badRequest(
@@ -342,7 +407,9 @@ describe("connectionConfig on a connector: refusals", () => {
         root,
       ),
     );
-    expect(sentry.message).toMatch(/gives this provider no authorization_url/);
+    expect(sentry.message).toMatch(
+      /token_url needs connectionConfig\.installation\.uuid, which the provider learns per credential/,
+    );
     // A parameter that needs one is refused the same way, naming the key.
     const bigcommerce = await badRequest(
       s.connect.admin.saveConnector(
@@ -854,5 +921,652 @@ describe("Slack connectors", () => {
     await s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
     const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
     expect(fake.tokens.get(token.token)).toMatchObject({ kind: "bot" });
+  });
+});
+
+describe("secret connectionConfig values", () => {
+  const APP_KEY = "PLANTED_dd_app_key_0123456789abcdef";
+  const JWT = "PLANTEDjwt.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+
+  function datadog(
+    config: Record<string, string | null> = { siteParameter: "datadoghq.com", applicationKey: APP_KEY },
+  ) {
+    return connector({
+      provider: "datadog",
+      authMode: "user",
+      connectionConfig: config as Record<string, string>,
+    });
+  }
+
+  async function tokenFor(s: Setup) {
+    await s.connect.engine.saveCredentials({
+      connection: "svc",
+      principal: alice,
+      credentials: { apiKey: "4f3c12efb9659a0b5c123b568745dbf9" },
+    });
+    return s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+  }
+
+  it("marks a key secret by the catalog, by its name, or by the credential header or parameter it fills", () => {
+    expect(secretConfigKeys(catalog.spec("datadog")!, "datadog")).toEqual(new Set(["applicationKey"]));
+    expect(secretConfigKeys(catalog.spec("elevio")!, "elevio")).toEqual(new Set(["jwt"]));
+    expect(secretConfigKeys(catalog.spec("acumatica")!, "acumatica")).toEqual(new Set(["password"]));
+    expect(secretConfigKeys(catalog.spec("nyne-ai")!, "nyne-ai")).toEqual(new Set(["apiKey"]));
+    expect(secretConfigKeys(catalog.spec("zendesk")!, "zendesk")).toEqual(new Set());
+    const spec = {
+      display_name: "Mixed",
+      auth_mode: "OAUTH2",
+      token_url: "https://auth.example.com/token",
+      token_params: { api_key: "${connectionConfig.k}", tenant: "${connectionConfig.tenant}" },
+      proxy: {
+        base_url: "https://api.example.com",
+        headers: {
+          "x-session-token": "${connectionConfig.session}",
+          "x-region": "${connectionConfig.region}",
+        },
+      },
+    } as ProviderSpec;
+    expect(secretConfigKeys(spec, "mixed")).toEqual(new Set(["k", "session"]));
+  });
+
+  it("seals Datadog's application key, shows only that it is set, and sends it only at use", async () => {
+    const s = setup();
+    const saved = await s.connect.admin.saveConnector(datadog(), root);
+    expect(saved.connector.connectionConfig).toEqual({ siteParameter: "datadoghq.com" });
+    expect(saved.connector.secretConfigKeys).toEqual(["applicationKey"]);
+    const [row] = await s.storage.listDefinitions();
+    expect(JSON.stringify(row?.connectionConfig)).not.toContain(APP_KEY);
+    expect(row?.secretConfig?.keyId).toBe("k1");
+    expect(JSON.stringify(row)).not.toContain(APP_KEY);
+    const token = await tokenFor(s);
+    expect(token.headers["dd-application-key"]).toBe(APP_KEY);
+    expect(token.baseUrl).toBe("https://api.datadoghq.com/api");
+    await expectNoLeak(s, APP_KEY);
+  });
+
+  it("seals Elevio's JWT, which goes into an authorization header", async () => {
+    const s = setup();
+    const saved = await s.connect.admin.saveConnector(
+      connector({ provider: "elevio", authMode: "user", connectionConfig: { jwt: JWT } }),
+      root,
+    );
+    expect(saved.connector.connectionConfig).toBeUndefined();
+    expect(saved.connector.secretConfigKeys).toEqual(["jwt"]);
+    await s.connect.engine.saveCredentials({
+      connection: "svc",
+      principal: alice,
+      credentials: { apiKey: "4f3c12ef" },
+    });
+    const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+    expect(token.headers.authorization).toBe(`Bearer ${JWT}`);
+    await expectNoLeak(s, JWT);
+  });
+
+  it("seals a password a token request sends (Acumatica) and an API key in a header (Nyne)", async () => {
+    const s = setup();
+    const password = "PLANTED-acumatica-password";
+    const saved = await s.connect.admin.saveConnector(
+      connector({
+        provider: "acumatica",
+        clientId: "id",
+        clientSecret: SECRET,
+        connectionConfig: { instanceUrl: "acme.acumatica.com", username: "agent", password },
+      }),
+      root,
+    );
+    expect(saved.connector.connectionConfig).toEqual({
+      instanceUrl: "acme.acumatica.com",
+      username: "agent",
+    });
+    expect(saved.connector.secretConfigKeys).toEqual(["password"]);
+    const apiKey = "0123456789abcdef0123456789abcdef";
+    const nyne = await s.connect.admin.saveConnector(
+      connector({ slug: "nyne", provider: "nyne-ai", authMode: "user", connectionConfig: { apiKey } }),
+      root,
+    );
+    expect(nyne.connector.secretConfigKeys).toEqual(["apiKey"]);
+    await expectNoLeak(s, password, apiKey, SECRET);
+  });
+
+  it("keeps a secret left out, replaces one sent, and drops them all when the connector moves", async () => {
+    const s = setup();
+    const first = await s.connect.admin.saveConnector(datadog(), root);
+    const kept = await s.connect.admin.saveConnector(datadog({ siteParameter: "datadoghq.com" }), root);
+    expect(kept.connector.id).toBe(first.connector.id);
+    expect(kept.connector.secretConfigKeys).toEqual(["applicationKey"]);
+    expect((await tokenFor(s)).headers["dd-application-key"]).toBe(APP_KEY);
+    // A new secret value doesn't move the connector: like the client secret, it isn't part of the target.
+    const other = "PLANTED_dd_other_app_key_9876543210";
+    const replaced = await s.connect.admin.saveConnector(
+      datadog({ siteParameter: "datadoghq.com", applicationKey: other }),
+      root,
+    );
+    expect(replaced.connector.id).toBe(first.connector.id);
+    expect((await tokenFor(s)).headers["dd-application-key"]).toBe(other);
+    // null removes the stored value (Datadog's header is optional, so the connector still saves).
+    const removed = await s.connect.admin.saveConnector(
+      datadog({ siteParameter: "datadoghq.com", applicationKey: null }),
+      root,
+    );
+    expect(removed.connector.id).toBe(first.connector.id);
+    expect(removed.connector.secretConfigKeys).toBeUndefined();
+    expect((await s.storage.listDefinitions())[0]?.secretConfig).toBeUndefined();
+    expect((await tokenFor(s)).headers["dd-application-key"]).toBeUndefined();
+    // Another site moves it: a stored secret isn't carried to the new target, so it must be sent again.
+    await s.connect.admin.saveConnector(
+      datadog({ siteParameter: "datadoghq.com", applicationKey: other }),
+      root,
+    );
+    const moved = await s.connect.admin.saveConnector(datadog({ siteParameter: "datadoghq.eu" }), root);
+    expect(moved.connector.id).not.toBe(first.connector.id);
+    expect(moved.connector.secretConfigKeys).toBeUndefined();
+    expect((await tokenFor(s)).headers["dd-application-key"]).toBeUndefined();
+    await expectNoLeak(s, APP_KEY, other);
+  });
+
+  it("re-seals secret config on rotate-key, and it still opens", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(datadog(), root);
+    const keys = { current: "k2", keys: { k1: s.keys.keys.k1!, k2: key() } };
+    const result = await rotateKeys({ storage: s.storage, encryptionKeys: keys });
+    expect(result).toMatchObject({ definitions: 1, failed: 0, remaining: 0 });
+    expect((await s.storage.listDefinitions())[0]?.secretConfig?.keyId).toBe("k2");
+    const after = setup({ storage: s.storage, encryptionKeys: keys });
+    expect((await tokenFor(after)).headers["dd-application-key"]).toBe(APP_KEY);
+  });
+
+  it("never opens secret config sealed for another connector id", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(datadog(), root);
+    const [row] = await s.storage.listDefinitions();
+    // As a process from before connector ids were bound would leave it: repointed, sealed value untouched.
+    await s.storage.saveDefinition({ ...row!, id: "repointed" }, { expectedVersion: row!.version });
+    const [listed] = (await s.connect.admin.listConnectors()).connectors;
+    expect(listed).toMatchObject({ active: false });
+    expect(listed?.problem).toMatch(/connectionConfig can't be decrypted/);
+    await expectNoLeak(s, APP_KEY);
+  });
+});
+
+describe("private keys bound to the connector id", () => {
+  const snowflake = (privateKey: string) =>
+    connector({
+      provider: "snowflake-jwt",
+      privateKey,
+      connectionConfig: {
+        subdomain: "myorg-myaccount",
+        accountIdentifier: "myorg-myaccount",
+        userName: "agent",
+      },
+    });
+
+  it("ignores a key sealed for another connector id, which an older process left on a repointed row", async () => {
+    const pair = rsaPem();
+    const s = setup();
+    await s.connect.admin.saveConnector(snowflake(pair.privateKey), root);
+    const [row] = await s.storage.listDefinitions();
+    await s.storage.saveDefinition({ ...row!, id: "repointed" }, { expectedVersion: row!.version });
+    const [listed] = (await s.connect.admin.listConnectors()).connectors;
+    expect(listed).toMatchObject({ active: false });
+    expect(listed?.problem).toMatch(
+      /privateKey can't be decrypted.*Save the connector again with privateKey/,
+    );
+    await expectNoLeak(s, keyLine(pair.privateKey));
+    // Saving it again with the key repairs it.
+    await s.connect.admin.saveConnector(snowflake(pair.privateKey), root);
+    expect((await s.connect.admin.listConnectors()).connectors[0]).toMatchObject({ active: true });
+  });
+
+  it("ignores, then drops, a key left on a connector whose provider takes none", async () => {
+    const s = setup();
+    const input = connector({
+      provider: "zendesk",
+      authMode: "user",
+      clientId: CLIENT_ID,
+      clientSecret: SECRET,
+      connectionConfig: ZENDESK,
+    });
+    await s.connect.admin.saveConnector(input, root);
+    const [row] = await s.storage.listDefinitions();
+    const stale = s.connect.engine.keyring.seal(rsaPem().privateKey, "connector-private-key\0old\0svc");
+    await s.storage.saveDefinition({ ...row!, privateKey: stale }, { expectedVersion: row!.version });
+    expect((await s.connect.admin.listConnectors()).connectors[0]).toMatchObject({ active: true });
+    const { clientSecret: _kept, ...again } = input;
+    await s.connect.admin.saveConnector(again, root);
+    expect((await s.storage.listDefinitions())[0]?.privateKey).toBeUndefined();
+  });
+});
+
+describe("API bases and refresh URLs learned per credential", () => {
+  const SF_AUTHORIZE = "https://login.salesforce.com/services/oauth2/authorize";
+
+  async function oauthConnect(s: Setup, fake: FakeProvider, authorize: string, connection = "svc") {
+    const link = await s.connect.connectUrl({ connection, principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    expect(begun.url.startsWith(`${authorize}?`)).toBe(true);
+    const callback = new URL(await fake.approve(begun.url.replace(authorize, `${fake.url}/authorize`)));
+    await s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+  }
+
+  async function salesforce(instance: string | undefined) {
+    const fake = await provider(instance ? { extraTokenFields: { instance_url: instance } } : {});
+    const s = setup({
+      fetch: router({ "https://login.salesforce.com/services/oauth2/token": `${fake.url}/token` }),
+    });
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "salesforce",
+        authMode: "user",
+        clientId: CLIENT_ID,
+        clientSecret: CLIENT_SECRET,
+      }),
+      root,
+    );
+    await oauthConnect(s, fake, SF_AUTHORIZE);
+    return { s, fake };
+  }
+
+  it("refuses a token whose credential doesn't hold the value its API base is built from", async () => {
+    const { s } = await salesforce(undefined);
+    const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+    expect(refused.code).toBe("reconsent_required");
+    expect(refused.message).toMatch(/doesn't hold instance_url its proxy\.base_url is built from/);
+  });
+
+  it.each([
+    ["off the catalog's allowed_hosts", "https://evil.example.com", /provider's domains \(salesforce\.com/],
+    ["not https", "http://acme.my.salesforce.com", /is the start of a URL, so it must be https/],
+    ["with a user part", "https://x@acme.my.salesforce.com", /is the start of a URL/],
+  ])("refuses a learned API base %s, never repeating it", async (_name, instance, why) => {
+    const { s } = await salesforce(instance);
+    const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(why);
+    expect(refused.message).not.toContain(instance);
+    expect(refused.message).not.toContain("evil");
+  });
+
+  it("refuses a learned API base whose host resolves to an internal address", async () => {
+    const { s } = await salesforce("https://acme.my.salesforce.com");
+    dns.answers.set("acme.my.salesforce.com", "10.0.0.9");
+    const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(/loopback, private or link-local/);
+    expect(refused.message).not.toContain("acme");
+  });
+
+  it("fills Salesforce's API base from the instance_url its token response gave", async () => {
+    const { s, fake } = await salesforce("https://acme.my.salesforce.com");
+    const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+    expect(fake.accessTokens.has(token.token)).toBe(true);
+    expect(token.baseUrl).toBe("https://acme.my.salesforce.com");
+  });
+
+  it("fills a connection in code's API base the same way", async () => {
+    const fake = await provider({ extraTokenFields: { instance_url: "https://acme.my.salesforce.com" } });
+    const s = setup({
+      fetch: router({ "https://login.salesforce.com/services/oauth2/token": `${fake.url}/token` }),
+      connections: { sf: { provider: "salesforce", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } },
+      tools: { "sf.read": { connection: "sf", token: "user", capability: "sf:read" } },
+      grants: { "open-connect:admin": ["user:root"], "sf:read": ["group:support"] },
+    });
+    await oauthConnect(s, fake, SF_AUTHORIZE, "sf");
+    const token = await s.connect.token({ connection: "sf", principal: alice, tool: "sf.read" });
+    expect(token.baseUrl).toBe("https://acme.my.salesforce.com");
+  });
+
+  it("refuses at startup a connection in code whose API base needs a value open-connect never learns", () => {
+    expect(() =>
+      setup({ connections: { mc: { provider: "mailchimp", clientId: "id", clientSecret: "s" } } }),
+    ).toThrow(
+      /proxy\.base_url needs connectionConfig\.dc, which the provider gives outside its token response/,
+    );
+    expect(() =>
+      setup({
+        connections: {
+          mc: { provider: "mailchimp", clientId: "id", clientSecret: "s", connectionConfig: { dc: "us6" } },
+        },
+      }),
+    ).not.toThrow();
+  });
+
+  it("refuses a connector whose API base needs a value open-connect never learns", async () => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        connector({ provider: "mailchimp", authMode: "user", clientId: CLIENT_ID, clientSecret: SECRET }),
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(
+      /needs connectionConfig\.dc, which the provider gives outside its token response/,
+    );
+  });
+
+  it("holds Pipedrive's learned api_domain to the catalog's allowed_hosts", async () => {
+    for (const [domain, ok] of [
+      ["https://acme.pipedrive.com", true],
+      ["https://evil.example.com", false],
+    ] as const) {
+      const fake = await provider({
+        pkce: false,
+        clientAuth: "basic",
+        extraTokenFields: { api_domain: domain },
+      });
+      const s = setup({ fetch: router({ "https://oauth.pipedrive.com/oauth/token": `${fake.url}/token` }) });
+      await s.connect.admin.saveConnector(
+        connector({
+          provider: "pipedrive",
+          authMode: "user",
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+        }),
+        root,
+      );
+      await oauthConnect(s, fake, "https://oauth.pipedrive.com/oauth/authorize");
+      if (ok) {
+        const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+        expect(token.baseUrl).toBe("https://acme.pipedrive.com/api");
+      } else {
+        const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+        expect(refused.message).toMatch(/pipedrive\.com/);
+        expect(refused.message).not.toContain("evil");
+      }
+    }
+  });
+
+  it("falls back to Gong's fixed API base when the token response names none", async () => {
+    for (const [learned, base] of [
+      [undefined, "https://api.gong.io"],
+      ["https://us-1234.api.gong.io", "https://us-1234.api.gong.io"],
+    ] as const) {
+      const fake = await provider({
+        pkce: false,
+        clientAuth: "basic",
+        ...(learned ? { extraTokenFields: { api_base_url_for_customer: learned } } : {}),
+      });
+      const s = setup({
+        fetch: router({ "https://app.gong.io/oauth2/generate-customer-token": `${fake.url}/token` }),
+      });
+      await s.connect.admin.saveConnector(
+        connector({
+          provider: "gong-oauth",
+          authMode: "user",
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+        }),
+        root,
+      );
+      await oauthConnect(s, fake, "https://app.gong.io/oauth2/authorize");
+      expect((await s.connect.token({ connection: "svc", principal: alice, tool: "svc" })).baseUrl).toBe(
+        base,
+      );
+    }
+  });
+
+  describe("Deputy's refresh_url", () => {
+    async function deputy(endpoint: string | undefined) {
+      const fake = await provider({
+        pkce: false,
+        expiresIn: 60,
+        ...(endpoint ? { extraTokenFields: { endpoint } } : {}),
+      });
+      const s = setup({
+        fetch: router({
+          "https://once.deputy.com/my/oauth/access_token": `${fake.url}/token`,
+          "https://acme.au.deputy.com/oauth/access_token": `${fake.url}/token`,
+        }),
+      });
+      await s.connect.admin.saveConnector(
+        connector({ provider: "deputy", authMode: "user", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }),
+        root,
+      );
+      await oauthConnect(s, fake, "https://once.deputy.com/my/oauth/login");
+      return { s, fake };
+    }
+
+    it("refuses a refresh whose credential doesn't hold the endpoint, never falling back to token_url", async () => {
+      const { s, fake } = await deputy(undefined);
+      s.clock.now += 45_000;
+      const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+      expect(refused.code).toBe("reconsent_required");
+      expect(refused.message).toMatch(/doesn't hold endpoint its refresh_url is built from/);
+      expect(fake.calls.refresh_token).toBe(0);
+    });
+
+    it("refuses a refresh to a learned endpoint on an internal address", async () => {
+      const { s, fake } = await deputy("acme.au.deputy.com");
+      dns.answers.set("acme.au.deputy.com", "169.254.169.254");
+      s.clock.now += 45_000;
+      const refused = await refusal(s.connect.token({ connection: "svc", principal: alice, tool: "svc" }));
+      expect(refused.code).toBe("provider_error");
+      expect(refused.message).not.toContain("acme");
+      expect(fake.calls.refresh_token).toBe(0);
+    });
+
+    it("refreshes at the endpoint the token response gave, and fills the API base from it", async () => {
+      const { s, fake } = await deputy("acme.au.deputy.com");
+      const first = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+      expect(first.baseUrl).toBe("https://acme.au.deputy.com/api");
+      s.clock.now += 45_000;
+      const second = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+      expect(fake.calls.refresh_token).toBe(1);
+      expect(second.token).not.toBe(first.token);
+      expect(second.baseUrl).toBe("https://acme.au.deputy.com/api");
+    });
+  });
+});
+
+describe("API bases on a host a value names: DNS at save and load", () => {
+  const splunk = (hostname: string, slug = "svc") =>
+    connector({ slug, provider: "splunk", authMode: "user", connectionConfig: { hostname } });
+
+  it("refuses at save an API base whose host resolves to an internal address", async () => {
+    for (const [host, address] of [
+      ["192.168.0.1.nip.io", "192.168.0.1"],
+      ["metadata.google.internal", "169.254.169.254"],
+    ] as const) {
+      const s = setup();
+      dns.answers.set(host, address);
+      const refused = await badRequest(s.connect.admin.saveConnector(splunk(host), root));
+      expect(refused.message).toMatch(
+        /proxy\.base_url resolves to a loopback, private or link-local address/,
+      );
+      expect(refused.message).toMatch(/callers should still fetch them through their own guard/);
+      expect(refused.message).not.toContain(host);
+      expect(await s.storage.listDefinitions()).toEqual([]);
+    }
+  });
+
+  it("ignores at load a connector whose API base now resolves to an internal address", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(splunk("splunk.acme.example.com"), root);
+    dns.answers.set("splunk.acme.example.com", "127.0.0.1");
+    // Another write moves the revision, so every connector is read and checked again.
+    await s.connect.admin.saveConnector(splunk("splunk2.acme.example.com", "other"), root);
+    const connectors = (await s.connect.admin.listConnectors()).connectors;
+    const svc = connectors.find((c) => c.slug === "svc");
+    expect(svc).toMatchObject({ active: false });
+    expect(svc?.problem).toMatch(/proxy\.base_url resolves to a loopback/);
+    expect(connectors.find((c) => c.slug === "other")).toMatchObject({ active: true });
+    expect(s.errors.some((error) => /Self-serve connector "svc" is ignored/.test(error.message))).toBe(true);
+  });
+});
+
+describe("connector input refusals", () => {
+  const zendesk = (extra: Record<string, unknown>) =>
+    ({
+      ...connector({ provider: "zendesk", authMode: "user", clientId: CLIENT_ID, connectionConfig: ZENDESK }),
+      ...extra,
+    }) as unknown as ConnectorInput;
+
+  it.each([
+    [
+      "more than 16 connectionConfig keys",
+      { connectionConfig: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"])) },
+      /connectionConfig must map at most 16 keys/,
+    ],
+    [
+      "a connectionConfig key with a bad name",
+      { connectionConfig: { "sub domain": "acme" } },
+      /connectionConfig keys must be/,
+    ],
+    ["an empty connectionConfig", { connectionConfig: {} }, /connectionConfig sets no key/],
+    [
+      "a private key that isn't PEM text",
+      { privateKey: "key\u0007" },
+      /privateKey must be a PEM private key/,
+    ],
+    [
+      "a private key that is too long",
+      { privateKey: `-----BEGIN PRIVATE KEY-----\n${"A".repeat(20_000)}\n-----END PRIVATE KEY-----\n` },
+      /privateKey must be a PEM private key of at most/,
+    ],
+    ["an appId that isn't a number", { appId: "abc" }, /appId must be the GitHub App's numeric id/],
+    ["an appId that is a number, not text", { appId: 12 }, /appId must be the GitHub App's numeric id/],
+    ["permissions that aren't a map", { permissions: ["issues"] }, /permissions must map 1 to/],
+    ["permissions with a bad level", { permissions: { issues: "owner" } }, /permissions must map 1 to/],
+    [
+      "allRepositories that isn't true or false",
+      { allRepositories: "yes" },
+      /allRepositories must be true or false/,
+    ],
+  ])("refuses %s", async (_name, extra, why) => {
+    const s = setup();
+    const refused = await badRequest(s.connect.admin.saveConnector(zendesk(extra), root));
+    expect(refused.message).toMatch(why);
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("refuses a value against a pattern the catalog writes that JavaScript can't compile", () => {
+    const spec = {
+      display_name: "Odd",
+      auth_mode: "API_KEY",
+      proxy: { base_url: "https://api.example.com/${connectionConfig.team}" },
+      connection_config: { team: { type: "string", pattern: "(?<=a" } },
+    } as unknown as ProviderSpec;
+    expect(connectionConfigProblem(spec, "odd", { team: "acme" })).toMatch(
+      /can't be checked: the catalog's pattern for it isn't a JavaScript regular expression/,
+    );
+  });
+
+  it("checks the catalog's uuid and email formats", () => {
+    const spec = {
+      display_name: "Formats",
+      auth_mode: "API_KEY",
+      proxy: { base_url: "https://api.example.com/${connectionConfig.tenant}/${connectionConfig.user}" },
+      connection_config: {
+        tenant: { type: "string", format: "uuid" },
+        user: { type: "string", format: "email" },
+      },
+    } as unknown as ProviderSpec;
+    const good = { tenant: "123e4567-e89b-12d3-a456-426614174000", user: "agent.example.com" };
+    expect(connectionConfigProblem(spec, "formats", { ...good, tenant: "not-a-uuid" })).toMatch(
+      /tenant must be a UUID/,
+    );
+    const withEmail = {
+      ...spec,
+      proxy: { base_url: "https://api.example.com/${connectionConfig.tenant}" },
+      token_params: { username: "${connectionConfig.user}" },
+      auth_mode: "OAUTH2",
+      token_url: "https://auth.example.com/token",
+    } as unknown as ProviderSpec;
+    expect(connectionConfigProblem(withEmail, "formats", { ...good, user: "nobody" })).toMatch(
+      /user must be an email address/,
+    );
+    expect(
+      connectionConfigProblem(withEmail, "formats", { ...good, user: "agent@acme.example.com" }),
+    ).toBeUndefined();
+  });
+
+  it("refuses a Snowflake user name with a space", async () => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        connector({
+          provider: "snowflake-jwt",
+          privateKey: rsaPem().privateKey,
+          connectionConfig: {
+            subdomain: "myorg-myaccount",
+            accountIdentifier: "myorg-myaccount",
+            userName: "svc agent",
+          },
+        }),
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(/userName must be a Snowflake user name with no spaces/);
+    expect(refused.message).not.toContain("svc agent");
+  });
+
+  it("gives a connector a new id when its GitHub App or Slack workspace changes", async () => {
+    const s = setup();
+    const github = connector({
+      provider: "github-app",
+      appId: "1",
+      privateKey: rsaPem().privateKey,
+      permissions: { issues: "write" },
+    });
+    const first = await s.connect.admin.saveConnector(github, root);
+    const { privateKey: _key, ...sameApp } = github;
+    expect((await s.connect.admin.saveConnector(sameApp, root)).connector.id).toBe(first.connector.id);
+    // A new app id moves it, and the stored key goes with the old target: it must be sent again.
+    expect(
+      (await badRequest(s.connect.admin.saveConnector({ ...sameApp, appId: "2" }, root))).message,
+    ).toMatch(/needs privateKey/);
+    const moved = await s.connect.admin.saveConnector({ ...github, appId: "2" }, root);
+    expect(moved.connector.id).not.toBe(first.connector.id);
+
+    const slack = connector({
+      slug: "chat",
+      provider: "slack",
+      authMode: "user",
+      clientId: SLACK_CLIENT_ID,
+      clientSecret: SLACK_CLIENT_SECRET,
+      scopes: ["search:read"],
+      slackTeamId: SLACK_TEAM_ID,
+    });
+    const before = await s.connect.admin.saveConnector(slack, root);
+    const after = await s.connect.admin.saveConnector({ ...slack, slackTeamId: "T0OTHERTEAM" }, root);
+    expect(after.connector.id).not.toBe(before.connector.id);
+  });
+
+  it("refuses Slack app configuration tokens and manifest sync for a connector", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "slack",
+        authMode: "user",
+        clientId: SLACK_CLIENT_ID,
+        clientSecret: SLACK_CLIENT_SECRET,
+        scopes: ["search:read"],
+        slackTeamId: SLACK_TEAM_ID,
+      }),
+      root,
+    );
+    await s.connect.listTools(alice);
+    await expect(
+      s.connect.slack.saveConfigToken("svc", {
+        token: "xoxe.xoxp-1-planted",
+        refreshToken: "xoxe-1-planted",
+      }),
+    ).rejects.toThrow(/isn't a connection in code/);
+    await expect(s.connect.slack.syncManifest("svc")).rejects.toThrow(/isn't a connection in code/);
+    expect(await s.storage.listCredentials({})).toEqual([]);
+  });
+
+  it("refuses a catalog parameter that is an object instead of sending [object Object]", () => {
+    expect(() =>
+      fillRecord(
+        { request: { a: 1 } } as unknown as Record<string, string>,
+        {},
+        'Provider "x" field token_params',
+      ),
+    ).toThrow(/token_params\.request is an object; only text, numbers and true\/false can be sent/);
+    expect(fillRecord({ force: false, n: 2 } as unknown as Record<string, string>, {}, "w")).toEqual({
+      force: "false",
+      n: "2",
+    });
   });
 });

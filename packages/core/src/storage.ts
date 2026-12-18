@@ -138,8 +138,8 @@ export interface Storage {
   /** A counter every connector write bumps, so a process can tell cheaply that its copy is stale. */
   definitionsRevision(): Promise<number>;
   /**
-   * Like swapRegistrationSecret, for a connector's client secret, or its private key when `field` is
-   * "privateKey"; bumps the revision when it swaps, and the row's version with it.
+   * Like swapRegistrationSecret, for a connector's client secret, or its private key or sealed secret
+   * connectionConfig when `field` says so; bumps the revision when it swaps, and the row's version with it.
    */
   swapDefinitionSecret(
     slug: string,
@@ -150,7 +150,7 @@ export interface Storage {
 }
 
 /** The sealed fields of a connector row. */
-export type DefinitionSecretField = "clientSecret" | "privateKey";
+export type DefinitionSecretField = "clientSecret" | "privateKey" | "secretConfig";
 
 /** Refuses a connector slug a storage won't keep. Exported for storage adapters. */
 export function checkSlug(slug: string): void {
@@ -310,11 +310,16 @@ export function memoryStorage(): Storage {
         if (owned >= options.ownerLimit) return { refused: "owner_limit" };
       }
       revision += 1;
-      const { privateKey, ...fields } = row;
-      // A row without a private key reads back without the field, as from Postgres.
+      const { privateKey, secretConfig, secretConfigKeys, ...fields } = row;
+      // A row without a private key or secret config reads back without the fields, as from Postgres.
       definitions.set(
         row.slug,
-        clone({ ...fields, ...(privateKey ? { privateKey } : {}), version: revision }),
+        clone({
+          ...fields,
+          ...(privateKey ? { privateKey } : {}),
+          ...(secretConfig ? { secretConfig, secretConfigKeys: secretConfigKeys ?? [] } : {}),
+          version: revision,
+        }),
       );
       return { revision };
     },

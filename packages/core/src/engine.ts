@@ -1,14 +1,20 @@
 import {
   type AuthMode,
   catalog,
+  type DeferredField,
   type FieldSchema,
   type ProviderSpec,
   type ResolvedProvider,
 } from "./catalog.js";
 import {
   connectionConfigProblem,
+  deferredProblem,
   FILLED_URL_FIELDS,
   filledHostProblem,
+  filledUrlProblem,
+  hostFromValues,
+  learnedValueProblem,
+  secretConfigKeys,
   unfilledProblem,
 } from "./connection-config.js";
 import {
@@ -19,6 +25,7 @@ import {
 } from "./connectors.js";
 import {
   connectorAad,
+  connectorConfigAad,
   connectorKeyAad,
   credentialAad,
   Keyring,
@@ -40,7 +47,15 @@ import {
   mcpServerUrl,
   sameUrl,
 } from "./mcp.js";
-import { checkedFetch, hostAllowance, NO_ALLOWANCE, pinnedFetch, unsafeUrl } from "./net.js";
+import {
+  checkedFetch,
+  type HostAllowance,
+  hostAllowance,
+  NO_ALLOWANCE,
+  pinnedFetch,
+  unsafeAddress,
+  unsafeUrl,
+} from "./net.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -364,16 +379,25 @@ export function createEngine(options: OpenConnectOptions) {
         `Connection "${name}": auth mode APP is supported only for provider "github-app", with its catalog auth mode.`,
       );
     }
+    let provider: ResolvedProvider | undefined;
+    try {
+      provider = catalog.get(def.provider, {
+        ...(def.connectionConfig ? { connectionConfig: def.connectionConfig } : {}),
+        ...(def.overrides ? { overrides: def.overrides } : {}),
+      });
+    } catch {
+      // Reported where the connection is used, as before.
+      provider = undefined;
+    }
+    // A URL the catalog builds from a value the provider learns per credential is filled at use; one
+    // built from a value open-connect never learns would only fail at use, so it fails here.
+    const spec = catalog.spec(def.provider);
+    const neverLearned =
+      provider && spec
+        ? deferredProblem({ ...spec, ...def.overrides }, provider, def.connectionConfig ?? {})
+        : undefined;
+    if (neverLearned) throw new OpenConnectError("config_error", `Connection "${name}": ${neverLearned}`);
     if (def.identity !== undefined || def.exactScopes !== undefined) {
-      let provider: ResolvedProvider | undefined;
-      try {
-        provider = catalog.get(def.provider, {
-          ...(def.connectionConfig ? { connectionConfig: def.connectionConfig } : {}),
-          ...(def.overrides ? { overrides: def.overrides } : {}),
-        });
-      } catch {
-        provider = undefined;
-      }
       const shared = Object.values(options.tools ?? {}).some(
         (tool) => tool.connection === name && tool.token !== "user",
       );
@@ -535,7 +559,8 @@ export function createEngine(options: OpenConnectOptions) {
     }
     // Every URL filled from the row: on the host its template fixes, https, and a public address
     // (checked again at every DNS answer when it is fetched, by the guarded fetch).
-    const hostProblem = filledHostProblem(merged, provider, config);
+    const hostProblem =
+      filledHostProblem(merged, provider, config) ?? deferredProblem(merged, provider, config);
     if (hostProblem) throw fail(hostProblem);
     for (const field of FILLED_URL_FIELDS) {
       const value =
@@ -717,13 +742,85 @@ export function createEngine(options: OpenConnectOptions) {
     return openApiOperations(text);
   }
 
-  function loadConnector(def: ConnectorDefinition) {
+  /**
+   * Splits a connector's connectionConfig into the values kept in the clear and the secret ones,
+   * which are sealed and never returned (connection-config.ts, secretConfigKeys).
+   */
+  function splitConfig(fields: ConnectorFields): {
+    clear: Record<string, string>;
+    secret: Record<string, string>;
+  } {
+    const secretKeys = secretKeysFor(fields.provider ?? "mcp-generic");
+    const clear: Record<string, string> = {};
+    const secret: Record<string, string> = {};
+    for (const [key, value] of Object.entries(fields.connectionConfig ?? {})) {
+      if (secretKeys.has(key)) secret[key] = value;
+      else clear[key] = value;
+    }
+    return { clear, secret };
+  }
+
+  /** The connectionConfig keys of a provider that are secrets: sealed, never returned. */
+  function secretKeysFor(providerName: string): Set<string> {
+    const spec = catalog.spec(providerName);
+    return spec ? secretConfigKeys(spec, providerName) : new Set<string>();
+  }
+
+  /** Whether the provider's code reads a private key: GitHub Apps and the signed providers. */
+  function takesPrivateKey(provider: string | undefined): boolean {
+    return provider === "github-app" || (provider !== undefined && isSignedProvider(provider));
+  }
+
+  /** Opens a connector's sealed field, saying which one failed and what to do; never the value. */
+  function openSealed(def: ConnectorDefinition, sealed: Sealed, aad: string, field: string): string {
+    try {
+      return keyring.open(sealed, aad);
+    } catch {
+      throw new OpenConnectError(
+        "config_error",
+        `Connector "${def.slug}": its ${field} can't be decrypted: the key isn't in encryptionKeys, or it was sealed for another version of this connector (another id). Save the connector again with ${field}.`,
+      );
+    }
+  }
+
+  /** A stored connector's secrets, opened: the client secret, its private key and its secret connectionConfig. */
+  function connectorSecrets(def: ConnectorDefinition): {
+    clientSecret: string | undefined;
+    privateKey: string | undefined;
+    config: Record<string, string>;
+  } {
+    // Client secrets sealed before connector ids existed keep their slug-only additional data.
     const clientSecret = def.clientSecret
-      ? keyring.open(def.clientSecret, connectorAad(def.slug))
+      ? openSealed(def, def.clientSecret, connectorAad(def.slug), "clientSecret")
       : undefined;
-    const privateKey = def.privateKey ? keyring.open(def.privateKey, connectorKeyAad(def.slug)) : undefined;
-    checkConnector(def, { clientSecret: clientSecret !== undefined, privateKey });
-    const built = synthesize(def, { clientSecret, privateKey });
+    // A key left by a process that predates private keys, under a provider that takes none, is ignored.
+    const privateKey =
+      def.privateKey && takesPrivateKey(def.provider)
+        ? openSealed(def, def.privateKey, connectorKeyAad(def.id, def.slug), "privateKey")
+        : undefined;
+    const config: Record<string, string> = {};
+    const keys = def.secretConfigKeys ?? [];
+    if (keys.length > 0 && def.secretConfig) {
+      const opened: unknown = JSON.parse(
+        openSealed(def, def.secretConfig, connectorConfigAad(def.id, def.slug), "connectionConfig"),
+      );
+      const values = (opened && typeof opened === "object" ? opened : {}) as Record<string, unknown>;
+      for (const key of keys) {
+        if (typeof values[key] === "string") config[key] = values[key];
+      }
+    }
+    return { clientSecret, privateKey, config };
+  }
+
+  function loadConnector(def: ConnectorDefinition) {
+    const { clientSecret, privateKey, config: secretConfig } = connectorSecrets(def);
+    const connectionConfig = { ...secretConfig, ...def.connectionConfig };
+    const fields: ConnectorFields = {
+      ...def,
+      ...(Object.keys(connectionConfig).length > 0 ? { connectionConfig } : {}),
+    };
+    checkConnector(fields, { clientSecret: clientSecret !== undefined, privateKey });
+    const built = synthesize(fields, { clientSecret, privateKey });
     // Reads the key and identity now, so a connector that can't sign is ignored with the reason.
     if (isSignedProvider(built.connection.provider)) {
       signed.prepare(def.slug, built.connection, `Connector "${def.slug}"`);
@@ -731,7 +828,41 @@ export function createEngine(options: OpenConnectOptions) {
     return built;
   }
 
-  function build(revision: number, rows: ConnectorDefinition[]): DefinitionsState {
+  /** The URL rules for a connection's provider calls: allowHosts for code and org connectors only. */
+  function allowanceFor(connection: string): HostAllowance {
+    if (isStatic(connection)) return allowance;
+    return snapshot.connectors.get(connection)?.def.ownerScope === "org" ? allowance : NO_ALLOWANCE;
+  }
+
+  /**
+   * Why a connector's API base, when its host comes from a connectionConfig value, resolves to an
+   * internal address, or undefined. The base is handed to callers, who fetch it themselves, so it is
+   * checked at save and at every load as well as by the URL rules. A name that doesn't resolve is left
+   * to the caller's fetch: a reload happens only when a connector changes, so a passing DNS failure
+   * mustn't switch one off until then.
+   */
+  async function baseAddressProblem(fields: ConnectorFields): Promise<string | undefined> {
+    const providerName = fields.provider ?? "mcp-generic";
+    const template = catalog.spec(providerName)?.proxy?.base_url;
+    const config = fields.connectionConfig ?? {};
+    if (template === undefined || !hostFromValues(template, config)) return undefined;
+    let base: string | undefined;
+    try {
+      base = catalog.get(providerName, { connectionConfig: config }).proxy?.base_url;
+    } catch {
+      return undefined;
+    }
+    if (base === undefined) return undefined;
+    const why = await unsafeAddress(base, fields.ownerScope === "org" ? allowance : NO_ALLOWANCE);
+    if (why === undefined || why === "didn't resolve") return undefined;
+    return `Connector "${fields.slug}": the provider's proxy.base_url ${why}. Connectors hand out API bases only on public addresses; callers should still fetch them through their own guard.`;
+  }
+
+  function build(
+    revision: number,
+    rows: ConnectorDefinition[],
+    problems: ReadonlyMap<string, string> = new Map(),
+  ): DefinitionsState {
     const connections: Record<string, ConnectionDefinition> = { ...options.connections };
     const tools: Record<string, ToolDefinition> = { ...staticTools };
     const grants: Grants = {};
@@ -741,6 +872,8 @@ export function createEngine(options: OpenConnectOptions) {
     signed.forget((connection) => !isStatic(connection));
     for (const def of rows) {
       try {
+        const addressProblem = problems.get(def.slug);
+        if (addressProblem) throw new OpenConnectError("bad_request", addressProblem);
         const { connection, tool, holders } = loadConnector(def);
         connections[def.slug] = connection;
         tools[def.slug] = tool;
@@ -791,7 +924,17 @@ export function createEngine(options: OpenConnectOptions) {
         return;
       }
       missingReported = false;
-      if (rows) snapshot = build(revision, rows);
+      if (rows) {
+        // API bases on a host a value names are checked against DNS here, before the synchronous build.
+        const problems = new Map<string, string>();
+        await Promise.all(
+          rows.map(async (def) => {
+            const why = await baseAddressProblem(def).catch(() => undefined);
+            if (why) problems.set(def.slug, why);
+          }),
+        );
+        snapshot = build(revision, rows, problems);
+      }
       checkedAt = now();
     })();
     loading = run;
@@ -2032,9 +2175,12 @@ export function createEngine(options: OpenConnectOptions) {
     const { binding, clientSecret } = rowMcp
       ? mcpClient(connection, rowMcp, secret.clientSecret)
       : { binding: undefined, clientSecret: undefined };
+    // A refresh_url built from a learned value is filled from this credential, never swapped for token_url.
     const url = MCP_MODES.has(provider.auth_mode)
       ? binding?.issuer
-      : (provider.refresh_url ?? provider.token_url);
+      : provider.deferred?.refresh_url !== undefined && secret.refreshToken
+        ? await learnedUrl(connection, principal, provider, row, "refresh_url", links)
+        : (provider.refresh_url ?? provider.token_url);
     if (provider.auth_mode === "OAUTH2_CC") return clientCredentials(connection, provider, row);
     // Without a refresh token, use the token until it actually expires.
     if ((!secret.refreshToken || !url) && row.expiresAt !== null && row.expiresAt > now()) return row;
@@ -2187,6 +2333,86 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   /**
+   * Fills a URL field the catalog builds from a value the provider learns per credential (Salesforce's
+   * instance_url as proxy.base_url, Deputy's endpoint in refresh_url), from the connection's config and
+   * what this credential's token response said. The filled URL meets the same rules as one filled from
+   * a connector's config (the template's host suffix, the catalog's allowed_hosts), https on a public
+   * address, checked against DNS too. Refuses with the reason, naming keys and never values; undefined
+   * when the catalog doesn't defer the field.
+   */
+  async function learnedUrl(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+    field: DeferredField,
+    links: boolean,
+  ): Promise<string | undefined> {
+    const template = provider.deferred?.[field];
+    if (template === undefined) return undefined;
+    const spec = catalog.spec(provider.name);
+    const def = definition(connection);
+    const sealed = provider.token_response_metadata?.some((key) => SECRET_METADATA.has(key))
+      ? (openSecret(row).metadata ?? {})
+      : {};
+    const learned: Record<string, string> = {};
+    for (const key of provider.token_response_metadata ?? []) {
+      const value = Object.hasOwn(row.metadata, key) ? row.metadata[key] : sealed[key];
+      if (typeof value === "string" && value !== "") learned[key] = value;
+      else if (typeof value === "number" && Number.isFinite(value)) learned[key] = String(value);
+    }
+    const values = { ...learned, ...def.connectionConfig };
+    const refuse = (why: string) =>
+      new Refusal(
+        "provider_error",
+        `${provider.display_name}: the ${field} this credential's sign-in gave can't be used: ${why} Connect again, or ask an admin to check the connection.`,
+      );
+    // The first alternative whose keys are all there is the one filled (Gong's falls back to a fixed URL).
+    const alternatives = template.split(" || ");
+    const keysOf = (alternative: string) =>
+      [...alternative.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g)].map(([, key]) => key!);
+    const chosen = alternatives.find((alternative) =>
+      keysOf(alternative).every((key) => Object.hasOwn(values, key)),
+    );
+    if (chosen === undefined) {
+      const missing = keysOf(alternatives[0]!).find((key) => !Object.hasOwn(values, key));
+      throw await reconsentRefusal(
+        connection,
+        principal,
+        `The ${provider.display_name} credential doesn't hold ${missing ?? "the value"} its ${field} is built from (credentials stored before open-connect kept it don't).`,
+        links,
+      );
+    }
+    // A value the provider sent meets the rule for where it lands, as a connector's own value would.
+    if (spec) {
+      for (const key of keysOf(chosen)) {
+        if (!Object.hasOwn(learned, key) || Object.hasOwn(def.connectionConfig ?? {}, key)) continue;
+        const why = learnedValueProblem(spec, provider.name, key, learned[key]!);
+        if (why) throw refuse(why);
+      }
+    }
+    let filled: string;
+    try {
+      filled = catalog.fillDeferred(provider, field, values);
+    } catch (error) {
+      // The catalog's messages name fields and patterns, never the value.
+      throw refuse(error instanceof OpenConnectError ? error.message : "it couldn't be filled in.");
+    }
+    if (spec) {
+      const why = filledUrlProblem(spec, field, template, filled, values);
+      if (why) throw refuse(why);
+    }
+    const allow = allowanceFor(connection);
+    const unsafe = unsafeUrl(filled, allow);
+    if (unsafe) throw refuse(`it ${unsafe}.`);
+    if (hostFromValues(template, values)) {
+      const why = await unsafeAddress(filled, allow);
+      if (why !== undefined && why !== "didn't resolve") throw refuse(`it ${why}.`);
+    }
+    return filled;
+  }
+
+  /**
    * Loads (connection, principal)'s credential and refreshes it if it is about to expire.
    * Callers must run the grant and scope checks first; this only fetches.
    */
@@ -2247,11 +2473,15 @@ export function createEngine(options: OpenConnectOptions) {
     }
     const secret = openSecret(row);
     const headers = headersFor(provider, secret, def);
+    // An API base learned per credential is filled from it, or the token is refused: never handed out without one.
+    const baseUrl =
+      provider.proxy?.base_url ??
+      (await learnedUrl(connection, owner, provider, row, "proxy.base_url", links));
     return {
       token: tokenOf(secret, headers),
       ...(row.expiresAt !== null ? { expiresAt: row.expiresAt } : {}),
       headers,
-      ...(provider.proxy?.base_url ? { baseUrl: provider.proxy.base_url } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       metadata: publicMetadata(row.metadata),
       row,
     };
@@ -2293,7 +2523,13 @@ export function createEngine(options: OpenConnectOptions) {
       let revokedAtProvider = false;
       // A row made for another connector id is only deleted: this connector's client and revoke URL
       // may belong to another provider than the one that issued its token.
-      if (provider.revoke_url && rowBelongs(connection, row)) {
+      // A revoke URL built from a learned value is filled from this row; one that can't be is skipped.
+      const revokeUrl =
+        provider.revoke_url ??
+        (rowBelongs(connection, row)
+          ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
+          : undefined);
+      if (revokeUrl && rowBelongs(connection, row)) {
         const secret = openSecret(row);
         const token = secret.refreshToken ?? secret.accessToken;
         if (token) {
@@ -2301,7 +2537,7 @@ export function createEngine(options: OpenConnectOptions) {
             await postTokenEndpoint(
               fetchFor(connection),
               provider,
-              provider.revoke_url,
+              revokeUrl,
               { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
               client(def),
               tokenVars(def),
@@ -2348,6 +2584,11 @@ export function createEngine(options: OpenConnectOptions) {
     report,
     ensureDefinitions,
     checkConnector,
+    splitConfig,
+    secretKeysFor,
+    connectorSecrets,
+    takesPrivateKey,
+    baseAddressProblem,
     probeMcp,
     remoteMcpTools,
     remoteOperations,

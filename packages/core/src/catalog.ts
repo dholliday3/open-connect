@@ -96,12 +96,19 @@ export interface ProviderSpec {
   post_connection_script?: string;
   /** open-connect's own field, set through overrides: an RFC 7009 revocation endpoint. */
   revoke_url?: string;
+  /** The domains the provider's API and sign-in live under; a filled host must be one of them or under one. */
+  allowed_hosts?: string[];
 }
 
 export type ProviderOverrides = Partial<ProviderSpec>;
 
 export interface ResolvedProvider extends ProviderSpec {
   name: string;
+  /**
+   * URL fields left out because they are built from a value the provider learns per credential
+   * (Salesforce's instance_url), with their templates: filled at use from the credential.
+   */
+  deferred?: Partial<Record<DeferredField, string>>;
 }
 
 const URL_FIELDS = [
@@ -112,6 +119,9 @@ const URL_FIELDS = [
   "mcp_server_url",
   "revoke_url",
 ] as const;
+
+/** A URL field catalog.get can leave out until a credential has the values it needs. */
+export type DeferredField = (typeof URL_FIELDS)[number] | "proxy.base_url";
 
 /** The pinned provider catalog, read as data. */
 export const catalog = {
@@ -147,12 +157,15 @@ export const catalog = {
     const where = (field: string) => `Provider "${name}" field ${field}`;
     const resolved: ResolvedProvider = { ...merged, name };
     const learned = learnedKeys(merged);
+    const deferred: Partial<Record<DeferredField, string>> = {};
     for (const field of URL_FIELDS) {
       const value = merged[field];
       if (typeof value !== "string") continue;
-      // A URL built from a value learned per credential can't be filled from config; leave it out.
-      if (needsAutomated(value, learned, connectionConfig)) delete resolved[field];
-      else resolved[field] = fillUrl(value, vars, where(field), check);
+      // A URL built from a value learned per credential can't be filled from config; it waits for one.
+      if (needsLearned(value, learned, connectionConfig)) {
+        delete resolved[field];
+        deferred[field] = value;
+      } else resolved[field] = fillUrl(value, vars, where(field), check);
     }
     if (merged.authorization_params) {
       // Some providers ask for a fresh nonce as `${random}`.
@@ -164,13 +177,47 @@ export const catalog = {
       );
     }
     if (merged.proxy?.base_url) {
-      // An API base learned per credential (Salesforce's instance_url) is left out the same way.
+      // An API base learned per credential (Salesforce's instance_url) waits the same way.
       const { base_url: base, ...rest } = merged.proxy;
-      resolved.proxy = needsAutomated(base, learned, connectionConfig)
-        ? rest
-        : { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
+      if (needsLearned(base, learned, connectionConfig)) {
+        resolved.proxy = rest;
+        deferred["proxy.base_url"] = base;
+      } else resolved.proxy = { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
     }
+    if (Object.keys(deferred).length > 0) resolved.deferred = deferred;
     return resolved;
+  },
+
+  /**
+   * Fills a deferred URL field with the connection's values and those its credential learned. Throws
+   * a config_error naming the missing key (never a value) when one isn't there.
+   */
+  fillDeferred(provider: ResolvedProvider, field: DeferredField, values: Record<string, string>): string {
+    const template = provider.deferred?.[field];
+    if (template === undefined) {
+      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no deferred ${field}.`);
+    }
+    const connectionConfig: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(values)) {
+      connectionConfig[key] = value;
+      // A learned key can be a path in the token response (Teamwork's installation.apiEndPoint).
+      const parts = key.split(".");
+      if (parts.length > 1) {
+        let node = connectionConfig;
+        for (const part of parts.slice(0, -1)) {
+          const next = Object.hasOwn(node, part) ? node[part] : undefined;
+          if (!next || typeof next !== "object") node[part] = {};
+          node = node[part] as Record<string, unknown>;
+        }
+        node[parts.at(-1)!] = value;
+      }
+    }
+    return fillUrl(
+      template,
+      { connectionConfig },
+      `Provider "${provider.name}" field ${field}`,
+      checkAgainstSchema(provider.name, provider.connection_config),
+    );
   },
 
   /** A copy of the provider's catalog entry, templates unfilled; undefined for an unknown name. */
@@ -209,9 +256,19 @@ export function learnedKeys(
   return keys;
 }
 
-function needsAutomated(template: string, learned: Set<string>, given: Record<string, string>): boolean {
-  for (const [, key] of template.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_.]+)\}/g)) {
-    if (key && !Object.hasOwn(given, key) && learned.has(key)) return true;
+/**
+ * Whether a template waits for a value learned per credential: going through its alternatives in
+ * order, the first that could be filled needs a learned key the config doesn't set. Gong's
+ * `${connectionConfig.api_base_url_for_customer} || https://api.gong.io` waits, and falls back at use.
+ */
+function needsLearned(template: string, learned: Set<string>, given: Record<string, string>): boolean {
+  const set = (key: string) => Object.hasOwn(given, key) && given[key] !== "";
+  for (const alternative of template.split(" || ")) {
+    const missing = [...alternative.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g)]
+      .map(([, key]) => key!)
+      .filter((key) => !set(key));
+    if (missing.length === 0) return false;
+    if (missing.every((key) => learned.has(key))) return true;
   }
   return false;
 }

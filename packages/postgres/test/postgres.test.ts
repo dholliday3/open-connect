@@ -216,9 +216,10 @@ describe.skipIf(!url)("postgres", () => {
       definitionsRefreshMs: 0,
     };
     await (await app(schema, p, keys, clock, options)).admin.saveConnector(notes, root);
-    // The database as the previous release left it: connector tables, but no private key columns.
+    // The database as the previous release left it: connector tables, but no sealed-field columns.
     await p.query(
-      `ALTER TABLE "${schema}".connector_definitions DROP COLUMN private_key_ciphertext, DROP COLUMN private_key_key_id;
+      `ALTER TABLE "${schema}".connector_definitions DROP COLUMN private_key_ciphertext, DROP COLUMN private_key_key_id,
+         DROP COLUMN secret_config_ciphertext, DROP COLUMN secret_config_key_id;
        DELETE FROM "${schema}".schema_migrations WHERE version >= 5`,
     );
     const connect = await app(schema, p, keys, clock, options);

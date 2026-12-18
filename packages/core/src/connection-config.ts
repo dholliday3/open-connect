@@ -1,11 +1,17 @@
-import { type FieldSchema, learnedKeys, type ProviderSpec, type ResolvedProvider } from "./catalog.js";
+import {
+  type DeferredField,
+  type FieldSchema,
+  learnedKeys,
+  type ProviderSpec,
+  type ResolvedProvider,
+} from "./catalog.js";
 import { hostOf } from "./net.js";
 
 /**
  * Where a `${connectionConfig.key}` value lands in a catalog template. Each has its own rule, and a
  * key used in several places must pass every one (docs/self-serve.md, "connectionConfig").
  */
-export type ConfigPosition = "url" | "host" | "host-end" | "host-part" | "path" | "query" | "text";
+export type ConfigPosition = "url" | "host" | "host-end" | "host-part" | "port" | "path" | "query" | "text";
 
 /** The catalog URL fields the engine fills, and proxy.base_url. Each must come out https and public. */
 export const FILLED_URL_FIELDS = [
@@ -33,11 +39,15 @@ const TEXT = /^[\x20-\x7E]+$/;
 /** RFC 6335 §6: ports are 0 to 65535; 0 isn't one a server listens on. */
 const PORT_MAX = 65535;
 /**
- * Catalog fields a connector can't hold: connectionConfig is stored in the clear and returned by
- * reads, so a value the catalog marks secret, or one whose name says it is a credential, is refused.
- * Our choice of names, from the catalog's own (a password, an API key, a token).
+ * connectionConfig keys whose names say they are credentials, so they are sealed like the client
+ * secret. Our choice of names, from the catalog's own (a password, an API key, a token, a JWT).
  */
-const SECRET_NAME = /pass(word)?|secret|api_?key|app_?key|private_?key|token$/i;
+const SECRET_NAME = /pass(word)?|secret|api_?key|app_?key|application_?key|private_?key|token$|jwt/i;
+/**
+ * Header and parameter names that carry a credential: a value placed straight into one is sealed.
+ * Our choice, from the catalog's own (authorization, dd-application-key, x-api-key, client-auth-token).
+ */
+const CREDENTIAL_NAME = /auth|secret|passw|signature|jwt|(^|[-_])(key|token)$|(api|access|app)[-_]?key/i;
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 // The same pragmatic check signed.ts uses: one @, no spaces, a dot in the domain.
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -70,6 +80,8 @@ interface Template {
   field: string;
   template: string;
   url: boolean;
+  /** For a parameter or header: its name, which may say the value is a credential. */
+  name?: string;
   /** A key it needs is required: the engine can't use the provider without it. */
   required: boolean;
   /** catalog.get drops this URL when it needs a key learned per credential that isn't set. */
@@ -92,6 +104,7 @@ function templatesOf(spec: ProviderSpec): Template[] {
           field: `${field}.${name}`,
           template: value,
           url: false,
+          name,
           required: true,
           droppable: false,
         });
@@ -105,6 +118,7 @@ function templatesOf(spec: ProviderSpec): Template[] {
         field: `proxy.headers.${name}`,
         template: value,
         url: false,
+        name,
         required: false,
         droppable: false,
       });
@@ -121,6 +135,28 @@ function placeholders(alternative: string): { key: string | undefined; index: nu
   }));
 }
 
+/**
+ * The connectionConfig keys placed straight into a text template, not inside a function such as
+ * `${base64(${connectionConfig.tenant}:…)}`, whose output is another value.
+ */
+function directKeys(text: string): string[] {
+  const out: string[] = [];
+  const open: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "$" && text[i + 1] === "{") {
+      open.push(i);
+      i++;
+    } else if (text[i] === "}" && open.length > 0) {
+      const start = open.pop()!;
+      const inner = text.slice(start + 2, i);
+      if (open.length === 0 && !inner.includes("${") && inner.startsWith(CONFIG_PREFIX)) {
+        out.push(inner.slice(CONFIG_PREFIX.length));
+      }
+    }
+  }
+  return out;
+}
+
 /** Where a placeholder at `index` of a URL template lands, by the text around it. */
 function urlPosition(alternative: string, index: number, end: number): ConfigPosition {
   const prefix = alternative.slice(0, index);
@@ -128,9 +164,11 @@ function urlPosition(alternative: string, index: number, end: number): ConfigPos
   const scheme = prefix.indexOf("://");
   const afterScheme = scheme >= 0 ? prefix.slice(scheme + 3) : prefix;
   if (scheme >= 0 && !/[/?#]/.test(afterScheme)) {
+    // Right after a ":" in the authority: the port (Unipile's `….unipile.com:${connectionConfig.port}`).
+    if (afterScheme.endsWith(":")) return "port";
     const rest = alternative.slice(end);
     // The end of the host (nothing fixed after it but a port or the path): the value names the domain.
-    const endsHost = /^(:\d+)?([/?#]|$)/.test(rest);
+    const endsHost = /^(:(\d+|\$\{[^}]+\}))?([/?#]|$)/.test(rest);
     if (prefix.endsWith("://") && /^([/?#]|$)/.test(rest)) return "host";
     return endsHost ? "host-end" : "host-part";
   }
@@ -139,44 +177,85 @@ function urlPosition(alternative: string, index: number, end: number): ConfigPos
 
 export interface ConfigKey {
   positions: Set<ConfigPosition>;
+  /** The catalog fields it lands in (`token_url`, `proxy.headers.dd-application-key`). */
+  fields: Set<string>;
   schema?: FieldSchema;
+  /** Where it lands as a credential (a header or parameter whose name says so), if anywhere. */
+  credentialUse?: string;
 }
 
 /** Every connectionConfig key the provider's templates (or, for a signed provider, its code) read. */
 export function configKeys(spec: ProviderSpec, provider: string): Map<string, ConfigKey> {
   const keys = new Map<string, ConfigKey>();
-  const add = (key: string, position: ConfigPosition) => {
+  const add = (key: string, position: ConfigPosition, field: string, credentialUse?: string) => {
     const entry = keys.get(key) ?? {
       positions: new Set<ConfigPosition>(),
+      fields: new Set<string>(),
       ...(spec.connection_config && Object.hasOwn(spec.connection_config, key)
         ? { schema: spec.connection_config[key] }
         : {}),
     };
     entry.positions.add(position);
+    entry.fields.add(field);
+    if (credentialUse !== undefined) entry.credentialUse ??= credentialUse;
     keys.set(key, entry);
   };
-  for (const { template, url } of templatesOf(spec)) {
+  for (const { field, template, url, name } of templatesOf(spec)) {
     for (const alternative of template.split(" || ")) {
+      const direct = url ? [] : directKeys(alternative);
       for (const { key, index, length } of placeholders(alternative)) {
-        if (key !== undefined) add(key, url ? urlPosition(alternative, index, index + length) : "text");
+        if (key === undefined) continue;
+        if (!url) {
+          const credential = name !== undefined && CREDENTIAL_NAME.test(name) && direct.includes(key);
+          add(key, "text", field, credential ? field : undefined);
+          continue;
+        }
+        const position = urlPosition(alternative, index, index + length);
+        // A query parameter whose name says it is a credential (Paycor's `?subscription-key=`).
+        const param = /[?&]([^?&#=]+)=$/.exec(alternative.slice(0, index))?.[1];
+        const credential =
+          position === "query" && param !== undefined && CREDENTIAL_NAME.test(param)
+            ? `${field} query parameter ${param}`
+            : undefined;
+        add(key, position, field, credential);
       }
     }
   }
-  for (const key of Object.keys(SIGNED_KEYS[provider] ?? {})) add(key, "text");
+  for (const key of Object.keys(SIGNED_KEYS[provider] ?? {})) add(key, "text", "signing");
   return keys;
 }
+
+/** Why a key is a secret (sealed, never shown), or undefined. */
+function secretReason(spec: ProviderSpec, key: string, rule: ConfigKey | undefined): string | undefined {
+  if (spec.connection_config?.[key]?.secret === true) return "the catalog marks it secret";
+  if (SECRET_NAME.test(key)) return "its name says it is a credential";
+  if (rule?.credentialUse !== undefined) return `it goes into ${rule.credentialUse}`;
+  return undefined;
+}
+
+/**
+ * The connectionConfig keys a connector holds as secrets: sealed with the encryption keyring, never
+ * returned, filled in only at use. A key is one when the catalog marks it secret, its name says it is
+ * a credential, or a template puts it straight into a credential header or parameter.
+ */
+export function secretConfigKeys(spec: ProviderSpec, provider: string): Set<string> {
+  const out = new Set<string>();
+  for (const [key, rule] of configKeys(spec, provider)) {
+    if (secretReason(spec, key, rule) !== undefined) out.add(key);
+  }
+  return out;
+}
+
+/** Fields that only go to the provider's token endpoint or API in a request, never to a read or a browser. */
+const PRIVATE_FIELD = /^(token_params|refresh_params|token_headers|proxy\.headers)\.|^signing$/;
 
 function given(config: Record<string, string>, key: string): boolean {
   return Object.hasOwn(config, key) && config[key] !== "";
 }
 
-/** Why the key can't be set on a connector, or undefined: learned per credential, or a secret. */
+/** Why the key can't be set on a connector, or undefined: the provider learns it per credential. */
 function unsettable(spec: ProviderSpec, key: string): string | undefined {
-  if (learnedKeys(spec).has(key)) return "the provider learns it per credential";
-  if (spec.connection_config?.[key]?.secret === true || SECRET_NAME.test(key)) {
-    return "it is a secret, and connectionConfig is stored in the clear and shown in reads";
-  }
-  return undefined;
+  return learnedKeys(spec).has(key) ? "the provider learns it per credential" : undefined;
 }
 
 /** host[:port] then optional unreserved path segments: the engine's whole-host rule (template.ts). */
@@ -221,6 +300,12 @@ function valueProblem(key: string, value: string, rule: ConfigKey, provider: str
       return `${at} is the start of a URL, so it must be https://, a host name, an optional port, and an optional path of letters, digits, "-", ".", "_" and "~" (no user, query or fragment).`;
     }
   }
+  if (
+    positions.has("port") &&
+    !(/^[0-9]{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= PORT_MAX)
+  ) {
+    return `${at} is a port, so it must be a number from 1 to ${PORT_MAX}.`;
+  }
   if (positions.has("path") && (!SEGMENT.test(value) || value === "." || value === "..")) {
     return `${at} goes into a URL path, so it must be letters, digits, "-", ".", "_" and "~", and not "." or "..".`;
   }
@@ -262,6 +347,12 @@ export function connectionConfigProblem(
   for (const key of Object.keys(config)) {
     const why = unsettable(spec, key);
     if (why) return `connectionConfig.${key} can't be set on a connector: ${why}.`;
+    const rule = keys.get(key)!;
+    const secret = secretReason(spec, key, rule);
+    const shown = [...rule.fields].find((field) => !PRIVATE_FIELD.test(field));
+    if (secret !== undefined && shown !== undefined) {
+      return `connectionConfig.${key} is a secret (${secret}), but the catalog also puts it in ${shown}, which reads, links or callers see, so this provider needs a connection in code.`;
+    }
   }
   for (const [key, value] of Object.entries(config)) {
     const problem = valueProblem(key, value, keys.get(key)!, provider);
@@ -323,13 +414,86 @@ export function unfilledProblem(spec: ProviderSpec): string | undefined {
   return undefined;
 }
 
+/** The template's fixed host suffix a filled host must end with, or undefined when it fixes none. */
+function fixedSuffix(alternative: string): string | undefined {
+  const scheme = alternative.indexOf("://");
+  if (scheme < 0) return undefined;
+  const afterScheme = alternative.slice(scheme + 3);
+  const hostEnd = afterScheme.search(/[/?#]/);
+  const authority = hostEnd < 0 ? afterScheme : afterScheme.slice(0, hostEnd);
+  // A placeholder right after a ":" is the port, not part of the host name.
+  const inHost = placeholders(authority).filter(({ index }) => authority[index - 1] !== ":");
+  const last = inHost.at(-1);
+  if (!last) return undefined;
+  const suffix = authority
+    .slice(last.index + last.length)
+    .replace(/:.*$/, "")
+    .toLowerCase();
+  // The fixed tail must hold a registrable domain, two whole labels after the one the value joins
+  // (".zendesk.com", "-api.centrastage.net"). With fewer (".com", "example") the value names the
+  // domain, as a whole-host value does: the admin is trusted with it, and only the address rules apply.
+  const labels = suffix.split(".").slice(1);
+  return labels.length >= 2 && labels.every((label) => /^[a-z0-9-]+$/.test(label)) ? suffix : undefined;
+}
+
+/** Whether the template's host comes from a value (a placeholder in it, or a value that starts the URL). */
+function hostFromValue(alternative: string): boolean {
+  const scheme = alternative.indexOf("://");
+  if (scheme < 0) return placeholders(alternative).some(({ index }) => index === 0);
+  const afterScheme = alternative.slice(scheme + 3);
+  const hostEnd = afterScheme.search(/[/?#]/);
+  return placeholders(hostEnd < 0 ? afterScheme : afterScheme.slice(0, hostEnd)).length > 0;
+}
+
+/** The alternative fillUrl picks with these values: the first whose placeholders are all set ones. */
+function chosenAlternative(template: string, values: Record<string, string>): string | undefined {
+  return template
+    .split(" || ")
+    .find((alternative) =>
+      placeholders(alternative).every(({ key }) => key !== undefined && given(values, key)),
+    );
+}
+
+/** Whether the URL these values fill the template into takes its host from one of them. */
+export function hostFromValues(template: string, values: Record<string, string>): boolean {
+  const chosen = chosenAlternative(template, values);
+  return chosen !== undefined && hostFromValue(chosen);
+}
+
 /**
- * Why a URL the catalog filled from connectionConfig escapes the host its template fixes, or
- * undefined. For a template such as `https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens`
- * the filled host must end with `.zendesk.com`. A template whose host is all placeholder
- * (`https://${connectionConfig.hostname}/…`, or a URL that starts with one) fixes no host: the admin
- * names it, and only the URL rules (https, a public address) apply.
+ * Why one URL filled from values (the connector's connectionConfig, or what a credential learned)
+ * escapes the host its template fixes, or undefined. For a template such as
+ * `https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens` the filled host must end with
+ * `.zendesk.com`; where the catalog lists the provider's domains (`allowed_hosts`), a host taken from
+ * a value must be one of them or under one. Never repeats a value.
  */
+export function filledUrlProblem(
+  spec: ProviderSpec,
+  field: string,
+  template: string,
+  filled: string,
+  values: Record<string, string>,
+): string | undefined {
+  const chosen = chosenAlternative(template, values);
+  if (chosen === undefined || !hostFromValue(chosen)) return undefined;
+  let host: string;
+  try {
+    host = hostOf(new URL(filled));
+  } catch {
+    return `${field} isn't a valid URL once its values are filled in.`;
+  }
+  const suffix = fixedSuffix(chosen);
+  if (suffix !== undefined && !host.endsWith(suffix)) {
+    return `${field} must stay on a host ending in "${suffix}", as the catalog's template fixes it.`;
+  }
+  const allowed = spec.allowed_hosts ?? [];
+  if (allowed.length > 0 && !allowed.some((domain) => host === domain || host.endsWith(`.${domain}`))) {
+    return `${field} must be on one of the provider's domains (${allowed.join(", ")}), as the catalog lists them.`;
+  }
+  return undefined;
+}
+
+/** filledUrlProblem for every URL field the catalog filled from a connector's connectionConfig. */
 export function filledHostProblem(
   spec: ProviderSpec,
   resolved: ResolvedProvider,
@@ -343,40 +507,68 @@ export function filledHostProblem(
         ? resolved.proxy?.base_url
         : (resolved as unknown as Record<string, unknown>)[field];
     if (typeof template !== "string" || typeof filled !== "string") continue;
-    // The alternative fillUrl chose: the first whose placeholders are all set connectionConfig values.
-    const chosen = template
-      .split(" || ")
-      .find((alternative) =>
-        placeholders(alternative).every(({ key }) => key !== undefined && given(config, key)),
-      );
-    if (chosen === undefined) continue;
-    const scheme = chosen.indexOf("://");
-    if (scheme < 0) continue;
-    const afterScheme = chosen.slice(scheme + 3);
-    const hostEnd = afterScheme.search(/[/?#]/);
-    const hostTemplate = hostEnd < 0 ? afterScheme : afterScheme.slice(0, hostEnd);
-    const inHost = placeholders(hostTemplate);
-    const last = inHost.at(-1);
-    if (!last) continue;
-    const suffix = hostTemplate
-      .slice(last.index + last.length)
-      .replace(/:\d+$/, "")
-      .toLowerCase();
-    if (suffix === "") continue;
-    // The fixed tail must hold a whole domain (".zendesk.com", "-api.centrastage.net"), or a value
-    // could join its first label and make another one ("evil" + "example.com").
-    if (!/\.[a-z0-9-]/.test(suffix)) {
-      return `${field}'s template fixes no domain after its connectionConfig placeholder, so a connector can't fill it.`;
-    }
-    let host: string;
-    try {
-      host = hostOf(new URL(filled));
-    } catch {
-      return `${field} isn't a valid URL once connectionConfig is filled in.`;
-    }
-    if (!host.endsWith(suffix)) {
-      return `${field} must stay on a host ending in "${suffix}", as the catalog's template fixes it.`;
-    }
+    const problem = filledUrlProblem(spec, field, template, filled, config);
+    if (problem) return problem;
   }
   return undefined;
+}
+
+/** The deferred fields a token or a refresh can't do without, filled from the credential at use. */
+const NEEDED_AT_USE: readonly DeferredField[] = ["refresh_url", "proxy.base_url"];
+/** URL fields used before a credential exists, so never fillable from one. */
+const BEFORE_CREDENTIAL: readonly DeferredField[] = [
+  "authorization_url",
+  "token_url",
+  "registration_url",
+  "mcp_server_url",
+];
+
+/**
+ * Why a deferred field the engine needs at use can't ever be filled, or undefined: some alternative
+ * must need only the config's keys and keys the provider returns in its token response, which
+ * open-connect stores with the credential. A key learned any other way (Mailchimp's `dc`, read from a
+ * metadata endpoint after sign-in) never reaches open-connect.
+ */
+export function deferredProblem(
+  spec: ProviderSpec,
+  resolved: ResolvedProvider,
+  config: Record<string, string>,
+): string | undefined {
+  // The sign-in URLs are used before there is a credential to learn from. GitHub Apps' installation
+  // URL is filled by the engine's own code (github-app.ts).
+  for (const field of BEFORE_CREDENTIAL) {
+    const template = resolved.deferred?.[field];
+    if (template === undefined || resolved.name === "github-app") continue;
+    const key = placeholders(template).find(({ key }) => key !== undefined && !given(config, key))?.key;
+    return `the catalog's ${field} needs connectionConfig.${key ?? "(a learned key)"}, which the provider learns per credential, but ${field} is used before there is one, so open-connect can't run this sign-in.`;
+  }
+  const returned = new Set(spec.token_response_metadata ?? []);
+  for (const field of NEEDED_AT_USE) {
+    const template = resolved.deferred?.[field];
+    if (template === undefined) continue;
+    const missing = template
+      .split(" || ")
+      .map((alternative) =>
+        placeholders(alternative).flatMap(({ key }) =>
+          key === undefined || given(config, key) || returned.has(key) ? [] : [key],
+        ),
+      );
+    if (missing.some((keys) => keys.length === 0)) continue;
+    return `the catalog's ${field} needs connectionConfig.${missing[0]![0]}, which the provider gives outside its token response, so open-connect never learns it. A connection in code can set it in connectionConfig.`;
+  }
+  return undefined;
+}
+
+/**
+ * Why a value a credential learned (from the token response) can't go where the catalog puts it, or
+ * undefined: the same rules as for a connector's connectionConfig value there. Never repeats the value.
+ */
+export function learnedValueProblem(
+  spec: ProviderSpec,
+  provider: string,
+  key: string,
+  value: string,
+): string | undefined {
+  const rule = configKeys(spec, provider).get(key);
+  return rule ? valueProblem(key, value, rule, provider) : undefined;
 }

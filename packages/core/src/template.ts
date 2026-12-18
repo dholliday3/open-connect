@@ -140,9 +140,18 @@ export function fillRecord(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(record ?? {})) {
-    // The catalog has a few non-string values (twitch's force_verify: false); they go as text.
-    out[key] =
-      typeof value === "string" ? fillTemplate(value, vars, `${where}.${key}`, check) : String(value);
+    // The catalog has a few non-string values (twitch's force_verify: false); numbers and booleans go
+    // as text. Anything else (an object, a list) has no one text form, so it is refused, not sent as
+    // "[object Object]".
+    const raw: unknown = value;
+    if (typeof raw === "string") out[key] = fillTemplate(raw, vars, `${where}.${key}`, check);
+    else if (typeof raw === "number" || typeof raw === "boolean") out[key] = String(raw);
+    else {
+      throw new OpenConnectError(
+        "config_error",
+        `${where}.${key} is ${raw === null ? "null" : Array.isArray(raw) ? "a list" : typeof raw === "object" ? "an object" : `a ${typeof raw}`}; only text, numbers and true/false can be sent.`,
+      );
+    }
   }
   return out;
 }

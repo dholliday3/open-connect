@@ -1,4 +1,11 @@
-import { connectorAad, connectorKeyAad, credentialAad, Keyring, registrationAad } from "./crypto.js";
+import {
+  connectorAad,
+  connectorConfigAad,
+  connectorKeyAad,
+  credentialAad,
+  Keyring,
+  registrationAad,
+} from "./crypto.js";
 import type { Storage } from "./storage.js";
 import type { EncryptionKeys } from "./types.js";
 
@@ -74,7 +81,8 @@ export async function rotateKeys(options: {
   for (const listed of await storage.listDefinitions()) {
     for (const [field, aad] of [
       ["clientSecret", connectorAad(listed.slug)],
-      ["privateKey", connectorKeyAad(listed.slug)],
+      ["privateKey", connectorKeyAad(listed.id, listed.slug)],
+      ["secretConfig", connectorConfigAad(listed.id, listed.slug)],
     ] as const) {
       const sealed = listed[field];
       if (!sealed || sealed.keyId === keyring.currentId) continue;
@@ -100,6 +108,7 @@ export async function rotateKeys(options: {
   for (const row of await storage.listDefinitions()) {
     if (row.clientSecret && row.clientSecret.keyId !== keyring.currentId) result.remaining += 1;
     if (row.privateKey && row.privateKey.keyId !== keyring.currentId) result.remaining += 1;
+    if (row.secretConfig && row.secretConfig.keyId !== keyring.currentId) result.remaining += 1;
   }
   return result;
 }

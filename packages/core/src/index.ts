@@ -25,6 +25,7 @@ export {
 } from "./connectors.js";
 export {
   connectorAad,
+  connectorConfigAad,
   connectorKeyAad,
   credentialAad,
   Keyring,
