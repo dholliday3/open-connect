@@ -1,5 +1,12 @@
-export type { AuthMode, ProviderOverrides, ProviderSpec, ResolvedProvider } from "./catalog.js";
-export { catalog, SUPPORTED_AUTH_MODES } from "./catalog.js";
+export type {
+  AuthMode,
+  CatalogOptions,
+  CatalogSource,
+  ProviderOverrides,
+  ProviderSpec,
+  ResolvedProvider,
+} from "./catalog.js";
+export { catalog, createCatalog, SUPPORTED_AUTH_MODES } from "./catalog.js";
 export {
   ADMIN_CAPABILITY,
   type ApprovalMode,

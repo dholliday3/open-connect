@@ -54,7 +54,7 @@ describe("catalog", () => {
       catalog.get("linear", { connectionConfig: { tenant: "attacker.example/?" }, overrides: tenantUrl }),
     ).toThrow(/must be a host name/);
     expect(() => catalog.get("posthog", { connectionConfig: { subdomain: "evil.example/x?" } })).toThrow(
-      /must be one of us, us\.i, eu, eu\.i/,
+      /must be one of us, eu\./,
     );
     expect(catalog.get("shopify", { connectionConfig: { subdomain: "acme" } }).token_url).toBe(
       "https://acme.myshopify.com/admin/oauth/access_token",

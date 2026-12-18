@@ -45,7 +45,7 @@ A save that changes where tokens come from or which credentials pass (`protocol`
 
 A connector whose slug is a connection or tool in code is refused at save, and a row with such a slug (written before the code changed, or straight to the table) is ignored at load and reported through `onError`. The connection in code is used. `open-connect:admin` comes only from grants in code: a connector grants `connector:<slug>` and nothing else, so no row can make anyone an admin. Code never grants or requires a `connector:` capability (above), so neither side can reach into the other.
 
-A row the engine can't use (an unknown provider, a URL the rules refuse, a client secret it can't decrypt, a personal connector while they are off) is skipped and reported through `onError` as a `config_error`. The rest keep working; the admin list shows it with `active: false` and `problem`.
+A row the engine can't use (an unknown provider, a URL the rules refuse, a client secret it can't decrypt, a personal connector while they are off) is skipped and reported through `onError` as a `config_error`. The rest keep working; the admin list shows it with `active: false` and `problem`. Each connector read also says which catalog its provider resolved from, `providerSource: "open-connect" | "nango"` (design §10); a connector with no provider has none, and with `catalog.nangoFallback` off a Nango-only provider is refused at save.
 
 ## How changes reach every process
 
@@ -167,7 +167,7 @@ Every list is non-empty and lower case, and at least one rule must be set. Any e
 
 How it is checked: at the OAuth callback, after the code exchange and before anything is stored, open-connect reads `email`, `email_verified` and `hd` from the ID token in the token response, which it got straight from Google's token endpoint over TLS (OpenID Connect Core 3.1.3.7 lets a client skip the signature check then). When `identity` is set, connect asks for the `email` scope as well as `openid` (Google sends `email` and `email_verified` only with it); the consent screen shows it.
 
-**Only Google OAuth providers.** The pinned catalog names no userinfo endpoint for any provider and no OpenID sign-in for Slack or Microsoft, so open-connect has no identity source for anything else. Setting `identity` on another provider is refused (`config_error` at startup for code, `bad_request` at save for a connector) rather than silently skipped. So are:
+**Only Google OAuth providers.** Neither catalog names a userinfo endpoint for any provider and no OpenID sign-in for Slack or Microsoft, so open-connect has no identity source for anything else. Setting `identity` on another provider is refused (`config_error` at startup for code, `bad_request` at save for a connector) rather than silently skipped. So are:
 
 - `identity` on a connection whose token URL isn't exactly Google's `https://oauth2.googleapis.com/token` (an `overrides.token_url`, or the two catalog Google entries that name another endpoint): the ID token is trusted only because it came straight from Google.
 - `matchEmail` without `emailOf`.

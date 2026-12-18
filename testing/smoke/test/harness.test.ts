@@ -55,6 +55,11 @@ async function setUp(quirks: Partial<Quirks> = {}): Promise<{ fake: FakeProvider
 }
 
 describe("smoke harness", () => {
+  it("records which catalog each connection's provider resolved from", async () => {
+    const { smoke } = await setUp();
+    expect(smoke.catalogSources).toEqual({ linear: "open-connect" });
+  });
+
   it("seeds a refresh-token-only credential that token() refreshes, and records the rotation", async () => {
     const { fake, smoke } = await setUp();
     const refreshed = await forceRefresh(smoke, {

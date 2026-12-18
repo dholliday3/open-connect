@@ -1,3 +1,4 @@
+import type { CatalogSource } from "./catalog.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
 import type { ConnectionDefinition, IdentityRule, Principal, ToolDefinition } from "./types.js";
@@ -104,6 +105,8 @@ export interface ConnectorInfo extends ConnectorFields {
   /** False when the engine ignores it; `problem` says why. */
   active: boolean;
   problem?: string;
+  /** Which catalog `provider` resolves from: open-connect's own or Nango's fallback. */
+  providerSource?: CatalogSource;
 }
 
 /** What an admin sends to create or change a connector. */
@@ -598,13 +601,18 @@ export function policyFor(def: ConnectorFields, remoteTool: string | undefined):
 }
 
 /** A read of a connector: everything but the secret. */
-export function connectorInfo(def: ConnectorDefinition, problem: string | undefined): ConnectorInfo {
+export function connectorInfo(
+  def: ConnectorDefinition,
+  problem: string | undefined,
+  providerSource?: CatalogSource,
+): ConnectorInfo {
   const { clientSecret, ...rest } = def;
   return {
     ...structuredClone(rest),
     hasClientSecret: clientSecret !== null,
     active: problem === undefined,
     ...(problem !== undefined ? { problem } : {}),
+    ...(providerSource !== undefined ? { providerSource } : {}),
   };
 }
 

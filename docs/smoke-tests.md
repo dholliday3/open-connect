@@ -38,6 +38,7 @@ OPEN_CONNECT_SMOKE=1 pnpm smoke linear    # one provider (a file-name filter)
 | `OPEN_CONNECT_TEST_DATABASE_URL` | use Postgres storage instead of memory |
 | `OPEN_CONNECT_SMOKE_KEY` | with the database URL: a fixed 32-byte base64 key (`openssl rand -base64 32`). Credentials then persist in schema `open_connect_smoke` |
 | `OPEN_CONNECT_SMOKE_RESEED` | `1` replaces a stored credential with the refresh token from the environment |
+| `OPEN_CONNECT_NANGO_FALLBACK` | `false` runs with Nango's catalog off (design §10). Each run prints which catalog every connection's provider resolved from (`resolved from the open-connect catalog`) |
 
 Per provider, `SMOKE_<PROVIDER>_CLIENT_ID` and `SMOKE_<PROVIDER>_CLIENT_SECRET` are required, plus `SMOKE_<PROVIDER>_REFRESH_TOKEN` unless you run interactive mode or reuse a stored credential. `SMOKE_<PROVIDER>_SCOPES` (space or comma separated) lists the scopes the grant holds; the run makes one tool per scope. The provider names are `GOOGLE`, `LINEAR`, `NOTION`, `SLACK` and `HUBSPOT`.
 

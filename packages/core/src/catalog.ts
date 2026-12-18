@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { getProvider, getProviders } from "@nangohq/providers";
 import { OpenConnectError } from "./errors.js";
-import { EXTRA_PROVIDERS } from "./providers/extra.js";
+import { OWNED_PROVIDERS } from "./providers/catalog/index.js";
 import { fillRecord, fillUrl, type TemplateVars, type ValueCheck } from "./template.js";
 
 export type AuthMode =
@@ -96,8 +96,22 @@ export interface ProviderSpec {
 
 export type ProviderOverrides = Partial<ProviderSpec>;
 
+/** Which catalog a provider's entry came from: open-connect's own, or Nango's optional fallback. */
+export type CatalogSource = "open-connect" | "nango";
+
 export interface ResolvedProvider extends ProviderSpec {
   name: string;
+  source: CatalogSource;
+}
+
+/** Where the engine looks providers up. */
+export interface CatalogOptions {
+  /**
+   * Look up a provider open-connect's own catalog lacks in the @nangohq/providers package. Default
+   * true. That package's repo is under the Elastic License 2.0; set false to use open-connect's
+   * catalog alone.
+   */
+  nangoFallback?: boolean;
 }
 
 const URL_FIELDS = [
@@ -109,78 +123,103 @@ const URL_FIELDS = [
   "revoke_url",
 ] as const;
 
-/** The pinned provider catalog, read as data. */
-export const catalog = {
-  /** Looks up a provider, resolving aliases, applying overrides and filling `${connectionConfig.*}`. */
-  get(
-    name: string,
-    options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
-  ) {
-    const found = lookup(name);
-    if (!found) {
-      throw new OpenConnectError(
-        "config_error",
-        `Unknown provider "${name}". Use a name from @nangohq/providers.`,
-      );
-    }
-    // The package caches provider objects, so work on a copy.
-    const raw = structuredClone(found) as unknown as ProviderSpec;
-    const overrides = Object.fromEntries(
-      Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
-    ) as ProviderOverrides;
-    const merged: ProviderSpec = { ...raw, ...overrides };
-    // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
-    if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
-    if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
-      throw new OpenConnectError(
-        "config_error",
-        `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
-      );
-    }
-    const connectionConfig = options.connectionConfig ?? {};
-    const vars: TemplateVars = { connectionConfig };
-    const check = checkAgainstSchema(name, merged.connection_config);
-    const where = (field: string) => `Provider "${name}" field ${field}`;
-    const resolved: ResolvedProvider = { ...merged, name };
-    for (const field of URL_FIELDS) {
-      const value = merged[field];
-      if (typeof value !== "string") continue;
-      // A URL built from a value learned per credential can't be filled from config; leave it out.
-      if (needsAutomated(value, merged.connection_config, connectionConfig)) delete resolved[field];
-      else resolved[field] = fillUrl(value, vars, where(field), check);
-    }
-    if (merged.authorization_params) {
-      // Some providers ask for a fresh nonce as `${random}`.
-      resolved.authorization_params = fillRecord(
-        merged.authorization_params,
-        { ...vars, random: randomBytes(16).toString("hex") },
-        where("authorization_params"),
-        check,
-      );
-    }
-    if (merged.proxy?.base_url) {
-      resolved.proxy = {
-        ...merged.proxy,
-        base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
-      };
-    }
-    return resolved;
-  },
+/**
+ * The provider catalog, read as data: open-connect's own entries first, then (unless turned off)
+ * Nango's. One provider's entry comes from one catalog; fields are never merged across the two.
+ */
+export function createCatalog(catalogOptions: CatalogOptions = {}) {
+  const fallback = catalogOptions.nangoFallback !== false;
+  return {
+    /** Looks up a provider, resolving aliases, applying overrides and filling `${connectionConfig.*}`. */
+    get(
+      name: string,
+      options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
+    ) {
+      const found = lookup(name, fallback);
+      if (!found) {
+        throw new OpenConnectError(
+          "config_error",
+          !fallback && lookup(name, true)
+            ? `Provider "${name}" is only in Nango's catalog, and catalog.nangoFallback is off. Turn the fallback on, or add an entry for it to open-connect's catalog.`
+            : `Unknown provider "${name}". Use a name from open-connect's catalog${fallback ? " or @nangohq/providers" : ""}.`,
+        );
+      }
+      // The package caches provider objects, so work on a copy.
+      const raw = structuredClone(found.spec) as ProviderSpec;
+      const overrides = Object.fromEntries(
+        Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
+      ) as ProviderOverrides;
+      const merged: ProviderSpec = { ...raw, ...overrides };
+      // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
+      if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
+      if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
+        throw new OpenConnectError(
+          "config_error",
+          `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
+        );
+      }
+      const connectionConfig = options.connectionConfig ?? {};
+      const vars: TemplateVars = { connectionConfig };
+      const check = checkAgainstSchema(name, merged.connection_config);
+      const where = (field: string) => `Provider "${name}" field ${field}`;
+      const resolved: ResolvedProvider = { ...merged, name, source: found.source };
+      for (const field of URL_FIELDS) {
+        const value = merged[field];
+        if (typeof value !== "string") continue;
+        // A URL built from a value learned per credential can't be filled from config; leave it out.
+        if (needsAutomated(value, merged.connection_config, connectionConfig)) delete resolved[field];
+        else resolved[field] = fillUrl(value, vars, where(field), check);
+      }
+      if (merged.authorization_params) {
+        // Some providers ask for a fresh nonce as `${random}`.
+        resolved.authorization_params = fillRecord(
+          merged.authorization_params,
+          { ...vars, random: randomBytes(16).toString("hex") },
+          where("authorization_params"),
+          check,
+        );
+      }
+      if (merged.proxy?.base_url) {
+        resolved.proxy = {
+          ...merged.proxy,
+          base_url: fillUrl(merged.proxy.base_url, vars, where("proxy.base_url"), check),
+        };
+      }
+      return resolved;
+    },
 
-  /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
-  authMode(name: string, overrides: ProviderOverrides = {}): AuthMode | undefined {
-    return overrides.auth_mode ?? (lookup(name) as ProviderSpec | null)?.auth_mode;
-  },
-};
+    /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
+    authMode(name: string, overrides: ProviderOverrides = {}): AuthMode | undefined {
+      return overrides.auth_mode ?? lookup(name, fallback)?.spec.auth_mode;
+    },
 
-function lookup(name: string): object | null {
+    /** Which catalog a provider resolves from; undefined for an unknown name. */
+    source(name: string): CatalogSource | undefined {
+      return lookup(name, fallback)?.source;
+    },
+  };
+}
+
+/** The catalog with Nango's fallback on, for code that has no engine options. */
+export const catalog = createCatalog();
+
+/** A provider's catalog entry before overrides and templates, from the catalog it resolved from. */
+export function catalogEntry(name: string, source: CatalogSource): ProviderSpec | null {
+  const found = lookup(name, source === "nango");
+  return found?.source === source ? found.spec : null;
+}
+
+function lookup(name: string, fallback: boolean): { spec: ProviderSpec; source: CatalogSource } | null {
+  if (Object.hasOwn(OWNED_PROVIDERS, name)) {
+    const owned = OWNED_PROVIDERS[name];
+    if (owned) return { spec: owned.spec, source: "open-connect" };
+  }
+  if (!fallback) return null;
   const all = getProviders() ?? {};
-  const found = Object.hasOwn(all, name)
-    ? getProvider(name)
-    : Object.hasOwn(EXTRA_PROVIDERS, name)
-      ? EXTRA_PROVIDERS[name]
-      : null;
-  return found && typeof found === "object" ? found : null;
+  const found = Object.hasOwn(all, name) ? getProvider(name) : null;
+  return found && typeof found === "object"
+    ? { spec: found as unknown as ProviderSpec, source: "nango" }
+    : null;
 }
 
 function needsAutomated(

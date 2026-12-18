@@ -1,4 +1,10 @@
-import { type AuthMode, catalog, type FieldSchema, type ResolvedProvider } from "./catalog.js";
+import {
+  type AuthMode,
+  createCatalog,
+  type FieldSchema,
+  type ResolvedProvider,
+  catalog as withFallback,
+} from "./catalog.js";
 import {
   type ConnectorDefinition,
   type ConnectorFields,
@@ -305,6 +311,7 @@ function connectRuleProblem(
 }
 
 export function createEngine(options: OpenConnectOptions) {
+  const catalog = createCatalog(options.catalog);
   const keyring = new Keyring(options.encryptionKeys);
   const storage = options.storage;
   const fetchImpl = options.fetch ?? fetch;
@@ -330,6 +337,12 @@ export function createEngine(options: OpenConnectOptions) {
     }
     // JWT and TWO_STEP are signed in code per provider, and APP is GitHub's: any other has no flow to run.
     const mode = catalog.authMode(def.provider, def.overrides);
+    if (catalog.source(def.provider) === undefined && withFallback.source(def.provider) === "nango") {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": provider "${def.provider}" is only in Nango's catalog, and catalog.nangoFallback is off.`,
+      );
+    }
     if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(def.provider)) {
       throw new OpenConnectError(
         "config_error",
@@ -2183,6 +2196,8 @@ export function createEngine(options: OpenConnectOptions) {
     maxUserConnectorsPerOwner,
     /** Every stored connector, active or ignored, as of the last ensureDefinitions. */
     connectors: () => snapshot.connectors,
+    /** Which catalog a provider resolves from (open-connect's own or Nango's fallback). */
+    providerSource: (name: string) => catalog.source(name),
   };
 }
 

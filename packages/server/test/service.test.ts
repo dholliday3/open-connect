@@ -20,6 +20,7 @@ import {
 import { migrate, postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { checkConfig, withCatalogEnv } from "../src/config.ts";
 import {
   callerTable,
   createService,
@@ -51,6 +52,37 @@ describe("service token config", () => {
     expect(() =>
       callerTable({ ci: { token: newToken(), connections: ["linear"] } }, { linear: {} }),
     ).not.toThrow();
+  });
+});
+
+describe("catalog config", () => {
+  const base = { connections: {}, callers: { ci: { token: "x", connections: [], connectors: true } } };
+
+  it("takes nangoFallback from the config or OPEN_CONNECT_NANGO_FALLBACK, and nothing else", () => {
+    expect(() => checkConfig({ ...base, catalog: { nangoFallback: "no" } })).toThrow(/"catalog" must be/);
+    expect(() => checkConfig({ ...base, catalog: { other: true } })).toThrow(/"catalog" must be/);
+    const config = checkConfig({ ...base, catalog: { nangoFallback: true } });
+    expect(withCatalogEnv(config, { OPEN_CONNECT_NANGO_FALLBACK: "false" }).catalog).toEqual({
+      nangoFallback: false,
+    });
+    expect(withCatalogEnv(config, {}).catalog).toEqual({ nangoFallback: true });
+    expect(() => withCatalogEnv(config, { OPEN_CONNECT_NANGO_FALLBACK: "off" })).toThrow(/"true" or "false"/);
+  });
+
+  it("refuses a Nango-only provider at startup when the fallback is off", () => {
+    const options = {
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: "https://oc.example.com",
+      connections: {
+        metabase: { provider: "metabase", connectionConfig: { hostname: "metabase.acme.com" } },
+      },
+      callers: { ci: { token: newToken(), connections: ["metabase"] } },
+    };
+    expect(() => createService({ ...options, catalog: { nangoFallback: false } })).toThrow(
+      /nangoFallback is off/,
+    );
+    expect(() => createService(options)).not.toThrow();
   });
 });
 

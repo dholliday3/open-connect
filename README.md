@@ -83,11 +83,13 @@ Connections, tools and grants live in code. Admins can also add MCP and catalog 
 
 ## Providers
 
+Provider settings come from open-connect's own catalog of about 150 providers, each written from the provider's docs with its sources recorded ([docs/providers.md](docs/providers.md)). For a name it lacks, Nango's `@nangohq/providers` catalog is a fallback, on by default. That package's repo is under the Elastic License 2.0: if you sell a managed service, review it, and turn the fallback off with `catalog: { nangoFallback: false }` (service: `OPEN_CONNECT_NANGO_FALLBACK=false`). See [design.md §10](docs/design.md#10-the-provider-catalogs).
+
 Every row is tested only against `testing/fake-provider`, which follows each provider's docs. None has been run against the real API. See [what to check first](docs/setup.md#not-yet-run-against-real-providers).
 
 | Provider (catalog name) | Auth | What open-connect does | Tested against | Real API |
 |---|---|---|---|---|
-| Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange and refresh from catalog fields; revoke at the provider only with `overrides: { revoke_url }` | fake provider, with a switch per catalog quirk | not run |
+| Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange and refresh from catalog fields; revoke at the provider where the catalog entry has a `revoke_url` or the connection sets `overrides: { revoke_url }` | fake provider, with a switch per catalog quirk | not run |
 | Linear MCP (`linear-mcp`), Notion MCP (`notion-mcp`), any MCP server (`mcp-generic`) | MCP OAuth 2.1 | discovery, dynamic client registration or a client ID metadata document, PKCE S256, `resource` | fake MCP server | not run |
 | Slack (`slack`) | OAuth v2 and the app manifest | manifest from the enabled tools, manifest sync, the admin's bot install, each person's consent, token rotation | fake Slack | not run |
 | GitHub App (`github-app`) | app JWT and installation tokens | installation tokens narrowed to each tool's permissions and the repositories named | fake GitHub | not run |
@@ -98,7 +100,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | Ramp (`ramp`) | OAuth2, client in a Basic header | as OAuth2 | fake provider | not run |
 | PostHog (`posthog`), Metabase (`metabase`) | API key | connect form, pattern check, `baseUrl` with the host filled in | fake provider | not run |
 | ClickHouse Cloud (`clickhouse`) | basic auth | key id and secret as Basic | fake provider | not run |
-| GrowthBook (`growthbook`), Sybill (`sybill`) | API key | specs in `packages/core/src/providers/extra.ts`, since the pinned catalog lacks them | fake provider | not run |
+| GrowthBook (`growthbook`), Sybill (`sybill`) | API key | connect form, `baseUrl` | fake provider | not run |
 | Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
 
 Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, and narrowing a Google user token to one tool's scopes.
