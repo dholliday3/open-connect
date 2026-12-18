@@ -15,11 +15,20 @@ git clone https://github.com/dholliday3/open-connect && cd open-connect
 pnpm install && pnpm build
 ```
 
-Then pack the ones you need into your app (`pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`):
+Then pack all five into `dist-pack/` (gitignored) and copy the ones you need into your app. `pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`:
 
 ```sh
-for p in core postgres; do (cd packages/$p && pnpm pack --pack-destination /path/to/your-app/vendor); done
+pnpm pack:all            # builds, then writes dist-pack/open-connect-{core,client,postgres,server,eve}-0.1.0.tgz
+cp dist-pack/*.tgz /path/to/your-app/vendor/
 ```
+
+With npm, install the tarballs you need in one command, so npm finds `@open-connect/core` 0.1.0 (which the others depend on) among them rather than on the registry:
+
+```sh
+npm install ./vendor/open-connect-core-0.1.0.tgz ./vendor/open-connect-postgres-0.1.0.tgz pg
+```
+
+With pnpm, point the dependencies and an override at the tarballs:
 
 ```jsonc
 // your app's package.json
@@ -32,7 +41,16 @@ for p in core postgres; do (cd packages/$p && pnpm pack --pack-destination /path
 "pnpm": { "overrides": { "@open-connect/core": "file:vendor/open-connect-core-0.1.0.tgz" } }
 ```
 
-Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it pack `postgres` too and add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `pnpm add @open-connect/core @open-connect/postgres pg`.
+Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it install `postgres` too (with pnpm, add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`). `eve` has `eve` as a peer dependency, and eve itself needs Node 24. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `npm install @open-connect/core @open-connect/postgres pg`.
+
+The five tarballs were checked by installing them with npm into an empty project and importing each package (an API-key token from `core`, an `unavailable` refusal from `client`, migrations into a throwaway schema with `postgres`, a caller token from `server`, the principal mapping from `eve`), and running both CLIs' `--help`.
+
+**Publishing** (the maintainer does this; nothing in the repository publishes). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
+
+1. Set the same `version` in all five `packages/*/package.json` (they depend on each other at exactly that version once packed).
+2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`).
+3. `npm login` to an account that can publish to the `@open-connect` scope, then publish in dependency order, `core` first: `for p in core postgres client eve server; do pnpm --filter @open-connect/$p publish --access public; done`. `pnpm publish` rewrites `workspace:*` as `pnpm pack` does.
+4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
 Node 22.18 or later (the workspace's `engines`); CI runs Node 24.
 

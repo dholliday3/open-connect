@@ -1,8 +1,19 @@
 {
   "name": "@open-connect/server",
   "version": "0.1.0",
+  "description": "The open-connect service: connect pages, provider callbacks and the /v1 token API, over Postgres.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dholliday3/open-connect.git",
+    "directory": "packages/server"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "source": "./src/index.ts",
@@ -17,6 +28,9 @@
     "dist",
     "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "start": "node dist/main.js",
     "build:binary": "bun build --compile --target=bun bun/entry.ts --outfile bin/open-connect-server"

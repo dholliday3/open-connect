@@ -1,8 +1,19 @@
 {
   "name": "@open-connect/postgres",
   "version": "0.1.0",
+  "description": "Postgres storage and migrations for open-connect, and the open-connect CLI (migrate, rotate-key).",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dholliday3/open-connect.git",
+    "directory": "packages/postgres"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "source": "./src/index.ts",
@@ -17,6 +28,9 @@
     "dist",
     "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
     "@open-connect/core": "workspace:*"
   },
