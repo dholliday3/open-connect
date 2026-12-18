@@ -122,7 +122,10 @@ export interface OpenConnectOptions {
   allowBearerLinks?: boolean;
   /** Origins a `returnTo` may point at. Defaults to the origin of `baseUrl`. */
   allowedReturnOrigins?: string[];
-  /** Replaces global fetch for calls to providers. */
+  /**
+   * Replaces global fetch for calls to providers. MCP calls go through the guarded fetch's checks first and
+   * then call it with the URL as a string and an init, never a Request.
+   */
   fetch?: typeof fetch;
   /** Clock, for tests. */
   now?: () => Date;

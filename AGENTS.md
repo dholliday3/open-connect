@@ -50,11 +50,11 @@ These apply everywhere, at the strictest level.
 
 - **TypeScript, strict.** No `any` in public types.
 - **`core` stays small.**
-  - Runtime dependencies: Node built-ins, the catalog, and the MCP SDK's client auth.
+  - Runtime dependencies: Node built-ins, the catalog, the MCP SDK's client auth, and undici for the pinned guarded fetch.
   - Routes are Web `Request → Response` handlers, so any framework can mount them.
 - **Errors:** a refusal is a typed `Refusal` with a `code`, a plain `message` that says what to do, and a `connectUrl` when that helps. Unexpected provider errors become `provider_error` with the provider's status, never its secrets.
 - **Comments:** code explains itself. Add a comment only when it's truly needed, and keep it to one line.
-- **Pins:** exact versions for `@nangohq/providers` and the MCP SDK. Commit the lockfile.
+- **Pins:** exact versions for `@nangohq/providers`, the MCP SDK and undici. Commit the lockfile.
 
 ## Tests: high signal only
 

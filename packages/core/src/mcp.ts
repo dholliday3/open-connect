@@ -1,5 +1,3 @@
-import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
 import {
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
@@ -17,7 +15,18 @@ import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-util
 import type { AuthMode, ResolvedProvider } from "./catalog.js";
 import { type Keyring, registrationAad } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
+import {
+  BlockedUrl,
+  checkedFetch,
+  DEV_ALLOWANCE,
+  type HostAllowance,
+  hostOf,
+  isLoopbackHost,
+  NO_ALLOWANCE,
+  pinnedFetch,
+  unsafeUrl,
+} from "./net.js";
+import { ProviderCallError } from "./provider-http.js";
 import type { Storage } from "./storage.js";
 import type { ConnectionDefinition } from "./types.js";
 
@@ -53,44 +62,6 @@ export interface McpServer {
   /** The server sends `iss` on its authorization responses (RFC 9207). */
   issParameter: boolean;
 }
-
-// Loopback: RFC 1122 §3.2.1.3 (127/8) and RFC 4291 §2.5.3 (::1).
-const LOOPBACK = new BlockList();
-LOOPBACK.addSubnet("127.0.0.0", 8, "ipv4");
-LOOPBACK.addAddress("::1", "ipv6");
-// Hosts never called outside dev mode: loopback, unspecified (RFC 1122, RFC 4291 §2.5.2), private (RFC 1918,
-// RFC 4193 fc00::/7), link-local (RFC 3927 169.254/16, RFC 4291 fe80::/10) and CGNAT (RFC 6598 100.64/10).
-// IPv4 rules also match IPv4-mapped IPv6 addresses.
-const INTERNAL = new BlockList();
-for (const [net, bits] of [
-  ["0.0.0.0", 8],
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
-  ["127.0.0.0", 8],
-  ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.168.0.0", 16],
-  // IANA special-purpose (RFC 6890): IETF protocol assignments 192.0.0/24, benchmarking 198.18/15 (RFC 2544),
-  // multicast 224/4 (RFC 5771) and reserved 240/4 (RFC 1112), which includes broadcast 255.255.255.255.
-  ["192.0.0.0", 24],
-  ["198.18.0.0", 15],
-  ["224.0.0.0", 4],
-  ["240.0.0.0", 4],
-] as const)
-  INTERNAL.addSubnet(net, bits, "ipv4");
-// IPv6: unspecified and IPv4-compatible ::/96 (RFC 4291 §2.5.5.1), loopback, IPv4-translated ::ffff:0:0:0/96
-// (RFC 2765), NAT64 64:ff9b::/96 (RFC 6052), 6to4 2002::/16 (RFC 3056), unique local fc00::/7 (RFC 4193),
-// link-local fe80::/10 and site-local fec0::/10 (RFC 3879), multicast ff00::/8 (RFC 4291 §2.7). The embedded
-// forms can reach an IPv4 host the IPv4 rules would refuse, so they're refused outright.
-INTERNAL.addSubnet("::", 96, "ipv6");
-INTERNAL.addAddress("::1", "ipv6");
-INTERNAL.addSubnet("::ffff:0:0:0", 96, "ipv6");
-INTERNAL.addSubnet("64:ff9b::", 96, "ipv6");
-INTERNAL.addSubnet("2002::", 16, "ipv6");
-INTERNAL.addSubnet("fc00::", 7, "ipv6");
-INTERNAL.addSubnet("fe80::", 10, "ipv6");
-INTERNAL.addSubnet("fec0::", 10, "ipv6");
-INTERNAL.addSubnet("ff00::", 8, "ipv6");
 
 const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -133,130 +104,75 @@ export function mcpServerMatches(binding: McpBinding, provider: ResolvedProvider
   return sameUrl(binding.serverUrl, mcpServerUrl(provider));
 }
 
-function hostOf(url: URL): string {
-  return url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-}
-
-function inList(list: BlockList, host: string): boolean {
-  const version = isIP(host);
-  return version !== 0 && list.check(host, version === 4 ? "ipv4" : "ipv6");
-}
-
-function localName(host: string): boolean {
-  return host === "localhost" || host.endsWith(".localhost");
-}
-
-/** Dev mode: the configured MCP server is on loopback, so its authorization server may be local too. */
-function devMode(serverUrl: string): boolean {
-  try {
-    const host = hostOf(new URL(serverUrl));
-    return localName(host) || inList(LOOPBACK, host);
-  } catch {
-    return false;
-  }
-}
-
-/** Why open-connect won't use this URL, or undefined when it may. */
-function unsafeUrl(url: string, dev: boolean): string | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "isn't a valid URL";
-  }
-  const host = hostOf(parsed);
-  const internal = localName(host) || inList(INTERNAL, host);
-  if (dev)
-    return parsed.protocol === "https:" || (parsed.protocol === "http:" && internal)
-      ? undefined
-      : "isn't https";
-  if (parsed.protocol !== "https:") return "isn't https";
-  if (internal) return "is a loopback, private or link-local address";
-  return undefined;
-}
-
-/** Outside dev mode, a host must resolve only to public addresses. Doesn't stop DNS rebinding between this lookup and the connect. */
-async function unsafeAddress(url: string): Promise<string | undefined> {
-  const host = hostOf(new URL(url));
-  if (isIP(host)) return undefined;
-  let addresses: { address: string }[];
-  try {
-    addresses = await lookup(host, { all: true, verbatim: true });
-  } catch {
-    return "didn't resolve";
-  }
-  if (addresses.length === 0) return "didn't resolve";
-  return addresses.some(({ address }) => inList(INTERNAL, address))
-    ? "resolves to a loopback, private or link-local address"
-    : undefined;
-}
+/**
+ * The largest MCP auth response open-connect reads, after decompression. Our choice, not a published limit:
+ * protected-resource and authorization-server metadata, registrations and token responses are JSON of a few
+ * KB, so 1 MiB leaves ample room while a compressed bomb can't fill memory.
+ */
+export const MCP_MAX_BYTES = 1024 * 1024;
 
 /** Discovery, registration and the token calls for MCP connections, through the MCP SDK's client auth. */
 export function createMcp(deps: {
-  fetch: typeof fetch;
+  /** An injected fetch; without one, calls are pinned to the checked address. */
+  fetch: typeof fetch | undefined;
   keyring: Keyring;
   storage: Storage;
   now: () => number;
   callbackUrl: string;
+  /**
+   * Dev mode for a loopback MCP server URL: its authorization server may be local and use http. Set it
+   * only when every MCP server URL comes from code-defined config. A URL supplied at runtime (an admin's
+   * settings, a database row) must never get dev mode, since a stored loopback URL would turn the guard off.
+   */
+  loopbackDevMode: boolean;
 }) {
   const { keyring, storage, callbackUrl } = deps;
 
+  // Without an injected fetch, calls go through the pinned fetch, so the address checked is the address
+  // connected to. An injected fetch (tests, custom transports) gets the same rules with a lookup before each hop.
+  const strictFetch = deps.fetch
+    ? checkedFetch(deps.fetch, NO_ALLOWANCE, true, MCP_MAX_BYTES)
+    : pinnedFetch(NO_ALLOWANCE, MCP_MAX_BYTES);
+  const devFetch = deps.fetch
+    ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
+    : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
+
+  /** Dev mode: allowed by the caller, and the configured MCP server is on loopback. */
+  function devMode(provider: ResolvedProvider): boolean {
+    if (!deps.loopbackDevMode) return false;
+    try {
+      return isLoopbackHost(hostOf(new URL(mcpServerUrl(provider))));
+    } catch {
+      return false;
+    }
+  }
+
+  function allowanceFor(provider: ResolvedProvider): HostAllowance {
+    return devMode(provider) ? DEV_ALLOWANCE : NO_ALLOWANCE;
+  }
+
   /**
-   * Runs SDK calls with the provider timeout, checking every URL the SDK fetches (redirects included)
-   * against the host rules, following only same-origin redirects. A failure keeps only the HTTP status and the OAuth error code.
+   * Runs SDK calls through the guarded fetch: the provider timeout, the host rules on every URL the SDK
+   * fetches, and only same-origin redirects, since a request can carry a code, a verifier, a refresh token
+   * or a client secret. A failure keeps only the HTTP status and the OAuth error code.
    */
   async function call<T>(provider: ResolvedProvider, fn: (fetchFn: typeof fetch) => Promise<T>): Promise<T> {
-    const dev = devMode(mcpServerUrl(provider));
+    const guardedFetch = devMode(provider) ? devFetch : strictFetch;
     let status = 0;
-    const check = async (url: string) => {
-      const why = unsafeUrl(url, dev) ?? (dev ? undefined : await unsafeAddress(url));
-      if (why) {
+    const fetchFn: typeof fetch = async (input, init) => {
+      try {
+        // The SDK asks for manual redirects so it can follow them; the guarded fetch follows them instead.
+        const response = await guardedFetch(input, { ...init, redirect: "follow" });
+        status = response.status;
+        return response;
+      } catch (error) {
+        if (!(error instanceof BlockedUrl)) throw error;
         throw new Refusal(
           "provider_error",
-          `${provider.display_name} sent open-connect to an address it won't call: one that ${why}.`,
+          error.reason.startsWith("redirected")
+            ? `${provider.display_name} ${error.reason}.`
+            : `${provider.display_name} sent open-connect to an address it won't call: one that ${error.reason}.`,
         );
-      }
-    };
-    // Redirects are followed by hand so each hop passes the host rules. Only same-origin hops are followed,
-    // since a request can carry a code, a verifier, a refresh token or a client secret.
-    const fetchFn: typeof fetch = async (input, init) => {
-      const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
-      let request = new Request(input, init);
-      for (let hops = 0; ; hops++) {
-        await check(request.url);
-        const response = await deps.fetch(request.clone(), { redirect: "manual", signal });
-        const location = response.headers.get("location");
-        if (response.status < 300 || response.status > 399 || location === null) {
-          status = response.status;
-          return response;
-        }
-        // The Fetch standard's redirect limit (WHATWG Fetch, HTTP-redirect fetch: "If request's redirect
-        // count is 20, then return a network error").
-        if (hops >= 20)
-          throw new Refusal("provider_error", `${provider.display_name} redirected too many times.`);
-        let next: URL;
-        try {
-          next = new URL(location, request.url);
-        } catch {
-          throw new Refusal(
-            "provider_error",
-            `${provider.display_name} sent a redirect that isn't a valid URL.`,
-          );
-        }
-        if (next.origin !== new URL(request.url).origin) {
-          throw new Refusal(
-            "provider_error",
-            `${provider.display_name} redirected a request to another origin, which open-connect doesn't follow.`,
-          );
-        }
-        await response.body?.cancel();
-        // Method rules from the Fetch standard: 303, and 301/302 after a POST, become a GET without a body.
-        const toGet =
-          (response.status === 303 && request.method !== "GET" && request.method !== "HEAD") ||
-          ((response.status === 301 || response.status === 302) && request.method === "POST");
-        request = toGet
-          ? new Request(next, { method: "GET", headers: request.headers })
-          : new Request(next, request);
       }
     };
     try {
@@ -282,7 +198,7 @@ export function createMcp(deps: {
 
   /** Refuses a URL that fails the host rules; the message names the check, never the URL. */
   function requireSecure(provider: ResolvedProvider, url: string, what: string): void {
-    const why = unsafeUrl(url, devMode(mcpServerUrl(provider)));
+    const why = unsafeUrl(url, allowanceFor(provider));
     if (why) {
       throw refuse(
         provider,

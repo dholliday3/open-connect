@@ -223,7 +223,8 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
   }
-  const mcp = createMcp({ fetch: fetchImpl, keyring, storage, now, callbackUrl });
+  // Every MCP server URL comes from options.connections, config written in code, so dev mode may apply.
+  const mcp = createMcp({ fetch: options.fetch, keyring, storage, now, callbackUrl, loopbackDevMode: true });
   const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
   for (const [name, def] of Object.entries(options.connections)) {
     if (isSignedProvider(def.provider)) signed.prepare(name, def);

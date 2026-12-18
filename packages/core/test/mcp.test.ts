@@ -1,5 +1,5 @@
 import { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "@open-connect/fake-provider";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
 import { rotateKeys } from "../src/rotate.js";
@@ -383,6 +383,19 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect(server.calls.refresh_token).toBe(1);
     expect(second.token).not.toBe(first.token);
     expect(await call(server, second.token)).toBe(200);
+  });
+
+  it("without an injected fetch, discovers and registers through the pinned fetch, not global fetch", async () => {
+    const server = await mcpServer();
+    // Global fetch would resolve the name again after any check, so it must not carry these calls.
+    const globalFetch = vi.spyOn(globalThis, "fetch");
+    try {
+      await begin(setup({ linear: linear(server) }));
+      expect(globalFetch).not.toHaveBeenCalled();
+    } finally {
+      globalFetch.mockRestore();
+    }
+    expect(server.calls.register).toBe(1);
   });
 
   it("uses a client ID metadata document when the server takes one, and registers nothing", async () => {
