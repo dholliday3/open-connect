@@ -132,6 +132,26 @@ export interface AvailableConnector {
   status: ConnectorStatus;
   /** Whether connectUrl can make a link for this principal (never for an `app` connector). */
   canConnect: boolean;
+  /** The connector's id: new whenever it is re-created or points somewhere else (an eve instanceKey). */
+  id: string;
+  ownerScope: ConnectorOwnerScope;
+  /** MCP: the server URL the token is for. */
+  url?: string;
+  /** OpenAPI: where the spec is. */
+  specUrl?: string;
+  /** What the caller enforces: open-connect never runs a tool. */
+  toolFilter?: ToolFilter;
+  approval: ApprovalPolicy;
+  dmOnly: boolean;
+  /** The credential this principal (or, for an `app` connector, the app) holds for it, if any. Never a token. */
+  credential?: {
+    scopes: string[];
+    connectedAt: number;
+    /** When it was last refreshed; null if never. */
+    refreshedAt: number | null;
+    /** When the access token expires; null if it doesn't say. */
+    expiresAt: number | null;
+  };
 }
 
 /** What the caller (the eve bridge, a web UI) must enforce, since open-connect never runs a tool. */

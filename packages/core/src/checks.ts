@@ -423,13 +423,21 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     name: string,
     principal: Principal,
   ): Promise<"connected" | "not_connected" | "reconsent_required"> {
+    return (await credentialState(name, principal)).status;
+  }
+
+  /** credentialStatus, with the row it read (none when it counts as not connected). */
+  async function credentialState(
+    name: string,
+    principal: Principal,
+  ): Promise<{ status: "connected" | "not_connected" | "reconsent_required"; row?: CredentialRow }> {
     const tool = toolNamed(name);
-    if (!tool) return "not_connected";
+    if (!tool) return { status: "not_connected" };
     const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
     // A row made for another connector id is deleted on use, so it counts as none.
-    if (!row || !engine.rowBelongs(tool.connection, row)) return "not_connected";
+    if (!row || !engine.rowBelongs(tool.connection, row)) return { status: "not_connected" };
     const usable = row.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row);
-    return usable ? "connected" : "reconsent_required";
+    return { status: usable ? "connected" : "reconsent_required", row };
   }
 
   /**
@@ -469,6 +477,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     asRefusal,
     holders,
     credentialStatus,
+    credentialState,
     validPrincipal,
     connectUrl,
     connectorAccess,

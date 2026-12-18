@@ -712,6 +712,11 @@ describe("self-serve connectors: in use", () => {
         authMode: "user",
         status: "not_connected",
         canConnect: true,
+        id: expect.any(String),
+        ownerScope: "org",
+        url: server.serverUrl,
+        approval: { default: "always" },
+        dmOnly: true,
       },
     ]);
     expect(await s.connect.listAvailableConnectors(carol)).toEqual([]);
@@ -733,7 +738,12 @@ describe("self-serve connectors: in use", () => {
       .status;
     expect(status).toBe(200);
     expect(await s.connect.listTools(alice)).toEqual(["notes"]);
-    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("connected");
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    expect(available).toMatchObject({
+      status: "connected",
+      credential: { scopes: ["read", "write"], refreshedAt: null, connectedAt: s.clock.now },
+    });
+    expect(JSON.stringify(available)).not.toContain(result.token);
     // carol holds no grant, so she can't use alice's connector even by naming it.
     expect(
       (await refusal(s.connect.token({ connection: "notes", principal: carol, tool: "notes" }))).code,
@@ -745,6 +755,29 @@ describe("self-serve connectors: in use", () => {
       principal: root,
       caller: "web",
     });
+  });
+
+  it("gives a settings page each person's own status and policy, and disconnects one person only", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, {
+        toolFilter: { block: ["delete"] },
+        approval: { default: "once", perTool: { search: "never" } },
+      }),
+      root,
+    );
+    await connectorConnect(s, server, alice);
+    await connectorConnect(s, server, bob);
+    expect((await s.connect.listAvailableConnectors(alice))[0]).toMatchObject({
+      status: "connected",
+      toolFilter: { block: ["delete"] },
+      approval: { default: "once", perTool: { search: "never" } },
+    });
+    expect(await s.connect.connections.revoke("notes", alice)).toMatchObject({ deleted: true });
+    expect((await s.connect.listAvailableConnectors(alice))[0]).toMatchObject({ status: "not_connected" });
+    expect((await s.connect.listAvailableConnectors(alice))[0]!.credential).toBeUndefined();
+    expect((await s.connect.listAvailableConnectors(bob))[0]!.status).toBe("connected");
   });
 
   it("uses an OAuth client registered ahead of time, with its secret, and registers nothing", async () => {

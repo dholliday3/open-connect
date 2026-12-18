@@ -17,7 +17,7 @@ import {
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import type { McpProbe } from "./mcp.js";
+import { type McpProbe, mcpServerUrl } from "./mcp.js";
 import type { RemoteToolInfo, RemoteToolList } from "./remote-tools.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
 import { type Principal, principalKey } from "./types.js";
@@ -380,14 +380,40 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       for (const [slug, loaded] of [...engine.connectors()].sort(([a], [b]) => a.localeCompare(b))) {
         if (loaded.problem !== undefined || !checks.mayUse(keys, slug)) continue;
         const { def } = loaded;
+        const { status, row } = await checks.credentialState(slug, principal);
+        let url: string | undefined;
+        if (def.protocol === "mcp") {
+          try {
+            url = mcpServerUrl(engine.providerFor(slug));
+          } catch {
+            url = undefined;
+          }
+        }
         out.push({
           slug,
           name: def.name,
           ...(def.description !== undefined ? { description: def.description } : {}),
           protocol: def.protocol,
           authMode: def.authMode,
-          status: await checks.credentialStatus(slug, principal),
+          status,
           canConnect: def.authMode === "user" && principal.type !== "app" && engine.hasConnectFlow(slug),
+          id: def.id,
+          ownerScope: def.ownerScope,
+          ...(url !== undefined ? { url } : {}),
+          ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
+          ...(def.toolFilter ? { toolFilter: structuredClone(def.toolFilter) } : {}),
+          approval: structuredClone(def.approval),
+          dmOnly: def.dmOnly,
+          ...(row
+            ? {
+                credential: {
+                  scopes: [...row.scopes],
+                  connectedAt: row.createdAt,
+                  refreshedAt: row.refreshedAt,
+                  expiresAt: row.expiresAt,
+                },
+              }
+            : {}),
         });
       }
       return out;
