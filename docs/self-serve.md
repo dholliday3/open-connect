@@ -127,7 +127,7 @@ await connect.connectorPolicy("notes", alice, "search_notes"); // { approval, dm
 
 `connect.admin.probeMcp(url, { actor, ownerScope?, caller? })` tells an admin filling in a connector what the server's sign-in needs, using the same discovery connect uses (`packages/core/src/mcp.ts`), and stores nothing:
 
-1. An unauthenticated MCP `initialize` POST. A 2xx answer means no auth; a 401's `WWW-Authenticate: Bearer resource_metadata="…"` names the protected-resource metadata (RFC 9728).
+1. An unauthenticated MCP `initialize` POST. A 2xx answer means no auth; a 401's `WWW-Authenticate: Bearer resource_metadata="…"` names the protected-resource metadata (RFC 9728). Connect makes the same request and follows the same hint. RFC 9728 §5 lets the hint name any origin, so open-connect doesn't require the MCP server's: the hinted URL must pass the same rules as every URL discovery fetches (https, a public address or `allowHosts`), and the metadata's `resource` must still cover the MCP server URL.
 2. That metadata, else `/.well-known/oauth-protected-resource` with the server's path inserted, else at the root.
 3. The first authorization server's metadata: RFC 8414 `/.well-known/oauth-authorization-server` and OpenID `/.well-known/openid-configuration`, with the path-insertion rules the MCP SDK applies. Its issuer must match, as at connect.
 

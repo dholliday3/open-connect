@@ -31,6 +31,8 @@ export interface McpQuirks {
   noAuth: boolean;
   /** Serve the protected-resource metadata only at /meta/prm, named by the 401's WWW-Authenticate hint. */
   hintedMetadata: boolean;
+  /** The URL the 401's WWW-Authenticate hint names instead of the server's own metadata URL. */
+  metadataHint?: string;
   /** The tools tools/list returns. */
   tools: Record<string, unknown>[];
   /** Tools per tools/list page. Default: all on one page. */
@@ -373,7 +375,7 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
         if (!q.noAuth && (!held || held.expiresAt < Date.now() || held.resource !== resource())) {
           calls.unauthenticated++;
           return send(response, 401, { error: "invalid_token" }, "application/json", {
-            "www-authenticate": `Bearer resource_metadata="${url}${metadataPath}"`,
+            "www-authenticate": `Bearer resource_metadata="${q.metadataHint ?? `${url}${metadataPath}`}"`,
           });
         }
         if (request.method === "GET") return send(response, 200, { ok: true });

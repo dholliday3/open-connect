@@ -302,6 +302,8 @@ export function createMcp(deps: {
     serverUrl: string,
     hint?: URL,
   ): Promise<OAuthProtectedResourceMetadata> {
+    // RFC 9728 §5 lets the hint name any origin; it must pass the same host rules as every other URL.
+    if (hint) requireSecure(provider, hint.href, "a protected-resource metadata URL");
     let resource: OAuthProtectedResourceMetadata;
     try {
       resource = await call(provider, (fetchFn) =>
@@ -330,11 +332,48 @@ export function createMcp(deps: {
     return resource;
   }
 
+  /**
+   * An unauthenticated MCP initialize POST: its status, and on a 401 the WWW-Authenticate
+   * `resource_metadata` hint (RFC 9728 §5.1), which the MCP auth spec says clients should use. Probe and
+   * connect both start here. Through the guarded fetch; throws a Refusal when the server can't be reached.
+   */
+  async function initialize(
+    provider: ResolvedProvider,
+    url: string,
+  ): Promise<{ status: number; hint?: URL }> {
+    let status = 0;
+    let hint: URL | undefined;
+    await call(provider, async (fetchFn) => {
+      const response = await fetchFn(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "open-connect", version: "probe" },
+          },
+        }),
+      });
+      status = response.status;
+      if (response.status === 401) hint = extractResourceMetadataUrl(response);
+      await response.body?.cancel().catch(() => undefined);
+    }).catch((error: unknown) => {
+      throw refuse(provider, "didn't answer an MCP initialize request.", error);
+    });
+    return { status, ...(hint ? { hint } : {}) };
+  }
+
   /** Protected-resource metadata (RFC 9728) for the MCP server, then its authorization server's metadata. */
   async function discover(provider: ResolvedProvider): Promise<McpServer> {
     const serverUrl = mcpServerUrl(provider);
     requireSecure(provider, serverUrl, "an MCP server URL");
-    const resource = await resourceMetadata(provider, serverUrl);
+    // A server that can't be reached gives no hint; the well-known URLs then say why discovery fails.
+    const { hint } = await initialize(provider, serverUrl).catch(() => ({ hint: undefined }));
+    const resource = await resourceMetadata(provider, serverUrl, hint);
     const authorizationServer = resource.authorization_servers?.[0];
     if (!authorizationServer) throw refuse(provider, "names no authorization server for the MCP server URL.");
     const metadata = await serverMetadata(provider, authorizationServer);
@@ -371,25 +410,7 @@ export function createMcp(deps: {
     };
     let hint: URL | undefined;
     try {
-      await call(provider, async (fetchFn) => {
-        const response = await fetchFn(url, {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: LATEST_PROTOCOL_VERSION,
-              capabilities: {},
-              clientInfo: { name: "open-connect", version: "probe" },
-            },
-          }),
-        });
-        result.status = response.status;
-        if (response.status === 401) hint = extractResourceMetadataUrl(response);
-        await response.body?.cancel().catch(() => undefined);
-      });
+      ({ status: result.status, hint } = await initialize(provider, url));
     } catch (error) {
       result.problem = refuse(provider, "didn't answer an MCP initialize request.", error).message;
       result.suggestion = {
@@ -409,7 +430,6 @@ export function createMcp(deps: {
     }
     result.authRequired = result.status === 401;
     try {
-      // A hint (RFC 9728 §5.1) points at metadata the server chose; it still goes through the guarded fetch.
       const resource = await resourceMetadata(provider, url, hint);
       result.authRequired = true;
       result.resource = resource.resource;

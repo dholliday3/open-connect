@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { MCP_MAX_BYTES } from "../src/mcp.js";
-import { mcpServer, publicFront, root, setup } from "./connector-helpers.js";
+import { connectorConnect, mcpConnector, mcpServer, publicFront, root, setup } from "./connector-helpers.js";
 import { alice } from "./helpers.js";
 
 async function failure(promise: Promise<unknown>): Promise<unknown> {
@@ -196,6 +196,25 @@ describe("admin.probeMcp", () => {
     const s = setup({ allowHosts: ["127.0.0.1"] });
     const result = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
     expect(result.suggestion.kind).toBe("dcr");
+  });
+
+  it("connects a server whose metadata only the WWW-Authenticate hint names, as the probe finds it", async () => {
+    const server = await mcpServer({ hintedMetadata: true });
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    const probe = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
+    expect(probe.suggestion.kind).toBe("dcr");
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await expect(connectorConnect(s, server)).resolves.toBeDefined();
+  });
+
+  it("refuses at connect, and in the probe, a hint to an address the guard refuses", async () => {
+    const server = await mcpServer({ metadataHint: "https://10.0.0.1/meta/prm", hintedMetadata: true });
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    const probe = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
+    expect(probe).toMatchObject({ authRequired: true, suggestion: { kind: "unsupported" } });
+    expect(probe.problem).not.toContain("10.0.0.1");
+    await s.connect.admin.saveConnector(mcpConnector(server), root);
+    await expect(connectorConnect(s, server)).rejects.toMatchObject({ code: "provider_error" });
   });
 
   it("says when a server needs no sign-in", async () => {
