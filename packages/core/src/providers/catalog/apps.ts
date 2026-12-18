@@ -273,6 +273,7 @@ export const APPS: OwnedCatalog = {
       scope_separator: " ",
       default_scopes: ["offline"],
       proxy: { base_url: "https://${connectionConfig.apiHost} || https://api.typeform.com" },
+      allowed_hosts: ["typeform.com", "typeform.eu"],
       connection_config: {
         authHost: {
           type: "string",

@@ -195,6 +195,44 @@ describe.skipIf(!url)("postgres", () => {
     expect((await connect.admin.listConnectors()).connectors.map((c) => c.slug)).toEqual(["notes"]);
   });
 
+  it("uses no stored connector before migration 5 has run, and picks them up once it has", async () => {
+    fake = await startFakeProvider();
+    const schema = await freshSchema();
+    const p = pool(2);
+    const root: Principal = { type: "user", id: "root" };
+    const notes = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    };
+    const errors: Error[] = [];
+    const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
+    const keys = { current: "k1", keys: { k1: key() } };
+    const options = {
+      grants: { read: ["user:alice"], "open-connect:admin": ["user:root"] },
+      onError: (error: Error) => errors.push(error),
+      definitionsRefreshMs: 0,
+    };
+    await (await app(schema, p, keys, clock, options)).admin.saveConnector(notes, root);
+    // The database as the previous release left it: connector tables, but no sealed-field columns.
+    await p.query(
+      `ALTER TABLE "${schema}".connector_definitions DROP COLUMN private_key_ciphertext, DROP COLUMN private_key_key_id,
+         DROP COLUMN secret_config_ciphertext, DROP COLUMN secret_config_key_id;
+       DELETE FROM "${schema}".schema_migrations WHERE version >= 5`,
+    );
+    const connect = await app(schema, p, keys, clock, options);
+    await consent(connect);
+    const request = { connection: "linear", principal: alice, tool: "linear.search", remoteTool: "search" };
+    expect((await connect.token(request)).token).toBeDefined();
+    expect(await connect.listAvailableConnectors(alice)).toEqual([]);
+    expect(errors.map((error) => error.message)).toEqual([expect.stringMatching(/run migrate/i)]);
+    await expect(connect.admin.listConnectors()).rejects.toMatchObject({ code: "unavailable" });
+    await migrate(pool(2), { schema });
+    expect((await connect.admin.listConnectors()).connectors.map((c) => c.slug)).toEqual(["notes"]);
+  });
+
   it("finishes with a one-connection pool, because a lock holds no connection while its work runs", async () => {
     fake = await startFakeProvider({ expiresIn: 60 });
     const schema = await freshSchema();
@@ -853,7 +891,7 @@ describe.skipIf(!url)("postgres", () => {
         process.stdout.write = write;
         delete process.env.OPEN_CONNECT_ENCRYPTION_KEYS;
       }
-      expect(out).toContain("1 connector client secrets");
+      expect(out).toContain("1 connector secrets");
       const resealed = await p.query(`SELECT key_id FROM "${schema}".connector_definitions`);
       expect(resealed.rows.map((r) => r.key_id)).toEqual(["k2"]);
       // A process with only the new key still loads the connector, so the token still comes back.

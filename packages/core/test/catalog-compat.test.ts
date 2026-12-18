@@ -6,7 +6,9 @@ import { OWNED_PROVIDERS } from "../src/providers/catalog/index.js";
 /**
  * An owned entry whose name Nango's catalog also has must not break a connection written against
  * Nango's entry (design §10): same auth mode, the same connection_config keys or more, the same
- * API host and path depth, the same MCP server URL and the same proxy header names. Every
+ * API host and path depth, the same MCP server URL and the same proxy header names; and where Nango
+ * lists the provider's domains (`allowed_hosts`), ours lists them too, so a host filled from a value
+ * is still held to them (self-serve.md, "connectionConfig"). Every
  * intentional difference is listed here with its reason; the same list is in design.md §10.
  */
 const ALLOWED: Record<string, string> = {
@@ -28,7 +30,7 @@ const ALLOWED: Record<string, string> = {
     "Sentry's protected-resource metadata and docs name https://mcp.sentry.dev/mcp as the server; Nango's URL is the bare host.",
 };
 
-type Check = "auth_mode" | "connection_config" | "base_url" | "mcp_server_url" | "headers";
+type Check = "auth_mode" | "connection_config" | "base_url" | "mcp_server_url" | "headers" | "allowed_hosts";
 
 const MCP_MODES = new Set(["MCP_OAUTH2", "MCP_OAUTH2_GENERIC"]);
 
@@ -84,6 +86,9 @@ function differences(ours: ProviderSpec, nango: ProviderSpec): Partial<Record<Ch
     .filter((h) => !(mcp && (h === "accept" || h === "content-type")))
     .filter((h) => !ourHeaders.has(h));
   if (lostHeaders.length > 0) out.headers = `missing ${lostHeaders.join(", ")}`;
+  if ((nango.allowed_hosts ?? []).length > 0 && (ours.allowed_hosts ?? []).length === 0) {
+    out.allowed_hosts = `missing (Nango's: ${nango.allowed_hosts!.join(", ")})`;
+  }
   return out;
 }
 

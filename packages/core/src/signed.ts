@@ -44,7 +44,8 @@ function lifetimeSeconds(provider: ResolvedProvider, max: number): number {
 }
 
 export interface SignedDeps {
-  fetch: typeof fetch;
+  /** The fetch for a provider call on this connection (a connector's is guarded). */
+  fetch: (connection: string) => typeof fetch;
   now: () => number;
   definition: (connection: string) => ConnectionDefinition;
   providerFor: (connection: string) => ResolvedProvider;
@@ -61,8 +62,11 @@ export function createSigned(deps: SignedDeps) {
   const inflight = new Map<string, Promise<Minted>>();
 
   /** Reads the key and the identity once, at startup. Errors never repeat the key. */
-  function prepare(connection: string, def: ConnectionDefinition): void {
-    const where = `Connection "${connection}"`;
+  function prepare(
+    connection: string,
+    def: ConnectionDefinition,
+    where = `Connection "${connection}"`,
+  ): void {
     const key = loadRsaKey(def.privateKey, where);
     const config = def.connectionConfig ?? {};
     if (def.provider === "snowflake-jwt") {
@@ -166,7 +170,7 @@ export function createSigned(deps: SignedDeps) {
     );
     let body: Record<string, unknown>;
     try {
-      body = await postTokenEndpoint(deps.fetch, provider, provider.token_url, params, {}, {});
+      body = await postTokenEndpoint(deps.fetch(connection), provider, provider.token_url, params, {}, {});
     } catch (error) {
       if (!(error instanceof ProviderCallError)) throw error;
       throw new Refusal(
@@ -222,13 +226,15 @@ export function createSigned(deps: SignedDeps) {
     if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2) return cached;
     const running = inflight.get(cacheKey);
     if (running) return running;
+    const ready = preparedFor(connection);
     const work = (async () => {
       const minted =
         provider.name === "snowflake-jwt"
           ? snowflakeToken(connection)
           : await googleToken(connection, sub, wanted);
       sweep(deps.now());
-      cache.set(cacheKey, minted);
+      // A token minted with a key that was replaced meanwhile (a connector edited) isn't kept.
+      if (prepared.get(connection) === ready) cache.set(cacheKey, minted);
       return minted;
     })();
     inflight.set(cacheKey, work);
@@ -239,5 +245,13 @@ export function createSigned(deps: SignedDeps) {
     }
   }
 
-  return { prepare, token, usable };
+  /** Drops the keys, cached tokens and running requests of every connection `which` names. */
+  function forget(which: (connection: string) => boolean): void {
+    for (const connection of [...prepared.keys()]) if (which(connection)) prepared.delete(connection);
+    for (const map of [cache, inflight] as Map<string, unknown>[]) {
+      for (const key of [...map.keys()]) if (which(key.slice(0, key.indexOf("\u0000")))) map.delete(key);
+    }
+  }
+
+  return { prepare, token, usable, forget };
 }

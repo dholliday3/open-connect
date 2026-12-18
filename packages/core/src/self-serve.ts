@@ -14,7 +14,7 @@ import {
   remoteToolAllowed,
   storableText,
 } from "./connectors.js";
-import { connectorAad, randomToken } from "./crypto.js";
+import { connectorAad, connectorConfigAad, connectorKeyAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { type McpProbe, mcpServerUrl } from "./mcp.js";
@@ -91,6 +91,10 @@ function target(def: ConnectorFields): string {
         ]
       : null,
     def.exactScopes === true,
+    // Where tokens come from: the filled catalog templates, the GitHub App and the Slack workspace.
+    def.connectionConfig ? Object.entries(def.connectionConfig).sort(([a], [b]) => (a < b ? -1 : 1)) : null,
+    def.appId ?? null,
+    def.slackTeamId ?? null,
   ]);
 }
 
@@ -285,19 +289,77 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       ) {
         throw new OpenConnectError("bad_request", "expectedRevision must be a whole number, 0 or more.");
       }
-      const { fields, clientSecret } = parseConnectorInput(input);
-      const existing = await storage.getDefinition(fields.slug);
-      await authorize(actor, fields, existing);
+      const { fields: sent, clientSecret, privateKey, removedConfig } = parseConnectorInput(input);
+      const existing = await storage.getDefinition(sent.slug);
+      await authorize(actor, sent, existing);
+      // Secret connectionConfig values are sealed apart from the rest and never returned; only the
+      // clear values are part of the target, as the client secret isn't.
+      const secretKeys = engine.secretKeysFor(sent.provider ?? "mcp-generic");
+      const notSecret = removedConfig.find((key) => !secretKeys.has(key));
+      if (notSecret !== undefined) {
+        throw new OpenConnectError(
+          "bad_request",
+          `connectionConfig.${notSecret} is null, which removes a stored secret value, but it isn't a secret: leave it out instead.`,
+        );
+      }
+      const { clear, secret: sentSecrets } = engine.splitConfig(sent);
+      const { connectionConfig: _sentConfig, ...rest } = sent;
+      const fields: ConnectorFields = {
+        ...rest,
+        ...(Object.keys(clear).length > 0 ? { connectionConfig: clear } : {}),
+      };
       const moved = existing !== null && target(existing) !== target(fields);
+      const id = existing && !moved ? existing.id : randomToken();
       const kept = clientSecret === undefined && existing !== null && !moved ? existing.clientSecret : null;
+      // Client secrets keep the additional data they had before connector ids, so stored rows still open.
       const secret =
         typeof clientSecret === "string" ? keyring.seal(clientSecret, connectorAad(fields.slug)) : kept;
-      engine.checkConnector(fields, secret !== null);
+      // The private key follows the client secret's rule: left out keeps it, null removes it. A key a
+      // provider doesn't take (one an older process left behind) is never kept.
+      const keptKey =
+        privateKey === undefined && existing !== null && !moved && engine.takesPrivateKey(fields.provider)
+          ? (existing.privateKey ?? null)
+          : null;
+      // Secret config values follow it too, key by key: left out keeps the stored value, null removes it.
+      const keptSecrets: Record<string, string> = {};
+      if (existing !== null && !moved) {
+        const keep = (existing.secretConfigKeys ?? []).filter(
+          (key) => secretKeys.has(key) && !Object.hasOwn(sentSecrets, key) && !removedConfig.includes(key),
+        );
+        const stored = keep.length > 0 ? engine.connectorSecrets(existing) : undefined;
+        for (const key of keep) {
+          if (stored && Object.hasOwn(stored.config, key)) keptSecrets[key] = stored.config[key]!;
+        }
+      }
+      const keyText =
+        typeof privateKey === "string"
+          ? privateKey
+          : keptKey
+            ? keyring.open(keptKey, connectorKeyAad(id, fields.slug))
+            : undefined;
+      const secretValues = { ...keptSecrets, ...sentSecrets };
+      const config = { ...secretValues, ...clear };
+      const checked: ConnectorFields = {
+        ...fields,
+        ...(Object.keys(config).length > 0 ? { connectionConfig: config } : {}),
+      };
+      engine.checkConnector(checked, { clientSecret: secret !== null, privateKey: keyText });
+      const addressProblem = await engine.baseAddressProblem(checked);
+      if (addressProblem) throw new OpenConnectError("bad_request", addressProblem);
+      const sealedKey =
+        typeof privateKey === "string" ? keyring.seal(privateKey, connectorKeyAad(id, fields.slug)) : keptKey;
+      const secretConfigKeys = Object.keys(secretValues).sort();
+      const sealedConfig =
+        secretConfigKeys.length > 0
+          ? keyring.seal(JSON.stringify(secretValues), connectorConfigAad(id, fields.slug))
+          : null;
       const at = engine.now();
       const row: Omit<ConnectorDefinition, "version"> = {
         ...fields,
-        id: existing && !moved ? existing.id : randomToken(),
+        id,
         clientSecret: secret,
+        ...(sealedKey ? { privateKey: sealedKey } : {}),
+        ...(sealedConfig ? { secretConfig: sealedConfig, secretConfigKeys } : {}),
         createdBy: existing?.createdBy ?? actor,
         createdAt: existing?.createdAt ?? at,
         updatedAt: at,

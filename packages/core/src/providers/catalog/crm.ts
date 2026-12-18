@@ -43,6 +43,8 @@ function salesforce(display_name: string, login: string): OwnedProvider {
     // The API host is the org's instance_url from the token response.
     token_response_metadata: ["instance_url", "id"],
     proxy: { base_url: "${connectionConfig.instance_url}" },
+    // My Domain hosts: *.my.salesforce.com, *.lightning.force.com, *.my.salesforce-setup.com, *.my.salesforce-sites.com.
+    allowed_hosts: ["salesforce.com", "force.com", "salesforce-setup.com", "salesforce-sites.com"],
     connection_config: SALESFORCE_DOMAIN,
   };
   return {
@@ -79,6 +81,14 @@ const ZOHO_ACCOUNTS = {
   },
 } satisfies Record<string, FieldSchema>;
 
+// multi-dc: each data center's accounts server (accounts.zoho.<extension>, accounts.zohocloud.ca) and
+// API domain (www.zohoapis.<extension>, www.zohoapis.ca); a learned api_domain must be on one of them.
+const ZOHO_HOSTS = [
+  ...ZOHO_ACCOUNTS.extension.enum.flatMap((extension) => [`zoho.${extension}`, `zohoapis.${extension}`]),
+  "zohocloud.ca",
+  "zohoapis.ca",
+];
+
 // multi-dc: "Use this domain in all API endpoints", such as https://www.zohoapis.eu/crm/v7/Leads.
 const ZOHO_API = "https://www.zohoapis.${connectionConfig.extension} || ${connectionConfig.api_domain}";
 
@@ -97,6 +107,7 @@ function zoho(display_name: string, extra: string[], base = ZOHO_API, note = "")
       // The service API host is the token response's api_domain.
       token_response_metadata: ["api_domain"],
       proxy: { base_url: base },
+      allowed_hosts: ZOHO_HOSTS,
       connection_config: ZOHO_ACCOUNTS,
     },
     source: [
@@ -153,6 +164,8 @@ export const CRM: OwnedCatalog = {
       // "The base URL path, including the company_domain, where the requests can be sent to."
       token_response_metadata: ["api_domain"],
       proxy: { base_url: "${connectionConfig.api_domain}/api" },
+      // api_domain is the company's own host, such as https://acme.pipedrive.com.
+      allowed_hosts: ["pipedrive.com"],
       connection_config: {
         api_domain: {
           type: "string",
@@ -187,6 +200,7 @@ export const CRM: OwnedCatalog = {
       token_url: "https://api.intercom.io/auth/eagle/token",
       // rest-apis: US https://api.intercom.io, EU https://api.eu.intercom.io, AU https://api.au.intercom.io.
       proxy: { base_url: "https://api.${connectionConfig.region}.intercom.io || https://api.intercom.io" },
+      allowed_hosts: ["intercom.com", "intercom.io"],
       connection_config: {
         region: {
           type: "string",
@@ -216,6 +230,7 @@ export const CRM: OwnedCatalog = {
       refresh_params: { expires_in: "1800" },
       scope_separator: " ",
       proxy: { base_url: "https://${connectionConfig.subdomain}.zendesk.com" },
+      allowed_hosts: ["zendesk.com"],
       connection_config: {
         subdomain: { type: "string", title: "Subdomain", description: "The acme in acme.zendesk.com." },
       },

@@ -70,6 +70,31 @@ describe("catalog", () => {
     expect(() => catalog.get("linear", at("http://attacker.example"))).toThrow(/must be an https URL/);
   });
 
+  it("leaves out an API base learned per credential, as it does a learned token URL", () => {
+    // Salesforce's instance_url comes back in the token answer; Pipedrive's api_domain too.
+    const salesforce = catalog.get("salesforce");
+    expect(salesforce.proxy?.base_url).toBeUndefined();
+    expect(salesforce.token_url).toBe("https://login.salesforce.com/services/oauth2/token");
+    expect(catalog.get("pipedrive").proxy?.base_url).toBeUndefined();
+    expect(
+      catalog.get("salesforce", { connectionConfig: { instance_url: "https://acme.my.salesforce.com" } })
+        .proxy?.base_url,
+    ).toBe("https://acme.my.salesforce.com");
+  });
+
+  it("sends a non-string catalog parameter as text", () => {
+    // twitch's authorization_params has force_verify: false (a boolean in the catalog).
+    expect(catalog.get("twitch").authorization_params?.force_verify).toBe("false");
+    // No pinned entry open-connect resolves from Nango has a true or numeric parameter (monday's is owned now).
+    const params = { force_verify: true, max_age: 0 } as unknown as Record<string, string>;
+    expect(
+      catalog.get("twitch", { overrides: { authorization_params: params } }).authorization_params,
+    ).toEqual({
+      force_verify: "true",
+      max_age: "0",
+    });
+  });
+
   it("returns a fresh copy each time", () => {
     const first = catalog.get("notion");
     first.token_url = "https://changed.example";

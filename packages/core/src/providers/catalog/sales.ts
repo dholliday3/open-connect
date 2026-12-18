@@ -17,6 +17,7 @@ export const SALES: OwnedCatalog = {
       token_url: "https://api.${connectionConfig.domain}/2.0/token || https://api.smartsheet.com/2.0/token",
       scope_separator: " ",
       proxy: { base_url: "https://api.${connectionConfig.domain} || https://api.smartsheet.com" },
+      allowed_hosts: ["smartsheet.com", "smartsheetgov.com", "smartsheet.eu", "smartsheet.au"],
       connection_config: {
         // base-url: api.smartsheet.com, api.smartsheetgov.com, api.smartsheet.eu and api.smartsheet.au, each /2.0.
         domain: {
@@ -79,6 +80,8 @@ export const SALES: OwnedCatalog = {
       token_response_metadata: ["api_base_url_for_customer"],
       // "Each company has its own base URL", returned as api_base_url_for_customer.
       proxy: { base_url: "${connectionConfig.api_base_url_for_customer}" },
+      // Gong's API hosts, such as https://us-1234.api.gong.io, are under gong.io.
+      allowed_hosts: ["gong.io"],
       connection_config: {
         api_base_url_for_customer: {
           type: "string",

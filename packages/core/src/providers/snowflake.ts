@@ -20,7 +20,7 @@ export function snowflakeAccount(value: unknown, where: string): string {
   if (account.includes(".")) {
     throw new OpenConnectError(
       "config_error",
-      `${where}: accountIdentifier "${raw}" has a period. Use the org-account form (MYORG-MYACCOUNT), or the account locator without its region.`,
+      `${where}: connectionConfig.accountIdentifier has a period. Use the org-account form (MYORG-MYACCOUNT), or the account locator without its region.`,
     );
   }
   if (!/^[A-Z0-9_-]+$/.test(account)) {

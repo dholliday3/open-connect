@@ -108,3 +108,17 @@ export function registrationAad(connection: string, issuer: string): string {
 export function connectorAad(slug: string): string {
   return `connector\u0000${slug}`;
 }
+
+/**
+ * The additional data a connector's private key (GitHub App or signed provider) is sealed with: the
+ * connector's id and slug, so a key sealed for one target never opens for another (the id changes
+ * whenever the connector is pointed elsewhere).
+ */
+export function connectorKeyAad(id: string, slug: string): string {
+  return `connector-private-key\u0000${id}\u0000${slug}`;
+}
+
+/** The additional data a connector's secret connectionConfig values are sealed with, bound like its private key. */
+export function connectorConfigAad(id: string, slug: string): string {
+  return `connector-config\u0000${id}\u0000${slug}`;
+}

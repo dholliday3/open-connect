@@ -82,7 +82,7 @@ export async function main(argv: string[]): Promise<number> {
     } else {
       const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });
       process.stdout.write(
-        `Re-encrypted ${result.credentials} credentials, ${result.registrations} registrations and ${result.definitions} connector client secrets with key "${keys!.current}".\n`,
+        `Re-encrypted ${result.credentials} credentials, ${result.registrations} registrations and ${result.definitions} connector secrets (client secrets and private keys) with key "${keys!.current}".\n`,
       );
       if (result.remaining > 0) {
         process.stderr.write(

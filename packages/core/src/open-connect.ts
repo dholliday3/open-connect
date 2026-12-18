@@ -80,7 +80,13 @@ export function openConnect(options: OpenConnectOptions) {
     /** Slack: the manifest built from the enabled tools, its sync, and the app configuration token. */
     slack: createSlack(engine),
     /** GitHub App: link an installation to a principal; token() then mints narrowed installation tokens. */
-    github: { linkInstallation: github.linkInstallation },
+    github: {
+      async linkInstallation(input: Parameters<typeof github.linkInstallation>[0]) {
+        // A GitHub App connector saved in another process is known here only after a refresh.
+        await engine.ensureDefinitions();
+        return github.linkInstallation(input);
+      },
+    },
     audit: {
       list: (query: { limit: number }) => engine.storage.listAudit(query),
     },

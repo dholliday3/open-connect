@@ -139,9 +139,15 @@ describe("owned entries the review corrected", () => {
     expect(owned.get("mercury-api-key").proxy?.base_url).toBe("https://api.mercury.com");
   });
 
-  it("leaves out a base URL learned per credential, and falls back where the entry has one", () => {
-    expect(owned.get("salesforce").proxy?.base_url).toBeUndefined();
-    expect(owned.get("mailchimp").proxy?.base_url).toBe("https://api.mailchimp.com");
+  it("defers a base URL learned per credential, and falls back where the entry has one", () => {
+    const salesforce = owned.get("salesforce");
+    expect(salesforce.proxy?.base_url).toBeUndefined();
+    expect(
+      owned.fillDeferred(salesforce, "proxy.base_url", { instance_url: "https://acme.my.salesforce.com" }),
+    ).toBe("https://acme.my.salesforce.com");
+    const mailchimp = owned.get("mailchimp");
+    expect(mailchimp.proxy?.base_url).toBeUndefined();
+    expect(owned.fillDeferred(mailchimp, "proxy.base_url", {})).toBe("https://api.mailchimp.com");
     expect(owned.get("mailchimp", { connectionConfig: { dc: "us6" } }).proxy?.base_url).toBe(
       "https://us6.api.mailchimp.com",
     );

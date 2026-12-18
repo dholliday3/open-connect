@@ -2,7 +2,7 @@ import { createPrivateKey, type KeyObject, sign } from "node:crypto";
 import type { ResolvedProvider } from "./catalog.js";
 import { randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
-import { OpenConnectError, Refusal } from "./errors.js";
+import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { CredentialRow } from "./storage.js";
 import {
@@ -132,6 +132,7 @@ export function createGitHub(engine: Engine) {
   }
 
   async function call(
+    connection: string,
     apiBase: string,
     method: "GET" | "POST",
     path: string,
@@ -140,7 +141,8 @@ export function createGitHub(engine: Engine) {
   ): Promise<Record<string, unknown>> {
     let response: Response;
     try {
-      response = await engine.fetch(`${apiBase}${path}`, {
+      // A connector's app calls go through the guarded fetch (engine.fetchFor).
+      response = await engine.fetchFor(connection)(`${apiBase}${path}`, {
         method,
         headers: {
           accept: "application/vnd.github+json",
@@ -151,7 +153,9 @@ export function createGitHub(engine: Engine) {
         redirect: "manual",
         signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
       });
-    } catch {
+    } catch (error) {
+      // A blocked address is a refusal of its own, not a provider failure.
+      if (isRefusal(error)) throw error;
       throw new ProviderCallError(0, undefined);
     }
     let parsed: unknown;
@@ -203,7 +207,7 @@ export function createGitHub(engine: Engine) {
     const path = lookupPath(input.installation);
     let body: Record<string, unknown>;
     try {
-      body = await call(apiBase, "GET", path, appJwt(appId, key));
+      body = await call(input.connection, apiBase, "GET", path, appJwt(appId, key));
     } catch (error) {
       if (!(error instanceof ProviderCallError)) throw error;
       await engine.audit({
@@ -249,6 +253,8 @@ export function createGitHub(engine: Engine) {
           .map(([name, level]) => `${name}:${level}`)
           .sort(),
         metadata: {
+          // A connector's id, so the link goes with the connector it was made for (engine.rowBelongs).
+          ...engine.connectorData(input.connection),
           installation_id: info.installationId,
           account: info.account,
           permissions,
@@ -347,7 +353,9 @@ export function createGitHub(engine: Engine) {
     owner: Principal,
   ): Promise<TokenResult> {
     const permissions = requestedPermissions(request, tool);
-    const row = await storage.getCredential(request.connection, owner);
+    const found = await storage.getCredential(request.connection, owner);
+    // A link made for a connector that was since re-created or repointed isn't this one's.
+    const row = found && engine.rowBelongs(request.connection, found) ? found : null;
     const shared = owner.type === "app";
     if (!row) {
       throw new Refusal(
@@ -381,6 +389,7 @@ export function createGitHub(engine: Engine) {
     let body: Record<string, unknown>;
     try {
       body = await call(
+        request.connection,
         apiBase,
         "POST",
         `/app/installations/${installationId}/access_tokens`,

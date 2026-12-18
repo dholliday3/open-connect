@@ -1,6 +1,7 @@
 import type { CatalogSource } from "./catalog.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
+import { type PermissionLevel, permissionsOf } from "./github.js";
 import type { ConnectionDefinition, IdentityRule, Principal, ToolDefinition } from "./types.js";
 import { principalKey } from "./types.js";
 
@@ -73,6 +74,19 @@ export interface ConnectorFields {
   identity?: IdentityRule;
   /** Refuse tokens carrying scopes the connector doesn't ask for (OAuth and MCP providers). */
   exactScopes?: boolean;
+  /**
+   * Values for the catalog's `${connectionConfig.*}` templates (a subdomain, a region), fixed for the
+   * connector. Only keys the provider's templates use; each value is checked for where it lands.
+   */
+  connectionConfig?: Record<string, string>;
+  /** GitHub App: the numeric app id. */
+  appId?: string;
+  /** GitHub App: the installation permissions the connector's tokens carry, such as `{ issues: "write" }`. */
+  permissions?: Record<string, PermissionLevel>;
+  /** GitHub App: a token request may name no repositories and reach every one the installation does. */
+  allRepositories?: boolean;
+  /** Slack: the workspace (team id) every install must come from. Required for a `user` connector. */
+  slackTeamId?: string;
 }
 
 /** A connector as storage keeps it. The client secret is ciphertext. */
@@ -84,6 +98,15 @@ export interface ConnectorDefinition extends ConnectorFields {
    */
   id: string;
   clientSecret: Sealed | null;
+  /**
+   * GitHub App or a signed provider (Google service account, Snowflake key pair): the sealed PEM
+   * private key, bound to the connector's id and slug.
+   */
+  privateKey?: Sealed | null;
+  /** The secret connectionConfig values (`secretConfigKeys`), sealed as one JSON object, bound like the private key. */
+  secretConfig?: Sealed | null;
+  /** Which connectionConfig keys are secrets held in `secretConfig`; their values are never in `connectionConfig`. */
+  secretConfigKeys?: string[];
   createdBy: Principal;
   createdAt: number;
   updatedAt: number;
@@ -99,6 +122,9 @@ export interface ConnectorInfo extends ConnectorFields {
   id: string;
   version: number;
   hasClientSecret: boolean;
+  hasPrivateKey: boolean;
+  /** The secret connectionConfig keys that are set. Their values are never returned. */
+  secretConfigKeys?: string[];
   createdBy: Principal;
   createdAt: number;
   updatedAt: number;
@@ -111,7 +137,16 @@ export interface ConnectorInfo extends ConnectorFields {
 
 /** What an admin sends to create or change a connector. */
 export interface ConnectorInput
-  extends Omit<ConnectorFields, "scopes" | "approval" | "dmOnly" | "allowedGroups" | "ownerScope"> {
+  extends Omit<
+    ConnectorFields,
+    "scopes" | "approval" | "dmOnly" | "allowedGroups" | "ownerScope" | "connectionConfig"
+  > {
+  /**
+   * Values for the catalog's `${connectionConfig.*}` templates. A secret key (an API key, a password,
+   * a value sent as a credential header) is sealed and never returned: left out, it keeps the stored
+   * value; `null` removes it.
+   */
+  connectionConfig?: Record<string, string | null>;
   scopes?: string[];
   approval?: ApprovalPolicy;
   /** Default: true when `authMode` is `user`. */
@@ -121,6 +156,8 @@ export interface ConnectorInput
   ownerScope?: ConnectorOwnerScope;
   /** A new secret; `null` removes the stored one; leaving it out keeps it. */
   clientSecret?: string | null;
+  /** A PEM private key (GitHub App, Google service account, Snowflake key pair); `null` removes it, leaving it out keeps it. */
+  privateKey?: string | null;
 }
 
 export type ConnectorStatus = "connected" | "not_connected" | "reconsent_required";
@@ -202,6 +239,20 @@ export const CONNECTOR_LIMITS = {
   domains: 100,
   /** OpenID Connect Core 1.0 §2: a `sub` is at most 255 ASCII characters. */
   principalId: 255,
+  /** Our choice: four times the most keys any pinned catalog entry's templates use (4, amazon-selling-partner). */
+  configKeys: 16,
+  /** Our choice, above the pinned catalog's longest connectionConfig key (25 characters). */
+  configKey: 64,
+  /** RFC 9110 §4.1, as url: a value lands in a URL, a token request or a header. */
+  configValue: 8000,
+  /** Our choice: twice an RSA 8192-bit PKCS#8 PEM (6,392 characters, measured), rounded up to 16 KiB. */
+  privateKey: 16 * 1024,
+  /** GitHub app ids are 64-bit integers: at most 20 decimal digits. */
+  appId: 20,
+  /** Our choice: a bound on the list of GitHub App permission names. */
+  permissions: 100,
+  /** Our choice: Slack team ids are a "T" and a few letters and digits. */
+  slackTeamId: 64,
 } as const;
 
 const RESERVED = new Set(["callback", "form", "connections"]);
@@ -230,6 +281,12 @@ const INPUT_KEYS = new Set([
   "owner",
   "identity",
   "exactScopes",
+  "connectionConfig",
+  "privateKey",
+  "appId",
+  "permissions",
+  "allRepositories",
+  "slackTeamId",
 ]);
 // RFC 6749 §3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
@@ -237,6 +294,11 @@ const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.-]{1,${CONNECTOR_LIMITS.toolName}}$`);
 const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
 const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+// A connectionConfig key: one path segment of a `${connectionConfig.key}` placeholder.
+const CONFIG_KEY = new RegExp(`^[A-Za-z0-9_-]{1,${CONNECTOR_LIMITS.configKey}}$`);
+// PEM is printable ASCII in lines (RFC 7468 §3).
+const PEM_TEXT = /^[\x20-\x7E\r\n]+$/;
+const SLACK_TEAM = new RegExp(`^T[A-Z0-9]{1,${CONNECTOR_LIMITS.slackTeamId - 1}}$`);
 // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
 const CONTROL = /[\u0000-\u001F\u007F]/;
 // A surrogate without its pair: not Unicode, so Postgres's jsonb refuses it.
@@ -377,6 +439,9 @@ function principalOf(value: unknown, field: string): Principal {
 export function parseConnectorInput(value: unknown): {
   fields: ConnectorFields;
   clientSecret: string | null | undefined;
+  privateKey: string | null | undefined;
+  /** connectionConfig keys sent as null: remove a stored secret value. */
+  removedConfig: string[];
 } {
   if (!isRecord(value)) throw bad("A connector must be an object.");
   if (Object.keys(value).some((key) => !INPUT_KEYS.has(key))) {
@@ -514,6 +579,65 @@ export function parseConnectorInput(value: unknown): {
   if (v.exactScopes !== undefined && typeof v.exactScopes !== "boolean") {
     throw bad("exactScopes must be true or false.");
   }
+  let connectionConfig: Record<string, string> | undefined;
+  const removedConfig: string[] = [];
+  if (v.connectionConfig !== undefined) {
+    const config = v.connectionConfig;
+    if (!isRecord(config) || Object.keys(config).length > CONNECTOR_LIMITS.configKeys) {
+      throw bad(`connectionConfig must map at most ${CONNECTOR_LIMITS.configKeys} keys to text.`);
+    }
+    if (Object.keys(config).length === 0) throw bad("connectionConfig sets no key; leave it out instead.");
+    connectionConfig = {};
+    for (const [key, item] of Object.entries(config)) {
+      if (!CONFIG_KEY.test(key)) {
+        throw bad(
+          `connectionConfig keys must be 1 to ${CONNECTOR_LIMITS.configKey} letters, digits, "_" or "-".`,
+        );
+      }
+      if (item === null) removedConfig.push(key);
+      else connectionConfig[key] = ascii(item, `connectionConfig.${key}`, CONNECTOR_LIMITS.configValue);
+    }
+    if (Object.keys(connectionConfig).length === 0) connectionConfig = undefined;
+  }
+  let privateKey: string | null | undefined;
+  if (v.privateKey !== undefined && v.privateKey !== null) {
+    if (
+      typeof v.privateKey !== "string" ||
+      v.privateKey.length > CONNECTOR_LIMITS.privateKey ||
+      !PEM_TEXT.test(v.privateKey)
+    ) {
+      throw bad(`privateKey must be a PEM private key of at most ${CONNECTOR_LIMITS.privateKey} characters.`);
+    }
+    privateKey = v.privateKey;
+  } else {
+    privateKey = v.privateKey as null | undefined;
+  }
+  if (
+    v.appId !== undefined &&
+    (typeof v.appId !== "string" || !new RegExp(`^[0-9]{1,${CONNECTOR_LIMITS.appId}}$`).test(v.appId))
+  ) {
+    throw bad("appId must be the GitHub App's numeric id, as text.");
+  }
+  let permissions: Record<string, PermissionLevel> | undefined;
+  if (v.permissions !== undefined) {
+    permissions = permissionsOf(v.permissions);
+    if (
+      !permissions ||
+      Object.keys(permissions).length === 0 ||
+      Object.keys(permissions).length > CONNECTOR_LIMITS.permissions ||
+      Object.keys(permissions).some((name) => name.length > CONNECTOR_LIMITS.toolName)
+    ) {
+      throw bad(
+        `permissions must map 1 to ${CONNECTOR_LIMITS.permissions} GitHub permission names to "read", "write" or "admin".`,
+      );
+    }
+  }
+  if (v.allRepositories !== undefined && typeof v.allRepositories !== "boolean") {
+    throw bad("allRepositories must be true or false.");
+  }
+  if (v.slackTeamId !== undefined && (typeof v.slackTeamId !== "string" || !SLACK_TEAM.test(v.slackTeamId))) {
+    throw bad("slackTeamId must be a Slack team id: a T and upper-case letters or digits.");
+  }
   const fields: ConnectorFields = {
     slug: v.slug,
     name: text(v.name, "name", CONNECTOR_LIMITS.name)!,
@@ -538,15 +662,21 @@ export function parseConnectorInput(value: unknown): {
     ...(owner ? { owner } : {}),
     ...(identity ? { identity } : {}),
     ...(v.exactScopes === true ? { exactScopes: true } : {}),
+    ...(connectionConfig ? { connectionConfig } : {}),
+    ...(v.appId !== undefined ? { appId: v.appId as string } : {}),
+    ...(permissions ? { permissions } : {}),
+    ...(v.allRepositories === true ? { allRepositories: true } : {}),
+    ...(v.slackTeamId !== undefined ? { slackTeamId: v.slackTeamId as string } : {}),
   };
-  return { fields, clientSecret };
+  return { fields, clientSecret, privateKey, removedConfig };
 }
 
 /** The connection, tool and grant holders a connector stands for. */
 export function synthesize(
   def: ConnectorFields,
-  clientSecret: string | undefined,
+  secrets: { clientSecret?: string | undefined; privateKey?: string | undefined } = {},
 ): { connection: ConnectionDefinition; tool: ToolDefinition; holders: string[] } {
+  const { clientSecret, privateKey } = secrets;
   const provider = def.provider ?? "mcp-generic";
   const overrides =
     def.protocol === "mcp" && def.url
@@ -565,12 +695,18 @@ export function synthesize(
       ...(clientSecret !== undefined ? { clientSecret } : {}),
       ...(def.identity ? { identity: def.identity } : {}),
       ...(def.exactScopes ? { exactScopes: true } : {}),
+      ...(def.connectionConfig ? { connectionConfig: { ...def.connectionConfig } } : {}),
+      ...(def.appId !== undefined ? { appId: def.appId } : {}),
+      ...(privateKey !== undefined ? { privateKey } : {}),
+      ...(def.slackTeamId !== undefined ? { slackTeamId: def.slackTeamId } : {}),
     },
     tool: {
       connection: def.slug,
       scopes: def.scopes,
       token: def.authMode === "user" ? "user" : "app",
       capability: connectorCapability(def.slug),
+      ...(def.permissions ? { permissions: { ...def.permissions } } : {}),
+      ...(def.allRepositories ? { allRepositories: true } : {}),
     },
     holders:
       def.ownerScope === "user" && def.owner
@@ -606,10 +742,11 @@ export function connectorInfo(
   problem: string | undefined,
   providerSource?: CatalogSource,
 ): ConnectorInfo {
-  const { clientSecret, ...rest } = def;
+  const { clientSecret, privateKey, secretConfig: _sealed, ...rest } = def;
   return {
     ...structuredClone(rest),
     hasClientSecret: clientSecret !== null,
+    hasPrivateKey: privateKey !== undefined && privateKey !== null,
     active: problem === undefined,
     ...(problem !== undefined ? { problem } : {}),
     ...(providerSource !== undefined ? { providerSource } : {}),
@@ -654,5 +791,19 @@ export function largestConnectorInput(): Record<string, unknown> {
       matchEmail: false,
     },
     exactScopes: false,
+    connectionConfig: Object.fromEntries(
+      Array.from({ length: L.configKeys }, (_, i) => [
+        `${i}`.padEnd(L.configKey, "x"),
+        quoted(L.configValue),
+      ]),
+    ),
+    // PEM line breaks are escaped as \n, two bytes each: count every character as a newline.
+    privateKey: "\n".repeat(L.privateKey),
+    appId: "9".repeat(L.appId),
+    permissions: Object.fromEntries(
+      Array.from({ length: L.permissions }, (_, i) => [`${i}`.padEnd(L.toolName, "x"), "admin"]),
+    ),
+    allRepositories: false,
+    slackTeamId: `T${"X".repeat(L.slackTeamId - 1)}`,
   };
 }

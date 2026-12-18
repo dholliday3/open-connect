@@ -38,6 +38,10 @@ export interface FieldSchema {
   example?: string;
   default_value?: string;
   hidden?: boolean;
+  /** The value's kind, such as hostname, uri, uuid or email; connectors check the ones they know. */
+  format?: string;
+  prefix?: string;
+  suffix?: string;
   /** Learned per credential during auth (a GitHub installation id), not set in config. */
   automated?: boolean;
 }
@@ -92,6 +96,8 @@ export interface ProviderSpec {
   post_connection_script?: string;
   /** open-connect's own field, set through overrides: an RFC 7009 revocation endpoint. */
   revoke_url?: string;
+  /** The domains the provider's API and sign-in live under; a filled host must be one of them or under one. */
+  allowed_hosts?: string[];
 }
 
 export type ProviderOverrides = Partial<ProviderSpec>;
@@ -102,6 +108,11 @@ export type CatalogSource = "open-connect" | "nango";
 export interface ResolvedProvider extends ProviderSpec {
   name: string;
   source: CatalogSource;
+  /**
+   * URL fields left out because they are built from a value the provider learns per credential
+   * (Salesforce's instance_url), with their templates: filled at use from the credential.
+   */
+  deferred?: Partial<Record<DeferredField, string>>;
 }
 
 /** Where the engine looks providers up. */
@@ -122,6 +133,9 @@ const URL_FIELDS = [
   "mcp_server_url",
   "revoke_url",
 ] as const;
+
+/** A URL field catalog.get can leave out until a credential has the values it needs. */
+export type DeferredField = (typeof URL_FIELDS)[number] | "proxy.base_url";
 
 /**
  * The provider catalog, read as data: open-connect's own entries first, then (unless turned off)
@@ -170,13 +184,15 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
       const where = (field: string) => `Provider "${name}" field ${field}`;
       const resolved: ResolvedProvider = { ...merged, name, source: found.source };
       const learned = learnedKeys(merged);
+      const deferred: Partial<Record<DeferredField, string>> = {};
       for (const field of URL_FIELDS) {
         const value = merged[field];
         if (typeof value !== "string") continue;
-        // A URL built from a value learned per credential can't be filled from config; leave it out.
-        const usable = withoutLearned(value, learned, connectionConfig);
-        if (usable === undefined) delete resolved[field];
-        else resolved[field] = fillUrl(usable, vars, where(field), check);
+        // A URL built from a value learned per credential can't be filled from config; it waits for one.
+        if (needsLearned(value, learned, connectionConfig)) {
+          delete resolved[field];
+          deferred[field] = value;
+        } else resolved[field] = fillUrl(value, vars, where(field), check);
       }
       if (merged.authorization_params) {
         // Some providers ask for a fresh nonce as `${random}`.
@@ -188,15 +204,56 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
         );
       }
       if (merged.proxy?.base_url) {
-        const usable = withoutLearned(merged.proxy.base_url, learned, connectionConfig);
-        const { base_url: _template, ...rest } = merged.proxy;
-        // A base URL from a learned value (Salesforce's instance_url) is filled per credential.
-        resolved.proxy =
-          usable === undefined
-            ? rest
-            : { ...rest, base_url: fillUrl(usable, vars, where("proxy.base_url"), check) };
+        // An API base learned per credential (Salesforce's instance_url) waits the same way.
+        const { base_url: base, ...rest } = merged.proxy;
+        if (needsLearned(base, learned, connectionConfig)) {
+          resolved.proxy = rest;
+          deferred["proxy.base_url"] = base;
+        } else resolved.proxy = { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
       }
+      if (Object.keys(deferred).length > 0) resolved.deferred = deferred;
       return resolved;
+    },
+
+    /**
+     * Fills a deferred URL field with the connection's values and those its credential learned. Throws
+     * a config_error naming the missing key (never a value) when one isn't there.
+     */
+    fillDeferred(provider: ResolvedProvider, field: DeferredField, values: Record<string, string>): string {
+      const template = provider.deferred?.[field];
+      if (template === undefined) {
+        throw new OpenConnectError("config_error", `Provider "${provider.name}" has no deferred ${field}.`);
+      }
+      const connectionConfig: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(values)) {
+        connectionConfig[key] = value;
+        // A learned key can be a path in the token response (Teamwork's installation.apiEndPoint).
+        const parts = key.split(".");
+        if (parts.length > 1) {
+          let node = connectionConfig;
+          for (const part of parts.slice(0, -1)) {
+            const next = Object.hasOwn(node, part) ? node[part] : undefined;
+            if (!next || typeof next !== "object") node[part] = {};
+            node = node[part] as Record<string, unknown>;
+          }
+          node[parts.at(-1)!] = value;
+        }
+      }
+      return fillUrl(
+        template,
+        { connectionConfig },
+        `Provider "${provider.name}" field ${field}`,
+        checkAgainstSchema(provider.name, provider.connection_config),
+      );
+    },
+
+    /**
+     * A copy of the provider's entry from the catalog it resolves from (open-connect's, or Nango's when
+     * the fallback is on), templates unfilled; undefined for an unknown name.
+     */
+    spec(name: string): ProviderSpec | undefined {
+      const found = lookup(name, fallback);
+      return found ? structuredClone(found.spec) : undefined;
     },
 
     /**
@@ -257,37 +314,33 @@ function lookup(name: string, fallback: boolean): { spec: ProviderSpec; source: 
 
 const CONFIG_KEY = /\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g;
 
-/** Keys learned per credential: `automated` connection_config keys and token-response metadata. */
-function learnedKeys(spec: ProviderSpec): Set<string> {
+/**
+ * The connectionConfig keys a provider learns per credential rather than from config: those the
+ * catalog marks automated, and those it reads from the token response (token_response_metadata).
+ */
+export function learnedKeys(
+  spec: Pick<ProviderSpec, "connection_config" | "token_response_metadata">,
+): Set<string> {
   const keys = new Set(spec.token_response_metadata ?? []);
-  for (const [key, field] of Object.entries(spec.connection_config ?? {})) if (field.automated) keys.add(key);
+  for (const [key, field] of Object.entries(spec.connection_config ?? {})) {
+    if (field?.automated === true) keys.add(key);
+  }
   return keys;
 }
 
 /**
- * The template's ` || ` alternatives that don't need a learned value the config lacks, or undefined
- * when every alternative does (the field is then filled per credential, not from config).
+ * Whether a template waits for a value learned per credential: going through its alternatives in
+ * order, the first that could be filled needs a learned key the config doesn't set. Gong's
+ * `${connectionConfig.api_base_url_for_customer} || https://api.gong.io` waits, and falls back at use.
  */
-function withoutLearned(
-  template: string,
-  learned: Set<string>,
-  given: Record<string, string>,
-): string | undefined {
-  const alternatives = template.split(" || ");
-  const keysOf = (alternative: string) =>
-    [...alternative.matchAll(CONFIG_KEY)].flatMap(([, key]) => (key === undefined ? [] : [key]));
-  const usable = alternatives.filter((alternative) =>
-    keysOf(alternative).every((key) => !learned.has(key) || Object.hasOwn(given, key)),
-  );
-  if (usable.length === 0) return undefined;
-  // When a learned alternative was set aside and none left can be filled from config (Zoho's
-  // www.zohoapis.{extension} without an extension), the field waits for the learned value too.
-  if (
-    usable.length < alternatives.length &&
-    !usable.some((alternative) => keysOf(alternative).every((key) => Object.hasOwn(given, key)))
-  )
-    return undefined;
-  return usable.join(" || ");
+function needsLearned(template: string, learned: Set<string>, given: Record<string, string>): boolean {
+  const set = (key: string) => Object.hasOwn(given, key) && given[key] !== "";
+  for (const alternative of template.split(" || ")) {
+    const missing = [...alternative.matchAll(CONFIG_KEY)].map(([, key]) => key!).filter((key) => !set(key));
+    if (missing.length === 0) return false;
+    if (missing.every((key) => learned.has(key))) return true;
+  }
+  return false;
 }
 
 /** Every string a spec's templates can read: URLs, params, headers and the JWT template. */
@@ -333,7 +386,13 @@ function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema
     if (field.enum && !field.enum.includes(value)) {
       return `Provider "${provider}": connectionConfig.${key} must be one of ${field.enum.join(", ")}.`;
     }
-    if (field.pattern && !new RegExp(field.pattern).test(value)) {
+    let pattern: RegExp | undefined;
+    try {
+      pattern = field.pattern ? new RegExp(field.pattern) : undefined;
+    } catch {
+      return `Provider "${provider}": connectionConfig.${key} can't be checked: the catalog's pattern for it isn't a JavaScript regular expression.`;
+    }
+    if (pattern && !pattern.test(value)) {
       return `Provider "${provider}": connectionConfig.${key} doesn't match the pattern ${field.pattern}.`;
     }
     return undefined;
