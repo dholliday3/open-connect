@@ -67,19 +67,30 @@ export interface SaveConnectorOptions extends AdminCallOptions {
 }
 
 /**
- * The fields that decide where a connector's tokens come from and whose they are. When one changes,
- * the connector gets a new id, so credentials made for the old target are never used for the new one.
+ * The fields that decide where a connector's tokens come from, whose they are, and which accounts and
+ * scopes a credential had to pass at connect. When one changes, the connector gets a new id, so
+ * credentials made for the old target, or checked against older rules, are never used again.
  */
 function target(def: ConnectorFields): string {
+  const identity = def.identity;
   return JSON.stringify([
     def.protocol,
     def.provider ?? null,
     def.url ?? null,
+    def.specUrl ?? null,
     def.authMode,
     def.clientId ?? null,
     def.authorizationServer ?? null,
     def.ownerScope,
     def.owner ? principalKey(def.owner) : null,
+    identity
+      ? [
+          [...(identity.emailDomains ?? [])].sort(),
+          [...(identity.hostedDomains ?? [])].sort(),
+          identity.matchEmail === true,
+        ]
+      : null,
+    def.exactScopes === true,
   ]);
 }
 

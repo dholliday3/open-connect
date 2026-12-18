@@ -155,6 +155,16 @@ Consent asks for the union of the enabled tools' scopes on that connection (plus
 
 **groups.** `(principal) => string[]`, sync or async, returning bare group names (`"engineering"`, not `"group:engineering"`). It runs on every token request. If it throws, the request is refused `unavailable` and the error goes to `onError`.
 
+**Changing `identity` or `exactScopes` in code** checks new connects and refreshes (`exactScopes`) only: credentials connected before keep working. To make everyone pass the new rule, disconnect them once:
+
+```ts
+for (const { principal } of await storage.listCredentials({ connection: "drive" })) {
+  await connect.connections.revoke("drive", principal);
+}
+```
+
+A self-serve connector does this by itself ([self-serve.md](self-serve.md#the-model)).
+
 **emailOf and verifyConnect.** `emailOf: (principal) => Promise<string | null>` says a principal's email, for `identity.matchEmail`. `verifyConnect: (context) => true | { refuse }` adds your own check at every OAuth and MCP callback, after the built-in ones, with the verified identity claims and granted scopes (never a token). Both are described in [self-serve.md](self-serve.md#identity-check-at-connect-time).
 
 **Principals** are `{ type: "user" | "agent" | "app", id }`. `user` is a person, by your app's user id; `agent` is an agent acting as itself; `app` is the app as a whole.

@@ -37,6 +37,8 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 
 A save sends the whole connector (no partial updates). A `clientSecret` left out keeps the stored one while the connector points at the same place; `null` removes it.
 
+A save that changes where tokens come from or which credentials pass (`protocol`, `provider`, `url`, `specUrl`, `authMode`, `clientId`, `authorizationServer`, `ownerScope`, `owner`, `identity`, `exactScopes`) gives the connector a new `id` and deletes every credential stored for it, without revoking at the provider (the stored secret goes too unless the save sends one). So a credential connected before an identity rule or `exactScopes` was added, or before the connector was pointed elsewhere, is never used under the new rules; each person connects again. Any change counts, a looser rule too; the same domains in another order don't.
+
 **Not allowed for a connector** (each needs a connection in code): Slack, GitHub Apps, signed providers (`JWT`, `TWO_STEP`), client credentials (`OAUTH2_CC`), and any catalog entry that needs `connectionConfig` (a subdomain, a region). A connector can't set `connectionConfig` or `overrides`: a catalog template filled from a database row could point a token request anywhere. Scopes on an `API_KEY` or `BASIC` provider, and a client on one, are refused.
 
 ## Code wins

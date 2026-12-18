@@ -623,6 +623,55 @@ describe("self-serve connectors: refusals", () => {
     ).toBe("not_connected");
   });
 
+  it("drops credentials when exactScopes is turned on, as for a repointed connector", async () => {
+    const server = await mcpServer();
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(mcpConnector(server, { scopes: ["read"] }), root);
+    const first = (await s.connect.admin.getConnector("notes"))!;
+    await connectorConnect(s, server, alice);
+    await s.connect.admin.saveConnector(mcpConnector(server, { scopes: ["read"], exactScopes: true }), root);
+    expect((await s.connect.admin.getConnector("notes"))!.id).not.toBe(first.id);
+    expect(await s.storage.listCredentials({ connection: "notes" })).toEqual([]);
+  });
+
+  it("gives a connector a new id when its identity rule or spec URL changes", async () => {
+    const s = setup();
+    const drive = (extra: Partial<ConnectorInput> = {}): ConnectorInput => ({
+      slug: "drive",
+      name: "Drive",
+      protocol: "openapi",
+      provider: "google-drive",
+      specUrl: "https://api.drive.example/openapi.json",
+      clientId: "client-1",
+      clientSecret: "PLANTED-drive-secret",
+      authMode: "user",
+      allowedGroups: ["support"],
+      ...extra,
+    });
+    const ids = [];
+    for (const input of [
+      drive(),
+      drive({ identity: { emailDomains: ["acme.com"] } }),
+      drive({ identity: { emailDomains: ["acme.com"], hostedDomains: ["acme.com"] } }),
+      drive({
+        identity: { emailDomains: ["acme.com"], hostedDomains: ["acme.com"] },
+        specUrl: "https://api.drive.example/v2/openapi.json",
+      }),
+    ]) {
+      ids.push((await s.connect.admin.saveConnector(input, root)).connector.id);
+    }
+    expect(new Set(ids).size).toBe(4);
+    // The same rule with its lists in another order is the same rule.
+    const same = await s.connect.admin.saveConnector(
+      drive({
+        identity: { hostedDomains: ["acme.com"], emailDomains: ["acme.com"] },
+        specUrl: "https://api.drive.example/v2/openapi.json",
+      }),
+      root,
+    );
+    expect(same.connector.id).toBe(ids[3]);
+  });
+
   it("refuses a connect link made before the connector changed", async () => {
     const server = await mcpServer();
     const other = await mcpServer();
