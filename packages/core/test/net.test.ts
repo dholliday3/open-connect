@@ -2,7 +2,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
-import { createGuardedFetch, NO_ALLOWANCE, unsafeAddress } from "../src/net.js";
+import {
+  createGuardedFetch,
+  GuardedFetchError,
+  hostAllowance,
+  NO_ALLOWANCE,
+  unsafeAddress,
+} from "../src/net.js";
 
 // Each lookup takes the next answer for its name, so a test can make a name change between lookups.
 const dns = vi.hoisted(() => ({ answers: new Map<string, string[][]>(), calls: [] as string[] }));
@@ -73,6 +79,9 @@ describe("guarded fetch refusals", () => {
     "0.0.0.0",
     "localhost",
     "127.1",
+    "[64:ff9b:1::a00:1]",
+    "[2001:0:4136:e378:8000:63bf:80ff:fffe]",
+    "[100::1]",
   ];
   it.each(literals)("refuses %s before connecting", async (host) => {
     const p = await peer(ok);
@@ -188,6 +197,74 @@ describe("guarded fetch refusals", () => {
     expect(() => createGuardedFetch({ allowHosts: ["10.0.0.0/99"] })).toThrow(OpenConnectError);
     expect(() => createGuardedFetch({ allowHosts: ["https://svc.test"] })).toThrow(OpenConnectError);
   });
+
+  const openRanges = [
+    "0.0.0.0/0",
+    "::/0",
+    "::ffff:0:0/96",
+    "10.0.0.0/0",
+    "203.0.113.0/24",
+    "[2001:db8::]/32",
+  ];
+  it.each(openRanges)("refuses allowHosts range %s, which reaches public addresses", (range) => {
+    expect(() => createGuardedFetch({ allowHosts: [range] })).toThrow(
+      expect.objectContaining({ code: "config_error" }),
+    );
+  });
+
+  it("refuses an allowHosts range with bits set past its prefix", () => {
+    expect(() => hostAllowance(["10.0.0.1/8"])).toThrow(/isn't a network address/);
+    expect(() => hostAllowance(["fd00::1/8"])).toThrow(/isn't a network address/);
+  });
+
+  it("refuses an allowHosts address with a zone id instead of dropping the zone", () => {
+    expect(() => hostAllowance(["fe80::1%eth0"])).toThrow(expect.objectContaining({ code: "config_error" }));
+  });
+
+  it.each([Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY])("refuses maxBytes %s", (maxBytes) => {
+    expect(() => createGuardedFetch({ maxBytes })).toThrow(expect.objectContaining({ code: "config_error" }));
+  });
+
+  it("refuses a status outside 200 to 599 with a plain message", async () => {
+    const p = await peer((req) => {
+      req.socket.end("HTTP/1.1 600 Odd\r\ncontent-length: 2\r\n\r\nhi");
+    });
+    const error = await refused(
+      createGuardedFetch({ allowHosts: ["127.0.0.1"] })(`http://127.0.0.1:${p.port}/`),
+    );
+    expect(error.message).toMatch(/status 600/);
+  });
+
+  it.each(["Bearer secret-token\nX", "Bearer secret-token\u0100"])(
+    "never repeats a header value from a request that can't be built (%j)",
+    async (value) => {
+      const error = await createGuardedFetch()("https://example.com/", {
+        headers: { authorization: value },
+      }).catch((e: unknown) => e);
+      expect(String(error)).not.toContain("secret-token");
+      expect((error as Error).cause).toBeUndefined();
+      expect(error).toBeInstanceOf(GuardedFetchError);
+      expect(error).toBeInstanceOf(TypeError);
+      expect(dns.calls).toEqual([]);
+    },
+  );
+
+  it("names no host or address when the connection fails, and keeps no cause", async () => {
+    const p = await peer(ok);
+    const port = p.port;
+    await new Promise((done) => servers.pop()!.close(done));
+    dns.answers.set("svc.test", [["127.0.0.1"]]);
+    const error = await createGuardedFetch({ allowHosts: ["svc.test"] })(
+      `http://svc.test:${port}/x?code=secret-code`,
+      {
+        headers: { authorization: "Bearer secret-token" },
+      },
+    ).catch((e: unknown) => e);
+    expect((error as Error).cause).toBeUndefined();
+    expect(String(error)).not.toMatch(/svc\.test|127\.0\.0\.1|secret|code=/);
+    expect(error).toBeInstanceOf(GuardedFetchError);
+    expect((error as Error).message).toMatch(/ECONNREFUSED/);
+  });
 });
 
 describe("guarded fetch", () => {
@@ -219,6 +296,40 @@ describe("guarded fetch", () => {
     expect(await response.text()).toBe("at /new");
     expect(p.seen).toEqual(["POST /old", "POST /new"]);
     expect(p.bodies).toEqual(["payload", "payload"]);
+  });
+
+  it("returns a 3xx that isn't a redirect status as the answer", async () => {
+    const p = await peer((_req, res) => res.writeHead(300, { location: "/other" }).end("choices"));
+    const response = await createGuardedFetch({ allowHosts: ["127.0.0.1"] })(`http://127.0.0.1:${p.port}/`);
+    expect(response.status).toBe(300);
+    expect(p.seen).toEqual(["GET /"]);
+  });
+
+  it("drops the body headers, content-location included, when a 303 turns a POST into a GET", async () => {
+    const p = await peer((req, res) => {
+      if (req.url === "/form") res.writeHead(303, { location: "/done" }).end();
+      else res.end("done");
+    });
+    const guarded = createGuardedFetch({ allowHosts: ["127.0.0.1"] });
+    await guarded(`http://127.0.0.1:${p.port}/form`, {
+      method: "POST",
+      body: "{}",
+      headers: {
+        "content-type": "application/json",
+        "content-location": "/form/1",
+        authorization: "Bearer t",
+      },
+    });
+    expect(p.seen).toEqual(["POST /form", "GET /done"]);
+    expect(p.headers[1]).not.toHaveProperty("content-type");
+    expect(p.headers[1]).not.toHaveProperty("content-location");
+    expect(p.headers[1]?.authorization).toBe("Bearer t");
+  });
+
+  it("takes a bracketed IPv6 range in allowHosts", () => {
+    const allow = hostAllowance(["[fd00::]/8"]);
+    expect(allow.host("fd00::1")).toBe(true);
+    expect(allow.host("fe80::1")).toBe(false);
   });
 
   it("hands back the redirect itself when asked for manual redirects", async () => {

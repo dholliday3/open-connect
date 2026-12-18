@@ -104,18 +104,12 @@ export function mcpServerMatches(binding: McpBinding, provider: ResolvedProvider
   return sameUrl(binding.serverUrl, mcpServerUrl(provider));
 }
 
-/** Dev mode: the configured MCP server is on loopback, so its authorization server may be local too. */
-function devMode(serverUrl: string): boolean {
-  try {
-    return isLoopbackHost(hostOf(new URL(serverUrl)));
-  } catch {
-    return false;
-  }
-}
-
-function allowanceFor(provider: ResolvedProvider): HostAllowance {
-  return devMode(mcpServerUrl(provider)) ? DEV_ALLOWANCE : NO_ALLOWANCE;
-}
+/**
+ * The largest MCP auth response open-connect reads, after decompression. Our choice, not a published limit:
+ * protected-resource and authorization-server metadata, registrations and token responses are JSON of a few
+ * KB, so 1 MiB leaves ample room while a compressed bomb can't fill memory.
+ */
+export const MCP_MAX_BYTES = 1024 * 1024;
 
 /** Discovery, registration and the token calls for MCP connections, through the MCP SDK's client auth. */
 export function createMcp(deps: {
@@ -125,13 +119,37 @@ export function createMcp(deps: {
   storage: Storage;
   now: () => number;
   callbackUrl: string;
+  /**
+   * Dev mode for a loopback MCP server URL: its authorization server may be local and use http. Set it
+   * only when every MCP server URL comes from code-defined config. A URL supplied at runtime (an admin's
+   * settings, a database row) must never get dev mode, since a stored loopback URL would turn the guard off.
+   */
+  loopbackDevMode: boolean;
 }) {
   const { keyring, storage, callbackUrl } = deps;
 
   // Without an injected fetch, calls go through the pinned fetch, so the address checked is the address
   // connected to. An injected fetch (tests, custom transports) gets the same rules with a lookup before each hop.
-  const strictFetch = deps.fetch ? checkedFetch(deps.fetch, NO_ALLOWANCE, true) : pinnedFetch(NO_ALLOWANCE);
-  const devFetch = deps.fetch ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false) : pinnedFetch(DEV_ALLOWANCE);
+  const strictFetch = deps.fetch
+    ? checkedFetch(deps.fetch, NO_ALLOWANCE, true, MCP_MAX_BYTES)
+    : pinnedFetch(NO_ALLOWANCE, MCP_MAX_BYTES);
+  const devFetch = deps.fetch
+    ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
+    : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
+
+  /** Dev mode: allowed by the caller, and the configured MCP server is on loopback. */
+  function devMode(provider: ResolvedProvider): boolean {
+    if (!deps.loopbackDevMode) return false;
+    try {
+      return isLoopbackHost(hostOf(new URL(mcpServerUrl(provider))));
+    } catch {
+      return false;
+    }
+  }
+
+  function allowanceFor(provider: ResolvedProvider): HostAllowance {
+    return devMode(provider) ? DEV_ALLOWANCE : NO_ALLOWANCE;
+  }
 
   /**
    * Runs SDK calls through the guarded fetch: the provider timeout, the host rules on every URL the SDK
@@ -139,7 +157,7 @@ export function createMcp(deps: {
    * or a client secret. A failure keeps only the HTTP status and the OAuth error code.
    */
   async function call<T>(provider: ResolvedProvider, fn: (fetchFn: typeof fetch) => Promise<T>): Promise<T> {
-    const guardedFetch = devMode(mcpServerUrl(provider)) ? devFetch : strictFetch;
+    const guardedFetch = devMode(provider) ? devFetch : strictFetch;
     let status = 0;
     const fetchFn: typeof fetch = async (input, init) => {
       try {

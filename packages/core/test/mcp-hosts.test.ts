@@ -1,6 +1,12 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createGzip } from "node:zlib";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { catalog } from "../src/catalog.js";
+import { Keyring } from "../src/crypto.js";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createMcp, MCP_MAX_BYTES } from "../src/mcp.js";
 import { memoryStorage } from "../src/storage.js";
 import { alice, key } from "./helpers.js";
 
@@ -204,5 +210,97 @@ describe("MCP hosts outside dev mode", () => {
     const s = stub(AS);
     expect((await refusal(s)).message).toMatch(/didn't resolve/);
     expect(s.requests.some((url) => url.startsWith(AS))).toBe(false);
+  });
+});
+
+describe("MCP response size", () => {
+  it("refuses a gzip bomb from a loopback MCP server without inflating it into memory", async () => {
+    // 256 MiB of zeros gzips to about 250 KB; undici decompresses it as the body is read.
+    const gzip = createGzip();
+    const parts: Buffer[] = [];
+    gzip.on("data", (chunk: Buffer) => parts.push(chunk));
+    const zeros = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < 256; i++) gzip.write(zeros);
+    await new Promise((done) => gzip.end(done));
+    const bomb = Buffer.concat(parts);
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" }).end(bomb);
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    try {
+      const engine = createEngine({
+        storage: memoryStorage(),
+        encryptionKeys: { current: "k1", keys: { k1: key() } },
+        baseUrl: "https://app.example.com/connect",
+        connections: {
+          linear: {
+            provider: "linear-mcp",
+            overrides: { mcp_server_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` },
+          },
+        },
+      });
+      const link = await engine.connectUrl({ connection: "linear", principal: alice });
+      const before = process.memoryUsage().rss;
+      const refused = await engine.beginConnect(new URL(link).searchParams.get("session")!).catch((e) => e);
+      const grew = process.memoryUsage().rss - before;
+      expect(grew).toBeLessThan(64 * 1024 * 1024);
+      expect(refused).toBeInstanceOf(Refusal);
+      expect((refused as Refusal).message).toMatch(new RegExp(`more than ${MCP_MAX_BYTES} bytes`));
+    } finally {
+      server.closeAllConnections();
+      await new Promise((done) => server.close(done));
+    }
+  });
+
+  it("stops reading an injected fetch's body past the cap", async () => {
+    const total = 8 * MCP_MAX_BYTES;
+    let pulled = 0;
+    const s = stub(AS);
+    const inner = s.fetch;
+    s.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (!url.pathname.startsWith("/.well-known/oauth-protected-resource")) return inner(input, init);
+      const chunk = new Uint8Array(64 * 1024).fill(0x20);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled >= total) return controller.close();
+          pulled += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+      });
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    };
+    const refused = await refusal(s);
+    expect(refused.message).toMatch(new RegExp(`more than ${MCP_MAX_BYTES} bytes`));
+    expect(pulled).toBeLessThan(total);
+  });
+});
+
+describe("MCP dev mode", () => {
+  it("applies to a loopback server URL only when the caller says the URL came from code", async () => {
+    const provider = catalog.get("linear-mcp", { overrides: { mcp_server_url: "http://127.0.0.1:9/mcp" } });
+    const requests: string[] = [];
+    const mcpWith = (loopbackDevMode: boolean) =>
+      createMcp({
+        fetch: async (input) => {
+          requests.push(String(input));
+          return new Response(null, { status: 404 });
+        },
+        keyring: new Keyring({ current: "k1", keys: { k1: key() } }),
+        storage: memoryStorage(),
+        now: Date.now,
+        callbackUrl: "https://app.example.com/connect/callback",
+        loopbackDevMode,
+      });
+    const refused = await mcpWith(false)
+      .discover(provider)
+      .catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(Refusal);
+    expect((refused as Refusal).message).toMatch(/isn't https/);
+    expect(requests).toEqual([]);
+    await mcpWith(true)
+      .discover(provider)
+      .catch(() => undefined);
+    expect(requests.length).toBeGreaterThan(0);
   });
 });
