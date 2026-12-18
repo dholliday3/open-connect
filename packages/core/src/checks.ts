@@ -1,4 +1,5 @@
-import type { AccessResult, Engine } from "./engine.js";
+import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed } from "./connectors.js";
+import type { AccessResult, ConnectSessionInput, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
 import type { CredentialRow } from "./storage.js";
@@ -29,6 +30,7 @@ function isStringList(value: unknown): value is string[] {
 /** The grant check, the scope check, token() and listTools() (design §3). */
 export function createChecks(engine: Engine, github = createGitHub(engine)) {
   const { options } = engine;
+  // Checked once here; a connector's tool and grants are built by the engine and need no check.
   const tools = options.tools ?? {};
   const grants = options.grants ?? {};
 
@@ -48,6 +50,12 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     }
     if (typeof tool.capability !== "string" || tool.capability === "") {
       throw new OpenConnectError("config_error", `Tool "${name}" needs a capability.`);
+    }
+    if (tool.capability.startsWith(CONNECTOR_CAPABILITY_PREFIX)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Tool "${name}" uses capability "${tool.capability}", but "${CONNECTOR_CAPABILITY_PREFIX}" capabilities belong to self-serve connectors, which grant them. Pick another capability.`,
+      );
     }
     if (tool.scopes !== undefined && !isStringList(tool.scopes)) {
       throw new OpenConnectError("config_error", `Tool "${name}" has scopes that aren't a list of strings.`);
@@ -97,6 +105,12 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     if (!isStringList(holders)) {
       throw new OpenConnectError("config_error", `Grant "${capability}" isn't a list of strings.`);
     }
+    if (capability.startsWith(CONNECTOR_CAPABILITY_PREFIX)) {
+      throw new OpenConnectError(
+        "config_error",
+        `Grant "${capability}": "${CONNECTOR_CAPABILITY_PREFIX}" capabilities belong to self-serve connectors. Grant a connector with its allowedGroups instead.`,
+      );
+    }
   }
 
   /** "github" for a github-app connection; the engine refused any other APP one at startup. A connection the catalog can't load fails later, at use. */
@@ -109,7 +123,8 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
   }
 
   function toolNamed(name: string): ToolDefinition | undefined {
-    return Object.hasOwn(tools, name) ? tools[name] : undefined;
+    const all = engine.tools();
+    return Object.hasOwn(all, name) ? all[name] : undefined;
   }
 
   async function holders(principal: Principal): Promise<Set<string>> {
@@ -127,8 +142,51 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
   }
 
   function granted(tool: ToolDefinition, keys: Set<string>): boolean {
-    const allowed = Object.hasOwn(grants, tool.capability) ? (grants[tool.capability] ?? []) : [];
+    const all = engine.grants();
+    const allowed = Object.hasOwn(all, tool.capability) ? (all[tool.capability] ?? []) : [];
     return allowed.some((entry) => keys.has(entry));
+  }
+
+  /**
+   * Whether the principal holds a capability through the grants written in code. Admin rights are
+   * checked this way so that nothing stored in the database can grant them.
+   */
+  async function holdsStatic(principal: Principal, capability: string): Promise<boolean> {
+    if (!validPrincipal(principal)) return false;
+    const keys = await holders(principal);
+    const allowed = Object.hasOwn(grants, capability) ? (grants[capability] ?? []) : [];
+    return allowed.some((entry) => keys.has(entry));
+  }
+
+  /** Whether holders (from holders()) include one the tool's capability is granted to, in code or by its connector. */
+  function mayUse(keys: Set<string>, name: string): boolean {
+    const tool = toolNamed(name);
+    return !!tool && granted(tool, keys);
+  }
+
+  /**
+   * A connector's tool filter, checked once the grant check passed. The token reaches the whole MCP
+   * server, so the caller must also keep the model to the tools it asked for; this refuses the token
+   * to a caller that names a blocked tool, or names none when the connector has a filter.
+   */
+  function filterCheck(request: TokenRequest): void {
+    if (request.remoteTool !== undefined && !isToolName(request.remoteTool)) {
+      throw new Refusal(
+        "not_granted",
+        'remoteTool must be a tool name: 1 to 128 letters, digits, "_", "-" or ".".',
+      );
+    }
+    if (engine.isStatic(request.connection)) return;
+    const loaded = engine.connectors().get(request.connection);
+    if (!loaded) return;
+    if (!remoteToolAllowed(loaded.def.toolFilter, request.remoteTool)) {
+      throw new Refusal(
+        "not_granted",
+        request.remoteTool === undefined
+          ? `Connector "${request.connection}" allows only some of its tools, so the request must name the remote tool (remoteTool).`
+          : `Connector "${request.connection}" doesn't allow the remote tool "${request.remoteTool}". Ask an admin to allow it.`,
+      );
+    }
   }
 
   /** Whose credential a tool uses. Anything but these three was refused at startup. */
@@ -213,11 +271,17 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       action: "token",
       connection: String(request?.connection),
       tool: String(request?.tool),
+      // Only a well-formed name for a connector, where it decides: the audit log keeps no free text.
+      ...(isToolName(request?.remoteTool) && !engine.isStatic(String(request?.connection))
+        ? { remoteTool: request.remoteTool }
+        : {}),
       ...(validPrincipal(request?.principal) ? { principal: request.principal } : {}),
       ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };
     try {
+      await engine.ensureDefinitions();
       const tool = await grantCheck(request);
+      filterCheck(request);
       const links = request.refusalLinks !== false;
       if (appMode(request.connection) === "github") {
         const result = await github.installationToken(request, tool, owner(tool, request.principal));
@@ -295,9 +359,10 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
 
   async function usableTools(principal: Principal): Promise<string[]> {
     if (!validPrincipal(principal)) return [];
+    await engine.ensureDefinitions();
     const keys = await holders(principal);
     const names: string[] = [];
-    for (const [name, tool] of Object.entries(tools).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [name, tool] of Object.entries(engine.tools()).sort(([a], [b]) => a.localeCompare(b))) {
       if (!granted(tool, keys)) continue;
       // Signed providers have nothing stored: usable when the principal maps to whoever the token acts as.
       if (engine.isSigned(tool.connection)) {
@@ -324,11 +389,73 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         names.push(name);
         continue;
       }
-      if (row?.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row))
+      if (
+        row?.status === "active" &&
+        engine.rowBelongs(tool.connection, row) &&
+        missingScopes(tool, row).length === 0 &&
+        !deadEnd(row)
+      )
         names.push(name);
     }
     return names;
   }
 
-  return { token, listTools };
+  /**
+   * Where a principal stands with one tool's credential, the way token() would find it, without
+   * calling the provider: connected, not connected, or connected in a way token() refuses (revoked,
+   * missing a scope, expired with no refresh token).
+   */
+  async function credentialStatus(
+    name: string,
+    principal: Principal,
+  ): Promise<"connected" | "not_connected" | "reconsent_required"> {
+    const tool = toolNamed(name);
+    if (!tool) return "not_connected";
+    const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
+    // A row made for another connector id is deleted on use, so it counts as none.
+    if (!row || !engine.rowBelongs(tool.connection, row)) return "not_connected";
+    const usable = row.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row);
+    return usable ? "connected" : "reconsent_required";
+  }
+
+  /**
+   * A connect link. For a self-serve connector, only for a principal that may use it (never for
+   * someone else's personal connector, or one not granted to it), or for an org app connector's
+   * shared credential, which the app principal holds for everyone granted it.
+   */
+  async function connectUrl(input: ConnectSessionInput): Promise<string> {
+    await engine.ensureDefinitions();
+    const connection = input?.connection;
+    const loaded =
+      typeof connection === "string" && !engine.isStatic(connection)
+        ? engine.connectors().get(connection)
+        : undefined;
+    if (loaded) {
+      const principal = input.principal;
+      const shared =
+        loaded.def.authMode === "app" &&
+        loaded.def.ownerScope === "org" &&
+        principal?.type === "app" &&
+        principal.id === APP_PRINCIPAL.id;
+      if (!shared && (!validPrincipal(principal) || !mayUse(await holders(principal), loaded.def.slug))) {
+        throw new Refusal(
+          "not_granted",
+          "This principal may not use this connector, so it gets no link to connect it.",
+        );
+      }
+    }
+    return engine.connectUrl(input);
+  }
+
+  return {
+    token,
+    listTools,
+    holdsStatic,
+    mayUse,
+    asRefusal,
+    holders,
+    credentialStatus,
+    validPrincipal,
+    connectUrl,
+  };
 }

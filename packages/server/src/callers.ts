@@ -10,6 +10,10 @@ export interface Caller {
   refusalLinks: boolean;
   /** May make links for, and revoke, the shared app credential. */
   manageShared: boolean;
+  /** May use every self-serve connector. */
+  connectors: boolean;
+  /** May call the connector admin routes. */
+  manageConnectors: boolean;
 }
 
 /** The sha256 of a service token, as hex: what the config stores. */
@@ -51,7 +55,7 @@ export function callerTable(
         `Caller "${name}" has a token shorter than ${MIN_TOKEN_LENGTH} characters. Make one with \`open-connect-server new-token\`.`,
       );
     }
-    for (const flag of ["refusalLinks", "manageShared"] as const) {
+    for (const flag of ["refusalLinks", "manageShared", "connectors", "manageConnectors"] as const) {
       if (config[flag] !== undefined && typeof config[flag] !== "boolean") {
         throw new OpenConnectError(
           "config_error",
@@ -83,6 +87,8 @@ export function callerTable(
         connections: new Set(config.connections),
         refusalLinks: config.refusalLinks === true,
         manageShared: config.manageShared === true,
+        connectors: config.connectors === true,
+        manageConnectors: config.manageConnectors === true,
       },
       hash,
     });

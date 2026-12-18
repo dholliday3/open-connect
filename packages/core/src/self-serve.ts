@@ -1,0 +1,374 @@
+import type { createChecks } from "./checks.js";
+import {
+  ADMIN_CAPABILITY,
+  type AvailableConnector,
+  type ConnectorDefinition,
+  type ConnectorFields,
+  type ConnectorInfo,
+  type ConnectorPolicy,
+  connectorInfo,
+  parseConnectorInput,
+  policyFor,
+  storableText,
+} from "./connectors.js";
+import { connectorAad, randomToken } from "./crypto.js";
+import type { Engine } from "./engine.js";
+import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { checkSlug, DefinitionsMissingError } from "./storage.js";
+import { type Principal, principalKey } from "./types.js";
+
+type Checks = ReturnType<typeof createChecks>;
+
+/** Who made a request to the admin API, for the audit log. */
+export interface AdminCallOptions {
+  /** The service caller's name, recorded with the audit event. */
+  caller?: string;
+}
+
+export interface SaveConnectorOptions extends AdminCallOptions {
+  /**
+   * The revision the admin's edit was based on (from listConnectors). When another write landed
+   * since, the save is refused with a `conflict` error instead of overwriting it.
+   */
+  expectedRevision?: number;
+}
+
+/**
+ * The fields that decide where a connector's tokens come from and whose they are. When one changes,
+ * the connector gets a new id, so credentials made for the old target are never used for the new one.
+ */
+function target(def: ConnectorFields): string {
+  return JSON.stringify([
+    def.protocol,
+    def.provider ?? null,
+    def.url ?? null,
+    def.authMode,
+    def.clientId ?? null,
+    def.authorizationServer ?? null,
+    def.ownerScope,
+    def.owner ? principalKey(def.owner) : null,
+  ]);
+}
+
+/**
+ * Self-serve connectors: the admin API that stores them and the reads a person's app uses. Org
+ * connectors need the `open-connect:admin` capability, which only grants written in code can give.
+ */
+export function createSelfServe(engine: Engine, checks: Checks) {
+  const { storage, keyring, options } = engine;
+
+  function isAdmin(actor: Principal): Promise<boolean> {
+    return checks.holdsStatic(actor, ADMIN_CAPABILITY);
+  }
+
+  function owns(actor: Principal, def: Pick<ConnectorFields, "ownerScope" | "owner">): boolean {
+    return def.ownerScope === "user" && !!def.owner && principalKey(def.owner) === principalKey(actor);
+  }
+
+  /**
+   * Refuses unless the actor may write this connector, as it is now and as it would become (null
+   * for a delete). A non-admin may delete only a connector that exists and is theirs, so the
+   * answer doesn't tell them whether someone else's slug exists.
+   */
+  async function authorize(
+    actor: Principal,
+    next: Pick<ConnectorFields, "ownerScope" | "owner"> | null,
+    existing: ConnectorDefinition | null,
+  ): Promise<void> {
+    if (await isAdmin(actor)) return;
+    const mine =
+      next === null
+        ? existing !== null && owns(actor, existing)
+        : owns(actor, next) && (existing === null || owns(actor, existing));
+    if (options.allowUserConnectors === true && mine) return;
+    throw new Refusal(
+      "not_granted",
+      options.allowUserConnectors === true
+        ? `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", so it may only manage its own personal connectors.`
+        : `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", which managing connectors needs. Ask an operator to grant it in code.`,
+    );
+  }
+
+  /** A principal storage can record as it is (as createdBy, or in the audit log). */
+  function storable(actor: Principal): boolean {
+    return checks.validPrincipal(actor) && storableText(actor.id);
+  }
+
+  function checkActor(actor: Principal): void {
+    if (!storable(actor)) {
+      throw new OpenConnectError(
+        "bad_request",
+        "The actor needs a type (user, agent or app) and an id with no NUL or unpaired surrogate.",
+      );
+    }
+  }
+
+  function infoOf(def: ConnectorDefinition): ConnectorInfo {
+    return connectorInfo(def, engine.connectors().get(def.slug)?.problem);
+  }
+
+  /**
+   * Deletes every principal's credential for a connector (and its MCP client registrations), revoking
+   * at the provider where the catalog names a revoke URL. Rows another connector id stamped are
+   * removed too: nothing stored under this slug may outlive the connector it was made for.
+   */
+  async function purge(slug: string, caller: string | undefined): Promise<number> {
+    let deleted = 0;
+    for (const row of await storage.listCredentials({ connection: slug })) {
+      let gone = false;
+      if (engine.hasConnection(slug) && engine.rowBelongs(slug, row)) {
+        try {
+          gone = (await engine.disconnect(slug, row.principal)).deleted;
+        } catch (error) {
+          // Revoking is best effort; the row goes either way.
+          engine.report(error);
+        }
+      }
+      if (!gone) {
+        gone = await storage.withCredentialLock(slug, row.principal, () =>
+          storage.deleteCredential(slug, row.principal),
+        );
+        if (gone) {
+          await engine.audit({
+            action: "disconnect",
+            decision: "allowed",
+            connection: slug,
+            principal: row.principal,
+            ...(caller !== undefined ? { caller } : {}),
+          });
+        }
+      }
+      if (gone) deleted++;
+    }
+    for (const registration of await storage.listRegistrations()) {
+      if (registration.connection === slug) {
+        await storage.deleteRegistration(slug, registration.issuer, registration.clientId);
+      }
+    }
+    return deleted;
+  }
+
+  /** Admin calls before migrate has added the connector tables: unavailable, not a config error. */
+  function missingAsUnavailable(error: unknown): unknown {
+    return error instanceof DefinitionsMissingError
+      ? new Refusal("unavailable", "Connectors can't be stored or read until an operator runs migrate.")
+      : error;
+  }
+
+  async function audited<T>(
+    event: { action: string; connection: string; actor: Principal; caller?: string },
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const base = {
+      action: event.action,
+      connection: event.connection,
+      ...(storable(event.actor) ? { principal: event.actor } : {}),
+      ...(event.caller !== undefined ? { caller: event.caller } : {}),
+    };
+    try {
+      const result = await run().catch((error: unknown) => {
+        throw missingAsUnavailable(error);
+      });
+      await engine.audit({ ...base, decision: "allowed" });
+      return result;
+    } catch (error) {
+      // The code only: a message could repeat what the admin sent.
+      const code = isRefusal(error)
+        ? error.code
+        : error instanceof OpenConnectError
+          ? error.code
+          : "unavailable";
+      await engine
+        .audit({ ...base, decision: "refused", code })
+        .catch((auditError) => engine.report(auditError));
+      throw error;
+    }
+  }
+
+  /** Every stored connector, with whether the engine uses it. Reads never include a client secret. */
+  async function listConnectors(): Promise<{ revision: number; connectors: ConnectorInfo[] }> {
+    try {
+      await engine.ensureDefinitions(true);
+      const revision = await storage.definitionsRevision();
+      const rows = await storage.listDefinitions();
+      return { revision, connectors: rows.map(infoOf) };
+    } catch (error) {
+      throw missingAsUnavailable(error);
+    }
+  }
+
+  async function getConnector(slug: string): Promise<ConnectorInfo | null> {
+    checkSlug(slug);
+    try {
+      await engine.ensureDefinitions();
+      const row = await storage.getDefinition(slug);
+      return row ? infoOf(row) : null;
+    } catch (error) {
+      throw missingAsUnavailable(error);
+    }
+  }
+
+  /**
+   * Creates or replaces a connector. The whole connector is sent each time; a clientSecret left out
+   * keeps the stored one while the connector points at the same place, and `null` removes it.
+   */
+  async function saveConnector(
+    input: unknown,
+    actor: Principal,
+    opts: SaveConnectorOptions = {},
+  ): Promise<{ revision: number; connector: ConnectorInfo }> {
+    const slug =
+      input && typeof input === "object" && typeof (input as { slug?: unknown }).slug === "string"
+        ? (input as { slug: string }).slug
+        : "";
+    return audited({ action: "connector_save", connection: slug, actor, caller: opts.caller }, async () => {
+      checkActor(actor);
+      if (
+        opts.expectedRevision !== undefined &&
+        (!Number.isSafeInteger(opts.expectedRevision) || opts.expectedRevision < 0)
+      ) {
+        throw new OpenConnectError("bad_request", "expectedRevision must be a whole number, 0 or more.");
+      }
+      const { fields, clientSecret } = parseConnectorInput(input);
+      const existing = await storage.getDefinition(fields.slug);
+      await authorize(actor, fields, existing);
+      const moved = existing !== null && target(existing) !== target(fields);
+      const kept = clientSecret === undefined && existing !== null && !moved ? existing.clientSecret : null;
+      const secret =
+        typeof clientSecret === "string" ? keyring.seal(clientSecret, connectorAad(fields.slug)) : kept;
+      engine.checkConnector(fields, secret !== null);
+      const at = engine.now();
+      const row: Omit<ConnectorDefinition, "version"> = {
+        ...fields,
+        id: existing && !moved ? existing.id : randomToken(),
+        clientSecret: secret,
+        createdBy: existing?.createdBy ?? actor,
+        createdAt: existing?.createdAt ?? at,
+        updatedAt: at,
+      };
+      // Written only while the row is still the one authorized above (or still absent).
+      const saved = await storage.saveDefinition(row, {
+        expectedVersion: existing?.version ?? null,
+        ...(opts.expectedRevision !== undefined ? { expectedRevision: opts.expectedRevision } : {}),
+        ...(fields.ownerScope === "user" ? { ownerLimit: engine.maxUserConnectorsPerOwner } : {}),
+      });
+      if ("refused" in saved) {
+        if (saved.refused === "owner_limit") {
+          throw new Refusal(
+            "not_granted",
+            `This owner already has ${engine.maxUserConnectorsPerOwner} personal connectors, the most allowed. Delete one first.`,
+          );
+        }
+        throw new OpenConnectError(
+          "conflict",
+          "The connectors changed since this edit was loaded. Load them again and redo the edit.",
+        );
+      }
+      const { revision } = saved;
+      const def: ConnectorDefinition = { ...row, version: revision };
+      await engine.ensureDefinitions(true);
+      // A repointed connector's credentials can't be used (their id is the old one); delete them too.
+      if (moved) await purge(fields.slug, opts.caller);
+      return { revision, connector: infoOf(def) };
+    });
+  }
+
+  /** Deletes a connector and every credential stored for it. */
+  async function deleteConnector(
+    slug: string,
+    actor: Principal,
+    opts: AdminCallOptions = {},
+  ): Promise<{ deleted: boolean; credentialsDeleted: number }> {
+    return audited(
+      { action: "connector_delete", connection: String(slug), actor, caller: opts.caller },
+      async () => {
+        checkActor(actor);
+        checkSlug(slug);
+        const existing = await storage.getDefinition(slug);
+        await authorize(actor, null, existing);
+        if (!existing) return { deleted: false, credentialsDeleted: 0 };
+        // Revoke while the connector still exists (the revoke needs its client), then forget it.
+        await engine.ensureDefinitions(true);
+        const credentialsDeleted = await purge(slug, opts.caller);
+        const deleted = await storage.deleteDefinition(slug, { expectedVersion: existing.version });
+        if (!deleted && (await storage.getDefinition(slug)) !== null) {
+          throw new OpenConnectError(
+            "conflict",
+            "The connector changed since it was loaded. Load it again before deleting it.",
+          );
+        }
+        await engine.ensureDefinitions(true);
+        // A connect that finished between the purge and the delete stamped the old id; remove it too.
+        const late = await purge(slug, opts.caller);
+        return { deleted, credentialsDeleted: credentialsDeleted + late };
+      },
+    );
+  }
+
+  /** The connectors this principal may use, each with where the principal stands with it. */
+  async function listAvailableConnectors(principal: Principal): Promise<AvailableConnector[]> {
+    try {
+      checkActor(principal);
+      await engine.ensureDefinitions();
+      const keys = await checks.holders(principal);
+      const out: AvailableConnector[] = [];
+      for (const [slug, loaded] of [...engine.connectors()].sort(([a], [b]) => a.localeCompare(b))) {
+        if (loaded.problem !== undefined || !checks.mayUse(keys, slug)) continue;
+        const { def } = loaded;
+        out.push({
+          slug,
+          name: def.name,
+          ...(def.description !== undefined ? { description: def.description } : {}),
+          protocol: def.protocol,
+          authMode: def.authMode,
+          status: await checks.credentialStatus(slug, principal),
+          canConnect: def.authMode === "user" && principal.type !== "app" && engine.hasConnectFlow(slug),
+        });
+      }
+      return out;
+    } catch (error) {
+      if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
+      throw checks.asRefusal(error);
+    }
+  }
+
+  /**
+   * What the caller must enforce for one remote tool of a connector: approval and DM-only. Refused
+   * (not_granted) unless the principal may use the connector, with the same answer whether or not
+   * one of that name exists. open-connect never runs tools, so it can't enforce these.
+   */
+  async function connectorPolicy(
+    slug: string,
+    principal: Principal,
+    remoteTool?: string,
+  ): Promise<ConnectorPolicy> {
+    if (remoteTool !== undefined && typeof remoteTool !== "string") {
+      throw new OpenConnectError("bad_request", "remoteTool must be a string.");
+    }
+    try {
+      checkActor(principal);
+      await engine.ensureDefinitions();
+      const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
+      if (loaded && loaded.problem === undefined && checks.mayUse(await checks.holders(principal), slug)) {
+        return policyFor(loaded.def, remoteTool);
+      }
+    } catch (error) {
+      if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
+      throw checks.asRefusal(error);
+    }
+    throw new Refusal("not_granted", `This ${principal.type} may not use a connector of that name.`);
+  }
+
+  return {
+    admin: {
+      listConnectors,
+      getConnector,
+      saveConnector,
+      deleteConnector,
+      /** Whether the principal holds open-connect:admin, through a grant in code. */
+      isAdmin,
+    },
+    listAvailableConnectors,
+    connectorPolicy,
+  };
+}

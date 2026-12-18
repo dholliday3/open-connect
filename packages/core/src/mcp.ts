@@ -41,6 +41,11 @@ export interface McpBinding {
   clientId: string;
   /** How the client authenticates at the token endpoint. */
   authMethod: string;
+  /**
+   * The client was registered ahead of time (the connection names it). Its secret is never copied
+   * into a flow or a credential: each exchange and refresh reads the connection's current one.
+   */
+  preRegistered?: boolean;
 }
 
 /** The OAuth client open-connect uses with one authorization server. */
@@ -50,6 +55,8 @@ export interface McpClient {
   authMethod: string;
   /** A dynamic registration (one that open-connect stored), not a client ID metadata document. */
   registered: boolean;
+  /** Registered ahead of time: the connection names the client id (and secret, if it has one). */
+  preRegistered?: boolean;
 }
 
 export interface McpServer {
@@ -91,7 +98,7 @@ export function mcpBinding(metadata: Record<string, unknown>): McpBinding | unde
   return fields.every((field) => typeof b[field] === "string") ? (b as unknown as McpBinding) : undefined;
 }
 
-function sameUrl(a: string, b: string): boolean {
+export function sameUrl(a: string, b: string): boolean {
   try {
     return new URL(a).href.replace(/\/$/, "") === new URL(b).href.replace(/\/$/, "");
   } catch {
@@ -125,14 +132,17 @@ export function createMcp(deps: {
    * settings, a database row) must never get dev mode, since a stored loopback URL would turn the guard off.
    */
   loopbackDevMode: boolean;
+  /** Hosts the operator lets through outside dev mode (the engine's allowHosts). */
+  allowance?: HostAllowance;
 }) {
   const { keyring, storage, callbackUrl } = deps;
+  const allowance = deps.allowance ?? NO_ALLOWANCE;
 
   // Without an injected fetch, calls go through the pinned fetch, so the address checked is the address
   // connected to. An injected fetch (tests, custom transports) gets the same rules with a lookup before each hop.
   const strictFetch = deps.fetch
-    ? checkedFetch(deps.fetch, NO_ALLOWANCE, true, MCP_MAX_BYTES)
-    : pinnedFetch(NO_ALLOWANCE, MCP_MAX_BYTES);
+    ? checkedFetch(deps.fetch, allowance, true, MCP_MAX_BYTES)
+    : pinnedFetch(allowance, MCP_MAX_BYTES);
   const devFetch = deps.fetch
     ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
     : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
@@ -148,7 +158,7 @@ export function createMcp(deps: {
   }
 
   function allowanceFor(provider: ResolvedProvider): HostAllowance {
-    return devMode(provider) ? DEV_ALLOWANCE : NO_ALLOWANCE;
+    return devMode(provider) ? DEV_ALLOWANCE : allowance;
   }
 
   /**
@@ -324,10 +334,26 @@ export function createMcp(deps: {
     provider: ResolvedProvider,
     server: McpServer,
   ): Promise<McpClient> {
+    // A client registered ahead of time: the connection names it, so nothing is registered. Its
+    // secret stays in the connection: exchange and refresh are handed the current one.
+    if (def.clientId !== undefined) {
+      if (def.authorizationServer !== undefined && !sameUrl(def.authorizationServer, server.issuer)) {
+        throw refuse(
+          provider,
+          "names an authorization server other than the one this connection's client is registered with, so open-connect won't sign in there. Check the MCP server URL, or authorizationServer.",
+        );
+      }
+      return {
+        clientId: def.clientId,
+        authMethod: def.clientSecret ? chooseAuthMethod(server.metadata) : "none",
+        registered: false,
+        preRegistered: true,
+      };
+    }
     if (provider.client_registration === "static") {
       throw new OpenConnectError(
         "config_error",
-        `Provider "${provider.name}" needs an OAuth client registered ahead of time, which open-connect doesn't support for MCP connections yet.`,
+        `Provider "${provider.name}" needs an OAuth client registered ahead of time: set clientId (and clientSecret, if it has one) on the connection.`,
       );
     }
     if (def.clientMetadataUrl && server.metadata.client_id_metadata_document_supported === true) {
@@ -388,6 +414,20 @@ export function createMcp(deps: {
     return fromRegistration(info);
   }
 
+  /**
+   * The auth method for a token call. A client registered ahead of time uses the secret its
+   * connection holds now: none when it was removed, one the server takes when it was added.
+   */
+  function authMethodFor(
+    binding: McpBinding,
+    metadata: AuthorizationServerMetadata,
+    clientSecret: string | undefined,
+  ): string {
+    if (binding.preRegistered !== true) return binding.authMethod;
+    if (!clientSecret) return "none";
+    return binding.authMethod === "none" ? chooseAuthMethod(metadata) : binding.authMethod;
+  }
+
   function clientInformation(clientId: string, authMethod: string, clientSecret?: string) {
     const info: OAuthClientInformationFull = {
       client_id: clientId,
@@ -437,7 +477,11 @@ export function createMcp(deps: {
     return call(provider, (fetchFn) =>
       exchangeAuthorization(binding.issuer, {
         metadata,
-        clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),
+        clientInformation: clientInformation(
+          binding.clientId,
+          authMethodFor(binding, metadata, clientSecret),
+          clientSecret,
+        ),
         authorizationCode: code,
         codeVerifier: verifier,
         redirectUri: callbackUrl,
@@ -458,7 +502,11 @@ export function createMcp(deps: {
     return call(provider, (fetchFn) =>
       refreshAuthorization(binding.issuer, {
         metadata,
-        clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),
+        clientInformation: clientInformation(
+          binding.clientId,
+          authMethodFor(binding, metadata, clientSecret),
+          clientSecret,
+        ),
         refreshToken,
         resource: binding.resource,
         fetchFn,

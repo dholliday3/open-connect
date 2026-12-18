@@ -2,6 +2,7 @@ import { createChecks } from "./checks.js";
 import { type ConnectSessionInput, createEngine } from "./engine.js";
 import { createGitHub } from "./github.js";
 import { createHandler } from "./routes.js";
+import { createSelfServe } from "./self-serve.js";
 import { createSlack, isInternalConnection } from "./slack.js";
 import type { CredentialRow } from "./storage.js";
 import type { OpenConnectOptions, Principal, TokenRequest, TokenResult } from "./types.js";
@@ -41,18 +42,31 @@ export function openConnect(options: OpenConnectOptions) {
   const engine = createEngine(options);
   const github = createGitHub(engine);
   const checks = createChecks(engine, github);
+  const selfServe = createSelfServe(engine, checks);
   let handler: ((request: Request) => Promise<Response>) | undefined;
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
     token: (request: TokenRequest): Promise<TokenResult> => checks.token(request),
     /** The tools this principal would get a token for right now. */
     listTools: (principal: Principal): Promise<string[]> => checks.listTools(principal),
+    /**
+     * Self-serve connectors stored in the database (docs/self-serve.md). Writes need the actor to
+     * hold `open-connect:admin` through a grant in code, except a person's own personal connector
+     * when allowUserConnectors is on.
+     */
+    admin: selfServe.admin,
+    /** The self-serve connectors this principal may use, with where it stands with each. */
+    listAvailableConnectors: selfServe.listAvailableConnectors,
+    /** The approval and DM-only rules the caller enforces for a connector's remote tool. */
+    connectorPolicy: selfServe.connectorPolicy,
     /** A single-use link that starts connecting this principal to a connection. */
-    connectUrl: (input: ConnectSessionInput): Promise<string> => engine.connectUrl(input),
+    connectUrl: (input: ConnectSessionInput): Promise<string> => checks.connectUrl(input),
     connections: {
       async list(filter: { principal?: Principal; connection?: string } = {}): Promise<ConnectionInfo[]> {
+        await engine.ensureDefinitions();
+        // A row made for another connector id is no connection: token() deletes it on use.
         return (await engine.storage.listCredentials(filter))
-          .filter((row) => !isInternalConnection(row.connection))
+          .filter((row) => !isInternalConnection(row.connection) && engine.rowBelongs(row.connection, row))
           .map(info);
       },
       /** Revokes at the provider where it can, then deletes the stored credential. */
@@ -70,7 +84,7 @@ export function openConnect(options: OpenConnectOptions) {
      * throws a config_error unless the options set `authenticate` or `allowBearerLinks`.
      */
     get handler() {
-      handler ??= createHandler(engine);
+      handler ??= createHandler(engine, selfServe.listAvailableConnectors);
       return handler;
     },
     /** Lower-level engine for routes, the service and adapters. */

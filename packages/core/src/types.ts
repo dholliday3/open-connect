@@ -42,6 +42,12 @@ export interface ConnectionDefinition {
   provider: string;
   clientId?: string;
   clientSecret?: string;
+  /**
+   * MCP with a client registered ahead of time: the authorization server (its issuer URL) the client
+   * is registered with. With it, a connect is refused, and the secret never sent, when the MCP
+   * server's metadata names another. Self-serve connectors with a secret must set it.
+   */
+  authorizationServer?: string;
   /** Scopes always asked for at consent, on top of the enabled tools' scopes. */
   scopes?: string[];
   /** Values for the catalog's `${connectionConfig.*}` templates. */
@@ -131,9 +137,30 @@ export interface OpenConnectOptions {
   now?: () => Date;
   /**
    * Called with configuration and storage errors that `token()` turned into an `unavailable`
-   * refusal, so operators can see why. These errors never carry a secret.
+   * refusal, so operators can see why, and with each self-serve connector the engine ignores.
+   * These errors never carry a secret.
    */
   onError?: (error: Error) => void;
+  /**
+   * Hosts that org connectors (and MCP connections in code) may reach although they are internal or
+   * plain http: exact host names, IP addresses, or CIDR ranges inside the internal ranges, as
+   * `createGuardedFetch` takes them. Empty by default. For tests and self-hosted internal servers.
+   * Personal connectors never get it.
+   */
+  allowHosts?: string[];
+  /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */
+  allowUserConnectors?: boolean;
+  /**
+   * The most personal connectors one owner may have. Default 20, our choice: room for the services
+   * one person uses, while a person can't fill the table that every process loads.
+   */
+  maxUserConnectorsPerOwner?: number;
+  /**
+   * How long the engine trusts its copy of the self-serve connectors before it reads the revision
+   * counter again (one small query), in milliseconds. 0 reads it on every call. Default 5000, our
+   * choice: an admin's change reaches other processes within about five seconds.
+   */
+  definitionsRefreshMs?: number;
 }
 
 export interface TokenRequest {
@@ -148,6 +175,11 @@ export interface TokenRequest {
   caller?: string;
   /** Put a connect link in not_connected, reconsent_required and missing_scope refusals. Default true. */
   refusalLinks?: boolean;
+  /**
+   * Self-serve connectors: the remote tool (an MCP tool name or an OpenAPI operation) the token is for.
+   * Required when the connector has a tool filter, and refused `not_granted` when the filter blocks it.
+   */
+  remoteTool?: string;
 }
 
 export interface TokenResult {

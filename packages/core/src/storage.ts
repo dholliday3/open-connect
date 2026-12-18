@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { CONNECTOR_SLUG, type ConnectorDefinition } from "./connectors.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
 import { type Principal, principalKey } from "./types.js";
@@ -45,6 +46,8 @@ export interface AuditEvent {
   connection?: string;
   principal?: Principal;
   tool?: string;
+  /** Self-serve connectors: the remote tool a token was asked for (a tool name, never a secret). */
+  remoteTool?: string;
   code?: string;
   caller?: string;
 }
@@ -58,6 +61,21 @@ export interface RegistrationRow {
   /** The encrypted client information the server returned (RFC 7591), secret included. */
   secret: Sealed | null;
   createdAt: number;
+}
+
+/** A connector write's outcome: the new revision, or why storage didn't write. */
+export type SaveDefinitionResult =
+  | { revision: number }
+  /** `conflict`: the revision or the row's version wasn't the expected one. `owner_limit`: see ownerLimit. */
+  | { refused: "conflict" | "owner_limit" };
+
+export interface SaveDefinitionOptions {
+  /** Write only while the revision counter is still this. */
+  expectedRevision?: number;
+  /** Write only while the row's version is still this; null: only while there is no row. */
+  expectedVersion?: number | null;
+  /** A personal connector: write only while its owner has fewer than this many others. */
+  ownerLimit?: number;
 }
 
 /** Where open-connect keeps its rows. Every credential lookup names the principal. */
@@ -95,9 +113,54 @@ export interface Storage {
    * is never overwritten.
    */
   swapRegistrationSecret(connection: string, issuer: string, from: Sealed, to: Sealed): Promise<boolean>;
+  /** Self-serve connectors, by slug. */
+  listDefinitions(): Promise<ConnectorDefinition[]>;
+  getDefinition(slug: string): Promise<ConnectorDefinition | null>;
+  /**
+   * Inserts or replaces the connector and bumps the revision, in one atomic step, after the checks
+   * the options ask for; the stored row's version becomes the new revision (`row.version` is
+   * ignored). Concurrent writes are ordered, so each check sees every write before it. Refuses a
+   * slug that isn't one (CONNECTOR_SLUG).
+   */
+  saveDefinition(
+    row: Omit<ConnectorDefinition, "version">,
+    options?: SaveDefinitionOptions,
+  ): Promise<SaveDefinitionResult>;
+  /**
+   * Deletes the connector and bumps the revision, atomically; with `expectedVersion`, only while
+   * the row's version is still that. Returns whether it deleted.
+   */
+  deleteDefinition(slug: string, options?: { expectedVersion?: number }): Promise<boolean>;
+  /** A counter every connector write bumps, so a process can tell cheaply that its copy is stale. */
+  definitionsRevision(): Promise<number>;
+  /**
+   * Like swapRegistrationSecret, for a connector's client secret; bumps the revision when it swaps,
+   * and the row's version with it.
+   */
+  swapDefinitionSecret(slug: string, from: Sealed, to: Sealed): Promise<boolean>;
+}
+
+/** Refuses a connector slug a storage won't keep. Exported for storage adapters. */
+export function checkSlug(slug: string): void {
+  if (typeof slug !== "string" || !CONNECTOR_SLUG.test(slug)) {
+    throw new OpenConnectError("bad_request", "A connector slug must match ^[a-z0-9][a-z0-9-]{0,62}$.");
+  }
 }
 
 /** The error for taking a credential lock inside another. Exported for storage adapters. */
+/**
+ * Storage has no self-serve connector tables: the migration that adds them hasn't run. The engine
+ * then serves no stored connectors and keeps the connections in code working.
+ */
+export class DefinitionsMissingError extends OpenConnectError {
+  constructor() {
+    super(
+      "config_error",
+      "The self-serve connector tables are missing, so no stored connector is used. Run migrate; connections in code keep working meanwhile.",
+    );
+  }
+}
+
 export function nestedLockError(): OpenConnectError {
   return new OpenConnectError(
     "config_error",
@@ -115,6 +178,8 @@ export function memoryStorage(): Storage {
   const flows = new Map<string, FlowRow>();
   const audit: AuditEvent[] = [];
   const registrations = new Map<string, RegistrationRow>();
+  const definitions = new Map<string, ConnectorDefinition>();
+  let revision = 0;
   const locks = new Map<string, Promise<unknown>>();
   // Set while the current async call chain holds a lock, to refuse a nested one.
   const held = new AsyncLocalStorage<{ active: boolean }>();
@@ -203,6 +268,62 @@ export function memoryStorage(): Storage {
         return false;
       }
       row.secret = { ...to };
+      return true;
+    },
+    async listDefinitions() {
+      return [...definitions.values()].sort((a, b) => (a.slug < b.slug ? -1 : 1)).map(clone);
+    },
+    async getDefinition(slug) {
+      const row = definitions.get(slug);
+      return row ? clone(row) : null;
+    },
+    async saveDefinition(row, options = {}) {
+      checkSlug(row.slug);
+      if (options.expectedRevision !== undefined && options.expectedRevision !== revision) {
+        return { refused: "conflict" };
+      }
+      const current = definitions.get(row.slug);
+      if (options.expectedVersion !== undefined && (current?.version ?? null) !== options.expectedVersion) {
+        return { refused: "conflict" };
+      }
+      const owner = row.ownerScope === "user" ? row.owner : undefined;
+      if (options.ownerLimit !== undefined && owner) {
+        const owned = [...definitions.values()].filter(
+          (other) =>
+            other.slug !== row.slug &&
+            other.ownerScope === "user" &&
+            other.owner !== undefined &&
+            principalKey(other.owner) === principalKey(owner),
+        ).length;
+        if (owned >= options.ownerLimit) return { refused: "owner_limit" };
+      }
+      revision += 1;
+      definitions.set(row.slug, clone({ ...row, version: revision }));
+      return { revision };
+    },
+    async deleteDefinition(slug, options = {}) {
+      const current = definitions.get(slug);
+      if (!current) return false;
+      if (options.expectedVersion !== undefined && current.version !== options.expectedVersion) return false;
+      definitions.delete(slug);
+      revision += 1;
+      return true;
+    },
+    async definitionsRevision() {
+      return revision;
+    },
+    async swapDefinitionSecret(slug, from, to) {
+      const row = definitions.get(slug);
+      if (
+        !row?.clientSecret ||
+        row.clientSecret.ciphertext !== from.ciphertext ||
+        row.clientSecret.keyId !== from.keyId
+      ) {
+        return false;
+      }
+      row.clientSecret = { ...to };
+      revision += 1;
+      row.version = revision;
       return true;
     },
   };

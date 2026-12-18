@@ -43,7 +43,7 @@ open-connect is the missing cell: a library in your own Postgres, like Better Au
 
 ## 3. Scopes in code, permission in config
 
-The code holds every tool. The config decides which tools are on and who may use them. A token request passes two checks, the grant check and then the scope check, and either can refuse.
+The code holds every tool. The config decides which tools are on and who may use them. Self-serve connectors ([self-serve.md](self-serve.md)) are the exception: an admin adds them at runtime, each one a connection, one tool and its grants stored in the database, and code always wins over them. A token request passes two checks, the grant check and then the scope check, and either can refuse.
 
 **The grant check: may this principal use this tool?**
 - The principal's groups come from a resolver the app supplies.
@@ -98,7 +98,7 @@ Vendors' MCP servers use OAuth 2.1 with discovery:
 
 The MCP SDK's client auth (`@modelcontextprotocol/sdk/client/auth.js`) does that discovery and registration. open-connect stores the client registration and the tokens through the same storage, so an MCP connection looks like any other connection to `token()`.
 
-**Config.** An MCP connection names a catalog entry whose auth mode is `MCP_OAUTH2` or `MCP_OAUTH2_GENERIC`. It needs no client id: open-connect registers one.
+**Config.** An MCP connection names a catalog entry whose auth mode is `MCP_OAUTH2` or `MCP_OAUTH2_GENERIC`. It needs no client id: open-connect registers one. A connection that sets `clientId` (and `clientSecret`, if the client has one) uses that client instead and registers nothing; the secret goes to the token endpoint by `client_secret_basic` unless the server lists only `client_secret_post`. That secret stays in the connection: flows and credentials never copy it, so each code exchange and refresh sends the connection's current secret, and rotating or removing it reaches every credential. With `authorizationServer` (the issuer URL the client is registered with), a connect is refused when the MCP server's metadata names another issuer, and a refresh is refused for a credential made with another, so the secret never goes to an authorization server the MCP server picked. Self-serve connectors with a secret must set it; for a connection in code it's recommended. A dynamic registration's secret lives in the stored registration and travels with the credential, as before.
 
 ```ts
 connections: {
@@ -120,13 +120,13 @@ connections: {
    - else the stored registration, while it still names this app's callback and its secret hasn't expired;
    - else a new dynamic registration (`client_secret_basic` when the server allows it), stored in `client_registrations` with the whole client information sealed. The registration asks for no `scope`, so a later connect that needs more scopes isn't refused by a client limited to the first connect's.
    - A stored registration that can't be decrypted or read is deleted, and the connect is refused; the next try registers again.
-   - A catalog entry with `client_registration: "static"` needs a client registered ahead of time; open-connect refuses it with a `config_error` for now.
+   - A catalog entry with `client_registration: "static"` needs a client registered ahead of time: without `clientId` on the connection, open-connect refuses it with a `config_error`.
 5. **Authorize** with PKCE S256 and the RFC 8707 `resource` (the metadata's `resource`, verbatim). The scopes are the enabled tools' scopes; when there are none, the ones the protected-resource metadata lists.
 
 Any failure in steps 2 to 5 is a `provider_error` refusal that names the check that failed. The message never repeats what the server sent (an issuer, a resource, an endpoint URL). Nothing is registered, and the connect link stays usable for a retry.
 
 **Host rules.** A malicious MCP server or authorization server could point open-connect's server-side calls at the app's own network. So every URL from discovery (the authorization servers, the endpoints) and every URL the SDK fetches is checked. open-connect follows redirects itself, checks every hop, follows only same-origin hops (a request can carry a code, a verifier, a refresh token or a client secret) and stops after 20, the Fetch standard's limit:
-- **Dev mode,** when the configured MCP server URL is itself loopback (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`): https anywhere, plain http only to loopback, private or link-local hosts. No DNS check. Only for server URLs written in code (`options.connections`): the engine turns it on explicitly, and a URL supplied at runtime (an admin's settings, a database row) must never get it, or a stored loopback URL would turn the guard off. The guarded fetch never infers it from a URL.
+- **Dev mode,** when the configured MCP server URL is itself loopback (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`): https anywhere, plain http only to loopback, private or link-local hosts. No DNS check. Only for server URLs written in code (`options.connections`): the engine turns it on per connection, and a URL supplied at runtime (a self-serve connector's row) never gets it, or a stored loopback URL would turn the guard off. The guarded fetch never infers it from a URL.
 - **Otherwise:** https only. Refused: the names `localhost` and `*.localhost`, and IP literals that are loopback, unspecified (0.0.0.0/8, `::`), private (RFC 1918, `fc00::/7`), link-local (169.254.0.0/16, `fe80::/10`) or CGNAT (100.64.0.0/10), IPv4-mapped IPv6 included, and IPv6 forms that embed or translate an IPv4 address (NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, Teredo `2001::/32`, 6to4 `2002::/16`). A host name is refused if any address it resolves to is in those ranges, or if it doesn't resolve.
 - **Size:** each response body is capped at 1 MiB after decompression (`MCP_MAX_BYTES`, our choice: these are JSON documents of a few KB).
 - These calls go through the guarded fetch (§9), so the address checked is the address connected to. With an injected `fetch` (tests, custom transports) the name is looked up before each hop instead, and DNS rebinding between that lookup and the injected fetch's own isn't stopped.
@@ -389,16 +389,17 @@ The same engine, behind HTTP with its own Postgres. `packages/server` serves it 
 
 | Endpoint | Body or query | Answer |
 |---|---|---|
-| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }` or a refusal |
+| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions?, remoteTool? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }` or a refusal |
 | `POST /v1/tools/list` | `{ principal }` | `{ tools }`: the tools that pass both checks, on the caller's connections |
 | `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }`: a single-use connect link |
 | `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }` on the caller's connections: connection, principal, provider, status, scopes and times. No secrets and no provider metadata, which can hold one (Slack's `incoming_webhook.url`) |
 | `DELETE /v1/connections/:connection` | `?principal=user:alice` | `{ deleted, revokedAtProvider }` |
+| `/v1/connectors/...` | | self-serve connectors: the admin routes, available connectors and their policy ([self-serve.md](self-serve.md#service-api)) |
 | `/connect/...` | | the library's connect routes (section 6), as bearer links |
 | `GET /healthz` | | `{ ok: true }`; liveness, no database call |
 
 **Service tokens.**
-- Every `/v1` request sends `Authorization: Bearer <token>`. Each caller in the config has one token and a list of connections it may use.
+- Every `/v1` request sends `Authorization: Bearer <token>`. Each caller in the config has one token and a list of connections it may use; `connectors: true` adds every self-serve connector, and `manageConnectors: true` the connector admin routes ([self-serve.md](self-serve.md#service-api)).
 - The config holds the token's sha256 (`tokenSha256`), or the token itself read from the environment. A plain token must be at least as long as `new-token` makes; a hash can't be checked for that, so hashes should come from `new-token`. Only hashes stay in memory, and a lookup compares against every caller in constant time.
 - A missing or unknown token gets `401 { error: "unauthenticated" }`.
 - A request for a connection outside the caller's list gets `403` refusal `not_granted`, and is audited with the caller (actions `token`, `connect_url`, `list_connections`, `revoke`). Lists leave out what the caller can't reach.
@@ -433,8 +434,11 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 | `permissions` | every permission any tool declares, each `"admin"` | a GitHub narrowing must stay within one tool's declared permissions, so the union of all of them bounds it |
 | A credential typed in a connect form | 16 KiB, 3 bytes per byte once URL-encoded | Node's `http.maxHeaderSize` default: the credential reaches the provider in a request header |
 | `connection`, `tool`, `scopes` | the longest configured name; every scope any connection or tool asks for | the config |
+| A connector's `connection` and `tool`, its `scopes` | 63 characters; scopes that join to 8000 characters, as one-character scopes | `CONNECTOR_SLUG`; `CONNECTOR_LIMITS.scopesJoined`, RFC 9110's 8000 octets, since scopes travel in the authorize URL |
+| `remoteTool` | 128 characters, 6 bytes each once JSON escapes a control character | the MCP spec's tool name limit; the service doesn't check it, so it counts the worst case |
 
-- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url` and `/v1/tools/list` at its largest at once. With `open-connect.example.json` that is 61,186 bytes, almost all of it `repositories` and `returnTo`.
+- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url`, `/v1/tools/list` and `/v1/connectors/available` at its largest at once, with the larger of the configured scopes and a connector's. With `open-connect.example.json` that is 78,063 bytes, almost all of it `repositories`, a connector's scopes and `returnTo`.
+- `PUT /v1/connectors/:slug`: the largest connector `CONNECTOR_LIMITS` allows, with its actor and a revision, 598,356 bytes ([self-serve.md](self-serve.md#service-api)).
 - `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
 
 **Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
@@ -468,6 +472,8 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 | `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
 | `credential_leases` | the credential lock: connection, principal, a random holder id, and when the lease runs out by the database clock |
+| `connector_definitions` | self-serve connectors: slug, id, version (the revision of the write that stored it), the connector as JSON, its OAuth client secret sealed (key id stored), created and updated times |
+| `connector_revision` | one row: a counter every connector write locks and bumps in the same transaction, which each process reads to know when to reload |
 | `schema_migrations` | version, name, applied at |
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
@@ -486,7 +492,7 @@ Connection and credential are one row: a principal has one credential per connec
 
 Locks don't nest: taking a credential lock inside another throws, because two callers nesting in opposite orders would wait on each other forever. `migrate` runs in one transaction under a transaction-scoped advisory lock (`pg_advisory_xact_lock`), so it is pooler-safe too, and a failed migrate changes nothing.
 
-Grants and tools live in config, so they are reviewed like code.
+Grants and tools live in config, so they are reviewed like code. Self-serve connectors are the exception: an admin changes them at runtime, every change is audited with who made it, and code wins over them ([self-serve.md](self-serve.md)).
 
 ## 9. Security
 
@@ -502,12 +508,12 @@ Grants and tools live in config, so they are reviewed like code.
 | Refresh races corrupting tokens | A lease per credential, and writes under it that fail once another process has taken the lease over |
 | A stolen service token | It is scoped to named connections, revocable, and audited |
 
-- **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential and registration, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
+- **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential, registration and connector client secret, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
 - **Logs:** never contain tokens, codes or secrets. Tests check redaction on the error paths.
 
 ### Outbound URLs from outside the code
 
-URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers today; OpenAPI specs and OAuth endpoints stored in the database next) are fetched with `createGuardedFetch` from `@open-connect/core`:
+URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers, and every URL a self-serve connector stores, [self-serve.md](self-serve.md)) are checked and fetched with the guarded fetch from `@open-connect/core`, never in dev mode:
 
 - **https only,** and no user name or password in the URL.
 - **No internal address:** IP literals in the ranges of the MCP host rules (§4) are refused before any connect, and so are `localhost` and `*.localhost`.
@@ -517,7 +523,7 @@ URLs that an admin or a provider supplies at runtime (MCP servers and their auth
 - **Statuses** outside 200 to 599 are refused; only 301, 302, 303, 307 and 308 are followed, and any other 3xx is returned as it is.
 - **Refusals** are `BlockedUrl`, a `provider_error` `Refusal` whose message never names the URL, a header or a query. Other failures (a bad header value, a network or TLS error) are `GuardedFetchError`, a `TypeError` that names only error classes and codes and has no `cause`, since undici's causes name hosts and a bad header's error repeats its value. An abort rejects with the signal's own reason.
 - **One per config:** each `createGuardedFetch` makes its own connection pool (an undici `Agent`), so create one and reuse it.
-- **The escape hatch** for tests and self-hosted internal providers is `allowHosts`: exact names, IP addresses or CIDR ranges that may be internal and may use http. Empty by default. A range must be a network address (no bits set past the prefix) inside one of the internal ranges, so `0.0.0.0/0`, `::/0` or `::ffff:0:0/96` can't switch the guard off; IPv6 ranges may be bracketed (`[fd00::]/8`), and zone ids (`%eth0`) are refused.
+- **The escape hatch** for tests and self-hosted internal providers is `allowHosts`: exact names, IP addresses or CIDR ranges that may be internal and may use http. Empty by default, and never applied to a person's own (personal) self-serve connector. A range must be a network address (no bits set past the prefix) inside one of the internal ranges, so `0.0.0.0/0`, `::/0` or `::ffff:0:0/96` can't switch the guard off; IPv6 ranges may be bracketed (`[fd00::]/8`), and zone ids (`%eth0`) are refused.
 
 **What it doesn't cover:**
 - An injected `fetch`. It isn't pinned; the MCP calls look the name up before each hop instead. It's called with the URL as a string and an init, never a `Request`.

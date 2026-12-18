@@ -79,6 +79,8 @@ None of these are published yet. Until they are, build them from this repository
 - **Standalone service plus client.** Run `@open-connect/server` (Node, Docker or one Bun binary) with its own Postgres, and call it from any backend with `@open-connect/client` and a service token scoped to named connections. Use it when the caller can't import TypeScript, or several apps share one set of connections. Its connect links are bearer links. [docs/setup.md, the service](docs/setup.md#13-run-it-as-a-service).
 - **An eve agent.** The library, plus `@open-connect/eve`. [docs/eve.md](docs/eve.md).
 
+Connections, tools and grants live in code. Admins can also add MCP and catalog connectors at runtime, stored in Postgres with client secrets encrypted; code wins on a name clash, and personal connectors are off by default. [docs/self-serve.md](docs/self-serve.md).
+
 ## Providers
 
 Every row is tested only against `testing/fake-provider`, which follows each provider's docs. None has been run against the real API. See [what to check first](docs/setup.md#not-yet-run-against-real-providers).
@@ -99,7 +101,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | GrowthBook (`growthbook`), Sybill (`sybill`) | API key | specs in `packages/core/src/providers/extra.ts`, since the pinned catalog lacks them | fake provider | not run |
 | Any `OAUTH2_CC` catalog entry | client credentials | fetches and caches tokens, no person involved | fake provider | not run |
 
-Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, pre-registered (`static`) MCP clients, and narrowing a Google user token to one tool's scopes.
+Not built: any `TWO_STEP` or `JWT` catalog entry besides `google-service-account` and `snowflake-jwt`, and any `APP` entry besides `github-app` (`openConnect()` refuses such a connection at startup with a `config_error`), GitHub user-to-server tokens, and narrowing a Google user token to one tool's scopes.
 
 ## License
 

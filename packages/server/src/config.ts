@@ -11,8 +11,19 @@ import {
 
 /** One service caller: a backend with its own service token. */
 export interface CallerConfig {
-  /** The connections this caller may ask for tokens, links and lists on. */
+  /** The connections in the config this caller may ask for tokens, links and lists on. */
   connections: string[];
+  /**
+   * Let this caller use every self-serve connector (docs/self-serve.md) the way it uses its
+   * `connections`: tokens, links, lists, available connectors and their policy.
+   */
+  connectors?: boolean;
+  /**
+   * Let this caller call the connector admin routes. Each write still needs the actor it names to
+   * hold `open-connect:admin` through a grant in the config, so only a caller trusted to say who
+   * its user is should have this.
+   */
+  manageConnectors?: boolean;
   /** The sha256 of the caller's token, as hex. Safe to commit. */
   tokenSha256?: string;
   /**
@@ -41,6 +52,14 @@ export interface ServiceConfig {
   allowedReturnOrigins?: string[];
   /** Caller name → its service token and connections. The name is recorded in every audit event. */
   callers: Record<string, CallerConfig>;
+  /** Hosts self-serve connectors may reach although they aren't public https hosts (docs/self-serve.md). */
+  allowHosts?: string[];
+  /** Let people add personal connectors for themselves. Off by default. */
+  allowUserConnectors?: boolean;
+  /** How often each process checks for connector changes, in milliseconds. Default 5000. */
+  definitionsRefreshMs?: number;
+  /** The most personal connectors one owner may have. Default 20. */
+  maxUserConnectorsPerOwner?: number;
 }
 
 function configError(message: string): OpenConnectError {
@@ -76,7 +95,16 @@ export function resolveEnv(value: unknown, env: NodeJS.ProcessEnv, path = "confi
 /** Checks the parts of a config the engine doesn't. The engine checks tools and grants at startup. */
 export function checkConfig(value: unknown): ServiceConfig {
   if (!isPlainObject(value)) throw configError("The config must be an object.");
-  const { connections, callers, groups, allowedReturnOrigins } = value;
+  const {
+    connections,
+    callers,
+    groups,
+    allowedReturnOrigins,
+    allowHosts,
+    allowUserConnectors,
+    definitionsRefreshMs,
+    maxUserConnectorsPerOwner,
+  } = value;
   if (!isPlainObject(connections)) throw configError('The config needs "connections", an object.');
   if (!isPlainObject(callers) || Object.keys(callers).length === 0) {
     throw configError(
@@ -84,8 +112,14 @@ export function checkConfig(value: unknown): ServiceConfig {
     );
   }
   for (const [name, caller] of Object.entries(callers)) {
-    if (!isPlainObject(caller) || !isStringList(caller.connections) || caller.connections.length === 0) {
-      throw configError(`Caller "${name}" needs "connections", a list of connection names.`);
+    if (
+      !isPlainObject(caller) ||
+      !isStringList(caller.connections) ||
+      (caller.connections.length === 0 && caller.connectors !== true)
+    ) {
+      throw configError(
+        `Caller "${name}" needs "connections", a list of connection names (it may be empty when "connectors" is true).`,
+      );
     }
   }
   if (
@@ -97,6 +131,18 @@ export function checkConfig(value: unknown): ServiceConfig {
   }
   if (allowedReturnOrigins !== undefined && !isStringList(allowedReturnOrigins)) {
     throw configError('"allowedReturnOrigins" must be a list of origins.');
+  }
+  if (allowHosts !== undefined && !isStringList(allowHosts)) {
+    throw configError('"allowHosts" must be a list of host names.');
+  }
+  if (allowUserConnectors !== undefined && typeof allowUserConnectors !== "boolean") {
+    throw configError('"allowUserConnectors" must be true or false.');
+  }
+  if (definitionsRefreshMs !== undefined && typeof definitionsRefreshMs !== "number") {
+    throw configError('"definitionsRefreshMs" must be a number of milliseconds.');
+  }
+  if (maxUserConnectorsPerOwner !== undefined && typeof maxUserConnectorsPerOwner !== "number") {
+    throw configError('"maxUserConnectorsPerOwner" must be a number.');
   }
   return value as unknown as ServiceConfig;
 }

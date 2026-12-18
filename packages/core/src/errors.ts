@@ -42,7 +42,8 @@ export function isRefusal(error: unknown): error is Refusal {
   return error instanceof Error && error.name === "Refusal" && typeof (error as Refusal).code === "string";
 }
 
-export type OpenConnectErrorCode = "config_error" | "bad_request" | "flow_error";
+/** `conflict`: a write named a revision that is no longer current; read again and retry. */
+export type OpenConnectErrorCode = "config_error" | "bad_request" | "flow_error" | "conflict";
 
 /** A mistake in configuration or a request, never a token decision. */
 export class OpenConnectError extends Error {

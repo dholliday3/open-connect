@@ -1,4 +1,4 @@
-import { FORM_MODES, type OpenConnect } from "@open-connect/core";
+import { CONNECTOR_LIMITS, FORM_MODES, largestConnectorInput, type OpenConnect } from "@open-connect/core";
 import type { ServiceConfig } from "./config.ts";
 
 // Every number here is derived in docs/design.md §7, "Request size limits".
@@ -24,9 +24,16 @@ export const CREDENTIAL_VALUE_MAX = 16 * 1024;
 
 const longest = (names: string[]): string => names.reduce((a, b) => (b.length > a.length ? b : a), "");
 
+/** A connector's slug: CONNECTOR_SLUG allows 63 characters. */
+export const CONNECTOR_SLUG_MAX = 63;
+/** The largest revision a client can send and JSON can carry exactly: Number.MAX_SAFE_INTEGER. */
+const REVISION_MAX = Number.MAX_SAFE_INTEGER;
+
 /**
- * The largest legitimate /v1 body, in bytes: every field of /v1/token, /v1/connect-url and
- * /v1/tools/list at its largest, as @open-connect/client sends it (compact JSON).
+ * The largest legitimate /v1 body, in bytes: every field of /v1/token, /v1/connect-url,
+ * /v1/tools/list and /v1/connectors/available at its largest, as @open-connect/client sends it
+ * (compact JSON). A self-serve connector can be any slug and hold any scopes within
+ * CONNECTOR_LIMITS, so those bound its connection, tool and scopes.
  */
 export function jsonBodyLimit(
   config: Pick<ServiceConfig, "connections" | "tools">,
@@ -44,19 +51,38 @@ export function jsonBodyLimit(
   const permissions: Record<string, string> = {};
   for (const tool of Object.values(config.tools ?? {}))
     for (const name of Object.keys(tool.permissions ?? {})) permissions[name] = "admin";
+  // One-character scopes are the most array overhead the joined bound allows.
+  const connectorScopes = Array.from({ length: Math.ceil(CONNECTOR_LIMITS.scopesJoined / 2) }, () => "x");
+  const staticScopes = [...scopes];
   const largest = {
-    connection: longest(connections),
+    connection: longest([...connections, "x".repeat(CONNECTOR_SLUG_MAX)]),
     // An ASCII control character becomes a six-byte \u escape in JSON, the most an ASCII character grows.
     principal: { type: "agent", id: "\u0001".repeat(PRINCIPAL_ID_MAX) },
-    tool: longest(Object.keys(config.tools ?? {})),
+    tool: longest([...Object.keys(config.tools ?? {}), "x".repeat(CONNECTOR_SLUG_MAX)]),
+    // Any string may arrive as remoteTool (only the filter's names pass), so count control characters.
+    remoteTool: "\u0001".repeat(CONNECTOR_LIMITS.toolName),
     repositories: Array.from({ length: GITHUB_REPOSITORIES_MAX }, () =>
       "x".repeat(GITHUB_REPOSITORY_NAME_MAX),
     ),
     permissions,
     returnTo: "x".repeat(RETURN_TO_MAX),
-    scopes: [...scopes],
+    scopes:
+      Buffer.byteLength(JSON.stringify(staticScopes)) > Buffer.byteLength(JSON.stringify(connectorScopes))
+        ? staticScopes
+        : connectorScopes,
   };
   return Buffer.byteLength(JSON.stringify(largest));
+}
+
+/** The largest legitimate PUT /v1/connectors/:slug body: the largest connector, its actor and a revision. */
+export function adminBodyLimit(): number {
+  return Buffer.byteLength(
+    JSON.stringify({
+      actor: { type: "agent", id: "\u0001".repeat(PRINCIPAL_ID_MAX) },
+      connector: largestConnectorInput(),
+      expectedRevision: REVISION_MAX,
+    }),
+  );
 }
 
 /**
