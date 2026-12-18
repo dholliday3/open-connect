@@ -446,11 +446,11 @@ export function createEngine(options: OpenConnectOptions) {
    */
   async function ensureDefinitions(force = false): Promise<void> {
     if (!force && snapshot.revision !== undefined && now() - checkedAt < refreshMs) return;
-    if (loading) {
-      await loading;
-      if (!force) return;
-    }
+    if (loading && !force) return loading;
+    // Reloads run one after another, so one that read earlier never replaces one that read later.
+    const previous = loading;
     const run = (async () => {
+      await previous?.catch(() => undefined);
       // The revision is read before the rows, so a write in between only causes one more reload.
       const revision = await storage.definitionsRevision();
       if (revision !== snapshot.revision) snapshot = build(revision, await storage.listDefinitions());

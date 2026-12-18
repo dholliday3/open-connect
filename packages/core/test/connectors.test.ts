@@ -1110,6 +1110,60 @@ describe("self-serve connectors: in use", () => {
     expect(listReads).toBe(0);
   });
 
+  it("never lets a reload that read earlier replace one that read later", async () => {
+    const storage = memoryStorage();
+    await storage.saveDefinition(row({ slug: "one" }));
+    const s = setup({ storage });
+    const { engine } = s.connect;
+    await engine.ensureDefinitions(true);
+    const gate = () => {
+      let open!: () => void;
+      const opened = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return { opened, open };
+    };
+    const [g1, g2, g3] = [gate(), gate(), gate()];
+    const listCalled = gate();
+    const revision = storage.definitionsRevision.bind(storage);
+    const list = storage.listDefinitions.bind(storage);
+    let revisionCalls = 0;
+    let listCalls = 0;
+    storage.definitionsRevision = async () => {
+      const call = ++revisionCalls;
+      if (call === 1) {
+        const value = await revision();
+        await g1.opened;
+        return value;
+      }
+      if (call === 3) await g3.opened;
+      return revision();
+    };
+    storage.listDefinitions = async () => {
+      const rows = await list();
+      if (++listCalls === 1) {
+        listCalled.open();
+        await g2.opened;
+      }
+      return rows;
+    };
+    const runs = [
+      engine.ensureDefinitions(true),
+      engine.ensureDefinitions(true),
+      engine.ensureDefinitions(true),
+    ];
+    await storage.deleteDefinition("one");
+    g1.open();
+    // The second reload has read the rows without "one"; a third connector lands after that read.
+    await listCalled.opened;
+    await storage.saveDefinition(row({ slug: "three", id: "id-3" }));
+    g3.open();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    g2.open();
+    await Promise.all(runs);
+    expect([...engine.connectors().keys()]).toEqual(["three"]);
+  });
+
   it("checks the revision on every call when definitionsRefreshMs is 0", async () => {
     const storage = memoryStorage();
     const writer = setup({ storage });
