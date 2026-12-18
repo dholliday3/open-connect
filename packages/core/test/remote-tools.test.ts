@@ -2,7 +2,12 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Refusal } from "../src/errors.js";
-import { MCP_TOOLS_MAX_BYTES, MCP_TOOLS_MAX_PAGES, openApiOperations } from "../src/remote-tools.js";
+import {
+  listMcpTools,
+  MCP_TOOLS_MAX_BYTES,
+  MCP_TOOLS_MAX_PAGES,
+  openApiOperations,
+} from "../src/remote-tools.js";
 import {
   carol,
   connectorConnect,
@@ -319,5 +324,48 @@ describe("openApiOperations", () => {
     ["JSON that isn't OpenAPI", '{"paths": {}}', /isn't an OpenAPI document/],
   ])("refuses %s", (_name, text, why) => {
     expect(() => openApiOperations(text)).toThrow(why);
+  });
+
+  it("counts a path item that is only a $ref as skipped: neither open-connect nor eve follows it", () => {
+    const listed = openApiOperations(
+      JSON.stringify({
+        openapi: "3.1.0",
+        paths: {
+          "/a": { $ref: "#/components/pathItems/a" },
+          "/b": { get: { operationId: "getB" } },
+        },
+      }),
+    );
+    expect(listed.tools.map((tool) => tool.name)).toEqual(["getB"]);
+    expect(listed.skipped).toBe(1);
+  });
+});
+
+describe("listMcpTools reading server-sent events", () => {
+  /** A server that answers each JSON-RPC request with this event stream, built from the request id. */
+  function sseServer(stream: (id: number, method: string) => string): typeof fetch {
+    return async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { id?: number; method: string };
+      if (body.id === undefined) return new Response(null, { status: 202 });
+      if (init?.method === "DELETE") return new Response(null, { status: 200 });
+      return new Response(stream(body.id, body.method), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+  }
+  const answer = (id: number, method: string) =>
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result: method === "tools/list" ? { tools: [{ name: "search" }] } : { protocolVersion: "2025-06-18" },
+    });
+
+  it("reads events whose lines end with a lone CR", async () => {
+    const listed = await listMcpTools(
+      sseServer((id, method) => `event: message\rdata: ${answer(id, method)}\r\r`),
+      "https://mcp.example.com/mcp",
+      {},
+    );
+    expect(listed.tools.map((tool) => tool.name)).toEqual(["search"]);
   });
 });

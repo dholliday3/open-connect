@@ -56,7 +56,7 @@ Then, once per environment, migrate as `open_connect`. It creates the schema, ow
 
 ```sh
 OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-connect migrate
-# Applied migrations 1, 2 to open_connect.
+# Applied migrations 1, 2, 3, 4 to open_connect.
 ```
 
 Or call `migrate(pool)` from `@open-connect/postgres` at startup, with the same pool as step 5. With a superuser you can instead run `CREATE SCHEMA open_connect AUTHORIZATION open_connect;` and skip the `GRANT`; a non-superuser admin gets `must be able to SET ROLE "open_connect"` on Postgres 16 and later.

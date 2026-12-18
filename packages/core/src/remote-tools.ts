@@ -3,7 +3,7 @@ import { isRefusal, Refusal } from "./errors.js";
 
 /**
  * Our choice, not a published limit: the most tools/list pages read for one listing. A server that
- * keeps naming a next cursor past it gets a list marked `truncated`.
+ * keeps naming a next cursor past it gets a list marked `truncated`. eve 1.9.0 reads up to 100.
  */
 export const MCP_TOOLS_MAX_PAGES = 10;
 
@@ -52,7 +52,7 @@ export interface RemoteToolList {
   tools: RemoteTool[];
   /** The server kept paging past MCP_TOOLS_MAX_PAGES (MCP only). */
   truncated: boolean;
-  /** Entries left out because they had no name. */
+  /** Entries left out: an MCP tool with no name, an operation that isn't an object, a path item that is a $ref. */
   skipped: number;
 }
 
@@ -79,14 +79,24 @@ async function answerTo(response: Response, id: number): Promise<Record<string, 
   const text = await response.text();
   const candidates: unknown[] = [];
   if (type.includes("text/event-stream")) {
-    // Events are separated by a blank line; an event's data is its "data:" lines joined by newlines.
-    for (const event of text.split(/\r?\n\r?\n/)) {
-      const data = event
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""));
+    // WHATWG HTML, server-sent events: lines end with CRLF, LF or CR; a blank line ends an event; a
+    // "data" field (with or without a colon) adds a line to the event's data.
+    let data: string[] = [];
+    const dispatch = () => {
       if (data.length > 0) candidates.push(data.join("\n"));
+      data = [];
+    };
+    for (const line of text.split(/\r\n|\r|\n/)) {
+      if (line === "") {
+        dispatch();
+        continue;
+      }
+      const colon = line.indexOf(":");
+      if ((colon === -1 ? line : line.slice(0, colon)) !== "data") continue;
+      data.push(colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, ""));
     }
+    // An event the stream ended without a blank line after is read too.
+    dispatch();
   } else {
     candidates.push(text);
   }
@@ -271,6 +281,8 @@ export function openApiOperations(text: string): { tools: RemoteToolInfo[]; skip
       skipped++;
       continue;
     }
+    // A path item's $ref isn't followed (eve 1.9.0 doesn't either), so what it points to isn't listed.
+    if (typeof item.$ref === "string") skipped++;
     for (const method of METHODS) {
       const operation = item[method];
       if (operation === undefined) continue;
