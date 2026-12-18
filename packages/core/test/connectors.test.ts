@@ -653,20 +653,23 @@ describe("self-serve connectors: refusals", () => {
     expect(actions).toContain("connector_delete");
   });
 
-  it("never uses a credential made for an earlier connector of the same name", async () => {
+  it("never uses a credential made for an earlier connector of the same name, and deletes it on use", async () => {
     const server = await mcpServer();
     const s = setup({ allowHosts: ["127.0.0.1"] });
     await s.connect.admin.saveConnector(mcpConnector(server), root);
     await connectorConnect(s, server, alice);
     const [old] = await s.storage.listCredentials({ connection: "notes" });
-    // A row left by a connector that was deleted some other way (straight from the table).
+    // A row a process with a stale copy stored after the delete, stamped with the deleted id.
     await s.storage.deleteDefinition("notes");
     await s.connect.admin.saveConnector(mcpConnector(server), root);
     await s.storage.saveCredential(old!);
-    const refused = await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }));
-    expect(refused.code).toBe("reconsent_required");
     expect(await s.connect.listTools(alice)).not.toContain("notes");
-    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("reconsent_required");
+    expect((await s.connect.listAvailableConnectors(alice))[0]!.status).toBe("not_connected");
+    expect(await s.connect.connections.list({ principal: alice })).toEqual([]);
+    const refused = await refusal(s.connect.token({ connection: "notes", principal: alice, tool: "notes" }));
+    expect(refused.code).toBe("not_connected");
+    expect(refused.connectUrl).toBeDefined();
+    expect(await s.storage.listCredentials({ connection: "notes" })).toEqual([]);
   });
 
   it("drops credentials and the stored secret when a connector is pointed somewhere else", async () => {
@@ -1162,6 +1165,35 @@ describe("self-serve connectors: in use", () => {
     g2.open();
     await Promise.all(runs);
     expect([...engine.connectors().keys()]).toEqual(["three"]);
+  });
+
+  it("keeps a credential made for a connector this process hasn't loaded yet", async () => {
+    const storage = memoryStorage();
+    await storage.saveDefinition(row({ id: "id-1" }));
+    const stale = setup({ storage, definitionsRefreshMs: 60_000 });
+    await stale.connect.engine.ensureDefinitions(true);
+    // Another process re-created the connector, and alice connected to the new one there.
+    await storage.deleteDefinition("notes");
+    await storage.saveDefinition(row({ id: "id-2" }));
+    await storage.saveCredential({
+      id: "credential-1",
+      connection: "notes",
+      principal: alice,
+      provider: "mcp",
+      status: "active",
+      scopes: [],
+      metadata: { connectorId: "id-2" },
+      secret: stale.connect.engine.sealSecret("notes", alice, { accessToken: "fresh" }),
+      expiresAt: null,
+      createdAt: 0,
+      updatedAt: 0,
+      refreshedAt: null,
+    });
+    const refused = await refusal(
+      stale.connect.token({ connection: "notes", principal: alice, tool: "notes" }),
+    );
+    expect(refused.code).toBe("unavailable");
+    expect(await storage.getCredential("notes", alice)).not.toBeNull();
   });
 
   it("checks the revision on every call when definitionsRefreshMs is 0", async () => {

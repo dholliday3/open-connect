@@ -401,7 +401,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
   /**
    * Where a principal stands with one tool's credential, the way token() would find it, without
    * calling the provider: connected, not connected, or connected in a way token() refuses (revoked,
-   * made for an earlier connector, missing a scope, expired with no refresh token).
+   * missing a scope, expired with no refresh token).
    */
   async function credentialStatus(
     name: string,
@@ -410,12 +410,9 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const tool = toolNamed(name);
     if (!tool) return "not_connected";
     const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
-    if (!row) return "not_connected";
-    const usable =
-      row.status === "active" &&
-      engine.rowBelongs(tool.connection, row) &&
-      missingScopes(tool, row).length === 0 &&
-      !deadEnd(row);
+    // A row made for another connector id is deleted on use, so it counts as none.
+    if (!row || !engine.rowBelongs(tool.connection, row)) return "not_connected";
+    const usable = row.status === "active" && missingScopes(tool, row).length === 0 && !deadEnd(row);
     return usable ? "connected" : "reconsent_required";
   }
 

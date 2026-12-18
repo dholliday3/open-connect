@@ -63,8 +63,10 @@ export function openConnect(options: OpenConnectOptions) {
     connectUrl: (input: ConnectSessionInput): Promise<string> => engine.connectUrl(input),
     connections: {
       async list(filter: { principal?: Principal; connection?: string } = {}): Promise<ConnectionInfo[]> {
+        await engine.ensureDefinitions();
+        // A row made for another connector id is no connection: token() deletes it on use.
         return (await engine.storage.listCredentials(filter))
-          .filter((row) => !isInternalConnection(row.connection))
+          .filter((row) => !isInternalConnection(row.connection) && engine.rowBelongs(row.connection, row))
           .map(info);
       },
       /** Revokes at the provider where it can, then deletes the stored credential. */

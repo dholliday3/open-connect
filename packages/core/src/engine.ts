@@ -1392,18 +1392,36 @@ export function createEngine(options: OpenConnectOptions) {
     );
   }
 
-  /** A credential stored for an earlier connector of the same name, or for a connector that a connection in code replaced. */
-  function replacedRefusal(
+  /**
+   * A credential stamped with another connector id: left by a deleted or repointed connector (a
+   * process that hadn't reloaded yet can store one after the delete), or by a connector a connection
+   * in code replaced. It can't be used, so it is deleted here, never revoked: the connector it was
+   * made for is gone. The connectors are read again first, so a row made for a connector this
+   * process hasn't loaded yet is kept. `held`: the caller holds the credential's lock.
+   */
+  async function orphanRefusal(
     connection: string,
     principal: Principal,
     provider: ResolvedProvider,
     links: boolean,
+    held: boolean,
   ): Promise<Refusal> {
-    return reconsentRefusal(
-      connection,
-      principal,
-      `The ${provider.display_name} connection was made for an earlier version of this connector.`,
-      links,
+    const drop = async (): Promise<boolean> => {
+      const current = await storage.getCredential(connection, principal);
+      if (!current) return true;
+      await ensureDefinitions(true);
+      if (Object.hasOwn(snapshot.connections, connection) && rowBelongs(connection, current)) return false;
+      await storage.deleteCredential(connection, principal);
+      return true;
+    };
+    const dropped = held ? await drop() : await storage.withCredentialLock(connection, principal, drop);
+    if (!dropped) {
+      return new Refusal("unavailable", "This connector changed while the request ran. Try again.");
+    }
+    return new Refusal(
+      "not_connected",
+      `${provider.display_name} isn't connected for this ${principal.type}. ${reconnectHint(principal, false)}`,
+      Object.hasOwn(snapshot.connections, connection) ? await refusalLink(connection, principal, links) : {},
     );
   }
 
@@ -1627,7 +1645,9 @@ export function createEngine(options: OpenConnectOptions) {
         links,
       );
     }
-    if (row && !rowBelongs(connection, row)) throw await replacedRefusal(connection, owner, provider, links);
+    if (row && !rowBelongs(connection, row)) {
+      throw await orphanRefusal(connection, owner, provider, links, false);
+    }
     if (row) await checkMcpServer(connection, owner, provider, row, links);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
@@ -1643,7 +1663,7 @@ export function createEngine(options: OpenConnectOptions) {
           );
         }
         if (current && !rowBelongs(connection, current)) {
-          throw await replacedRefusal(connection, owner, provider, links);
+          throw await orphanRefusal(connection, owner, provider, links, true);
         }
         if (!current) {
           // Disconnected while we waited for the lock: only client credentials can mint a new one.
@@ -1705,7 +1725,9 @@ export function createEngine(options: OpenConnectOptions) {
       const row = await storage.getCredential(connection, principal);
       if (!row) return { deleted: false, revokedAtProvider: false };
       let revokedAtProvider = false;
-      if (provider.revoke_url) {
+      // A row made for another connector id is only deleted: this connector's client and revoke URL
+      // may belong to another provider than the one that issued its token.
+      if (provider.revoke_url && rowBelongs(connection, row)) {
         const secret = openSecret(row);
         const token = secret.refreshToken ?? secret.accessToken;
         if (token) {
