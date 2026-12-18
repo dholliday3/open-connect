@@ -177,8 +177,47 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 - **API key or basic auth:** the key is entered through a form route (or set by an admin through the API), checked against the catalog's `credentials` pattern if there is one, then stored encrypted.
 - **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop.
-- **JWT** (Snowflake key pair, Google service accounts): open-connect signs the JWT with the private key from config (never stored) and, for Google, exchanges it. See §5.
-- **Only those two.** Any other `JWT` or `TWO_STEP` catalog entry, and any `APP` entry but `github-app`, has no flow here, so `openConnect()` refuses such a connection at startup with a `config_error`.
+- **JWT** (Snowflake key pair, Google service accounts): open-connect signs the JWT with the private key from config (never stored) and, for Google, exchanges it. See §5. Every other `JWT` and `TWO_STEP` entry runs from its catalog fields (below). `APP` runs only for `github-app`.
+
+### Credentials the catalog declares (TWO_STEP, JWT, SIGNATURE, BILL)
+
+These entries describe how to make a token from values a person types (or an admin types for `app:app`). open-connect reads the same fields Nango's runtime reads (credentialed.ts) and runs them; no provider has code of its own.
+
+- **Entry.** The form shows the entry's `credentials` fields, minus those it marks `automated`, plus `assertion_option` and `integration_config` fields (Epic's client id and key, NetSuite's private key): in open-connect each credential carries them, typed by whoever connects. Values are checked against the catalog's `pattern`, sealed with the credential, and never returned. The same admin API (`saveCredentials`) takes them.
+- **TWO_STEP.** The token request is the entry's `token_url` (or `refresh_url`), `token_request_method`, `token_params`, `token_headers` and `body_format` (`json`, the default, or `form`), filled from the typed values (`${credentials.x}` or `${x}`), `connectionConfig`, and the template functions the catalog uses: `base64(…)`, `sha256Hex(…)`, `sha256Base64(…)`, `${now}`, `${now:FORMAT}`, `${now+N:unit:FORMAT}` (UTC), `${random}` (a UUID, the same within one request), and ` || ` between alternatives. `additional_steps` run in order, each reading earlier answers as `${stepN.path}`. A `signature` plus `token` template signs a JWT first (`${credentials.token}`); an `assertion` signs a JWT client assertion for each request (`${credentials.assertion}`, RFC 7523). The answer is read at `token_response.token` (`""` for the whole body), the expiry at `token_expiration` (`expireAt`, the default, or `expireIn`, seconds or a duration like `1h`), else `token_expires_in_ms` (0 is no fixed lifetime), else a JWT token's `exp`. `token_response_headers: ["set-cookie"]` keeps the cookies (sealed) as `${credentials._cookies}`. A status other than 200 or 201, or an answer with no token, refuses the save (`bad_request`, the status only, never the body).
+- **Refresh.** The token and its expiry are stored sealed with the credential; `token()` makes a new one under the credential lease lock when it is within the usual buffer of expiring. An entry with `refresh_token_params` or `refresh_token_headers` sends its refresh request with the stored refresh token, falling back to the full request if that is refused. The provider refusing the stored values (401, 403, `invalid_grant`, `invalid_client`) marks the credential revoked and later calls get `reconsent_required`; any other failure is `provider_error`.
+- **JWT.** The entry's `token` template (`signing_key`, `header`, `payload`, `expires_in_ms`) is signed with `node:crypto`: HS256/384/512 (key hex by default, `signature.hmac_secret_encoding: "utf8"` otherwise), RS*, PS* and ES* 256/384/512. `iat` and `exp` are added. Ghost's `id:secret` key is split as `${credentials.privateKey.id}` and `.secret`. A new JWT is signed when the last is near its `exp`.
+- **SIGNATURE** (Emarsys): a WSSE UsernameToken, `PasswordDigest` = base64 of the hex SHA-1 of nonce, time and password, made fresh after `token.expires_in_ms`.
+- **BILL** (`bill`, `bill-sandbox`): the entries name only the login URL. Bill's v3 login is a JSON POST of `username`, `password`, `organizationId` and `devKey` answering `sessionId` ([developer.bill.com/reference/login](https://developer.bill.com/reference/login)); a session expires after 35 idle minutes ([API login best practices](https://developer.bill.com/docs/api-login-best-practices)), so open-connect logs in again after 35 minutes; calls send `sessionId` and `devKey` headers ([v3 API in Postman](https://developer.bill.com/docs/bill-v3-api-in-postman)).
+- **Headers.** `token()` returns `Authorization: Bearer <token>` unless the entry's `proxy.headers` carry the token or a cookie themselves (Tableau's `x-tableau-auth`, SAP's cookie, Ghost's `Ghost <jwt>`), plus those headers filled in. BILL sends no `Authorization`.
+- **URLs.** A URL whose host comes from `connectionConfig` follows the usual host rules. A URL whose host comes from a typed value or an earlier answer (Docuware's discovery step, Sellercloud's server) is checked against the internal-address rules before the request (`allowHosts` applies to code and org connectors only); a refusal names the field, never the URL.
+- **Refused at startup** (`config_error` naming the field) rather than half-run: an `xml` body (`sage-intacct`), a SAML assertion (`sap-success-factors`, which needs XML signing), credentials in the API query string (`shopvox`'s `proxy.query`: `token()` hands out headers), a template function or variable open-connect doesn't know, an algorithm it doesn't sign, an object parameter in a form body, a header reading the raw token answer, and `connectionConfig.allowSelfSignedCert: "true"` (TLS is always verified).
+
+### Request signing (OAUTH1, TBA)
+
+OAuth 1.0a tokens aren't bearer tokens: each request is signed with the consumer secret and the token secret (RFC 5849 §3.4). Handing those secrets to a caller would hand them to whatever model drives it, so they never leave open-connect. Instead the caller names the request:
+
+```ts
+const { headers } = await connect.token({
+  connection: "twitter", principal, tool: "twitter.read",
+  request: { method: "GET", url: "https://api.twitter.com/2/users/me", form: { /* a form body's fields, if any */ } },
+});
+await fetch(url, { headers }); // Authorization: OAuth oauth_consumer_key="…", oauth_signature="…", …
+```
+
+- The answer is the `Authorization` header for exactly that method, URL and form body (`token` holds the same value); another request needs another call. The URL must be on the connection's API base (same origin, under its path), or the call is refused `not_granted`, as is a call with no `request`. The service's `/v1/token` and the client pass `request` through.
+- **OAUTH1 sign-in** (`twitter`, `garmin`): a request token from `request_url` (with `request_params`), the person approves at `authorization_url` (scopes joined with `scope_separator`, plus `authorization_params`), then the access token from `token_url` with `oauth_verifier`. The state rides in the callback URL and is checked like OAuth 2.0 state: random, used once, short-lived, bound to the browser cookie and the principal; the request token secret is sealed inside it, and the `oauth_token` the provider sends back must be the one this sign-in asked it to authorize. `clientId` and `clientSecret` are the consumer key and secret. `HMAC-SHA1` and `HMAC-SHA256` are signed. `PLAINTEXT` (`discogs`, `smugmug`) is refused at startup: its "signature" is the two secrets themselves. An operator whose provider also takes HMAC-SHA1 can set `overrides: { signature_method: "HMAC-SHA1" }`.
+- **TBA** (`netsuite-tba`): the person (or an admin) types the token id and secret from NetSuite; the connection's `clientId` and `clientSecret` are the integration's consumer key and secret. Each request is signed HMAC-SHA256 with `realm` set to the account id in upper case with `-` as `_` (`connectionConfig.accountId` is required).
+- **Per-request headers elsewhere.** An entry whose `proxy.headers` read `${endpoint}` (Avanan signs each request's path) needs `request` the same way.
+- **NONE** (`unauthenticated`, `youcanbook-me-public`): no credential. `token()` returns an empty `token`, the API base and the catalog's headers to anyone the tool is granted to; there is nothing to connect.
+
+### Catalog modes not run
+
+Refused at startup for a connection in code and at save for a connector, with the reason:
+
+- **AWS_SIGV4** (`aws-sigv4`): the entry needs the operator's AWS keys, an STS AssumeRole call and a SigV4 signature over every request's body hash; callers should use the AWS SDK.
+- **CUSTOM** (`github-app-oauth`): a GitHub App combined with a user sign-in that Nango runs in its own code; `github-app` and `github` cover the two halves.
+- **INSTALL_PLUGIN** (`crisp-plugin-install`): a provider-specific plugin install with no declared token request.
 
 ## 5. Special providers
 

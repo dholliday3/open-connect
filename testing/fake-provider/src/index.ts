@@ -6,6 +6,7 @@ import { verifyRs256 } from "./jwt.ts";
 
 export { snowflakeJwtProblem, verifyRs256 } from "./jwt.ts";
 export { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "./mcp.ts";
+export { type FakeRare, publicKeyOf, type RareQuirks, startFakeRare } from "./rare.ts";
 
 /** The catalog quirks the fake provider can act out. */
 export interface Quirks {

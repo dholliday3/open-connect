@@ -13,7 +13,12 @@ export type AuthMode =
   | "MCP_OAUTH2_GENERIC"
   | "JWT"
   | "TWO_STEP"
-  | "APP";
+  | "APP"
+  | "OAUTH1"
+  | "TBA"
+  | "SIGNATURE"
+  | "BILL"
+  | "NONE";
 
 export const SUPPORTED_AUTH_MODES: readonly AuthMode[] = [
   "OAUTH2",
@@ -25,7 +30,22 @@ export const SUPPORTED_AUTH_MODES: readonly AuthMode[] = [
   "JWT",
   "TWO_STEP",
   "APP",
+  "OAUTH1",
+  "TBA",
+  "SIGNATURE",
+  "BILL",
+  "NONE",
 ];
+
+/** Catalog modes with no declared shape open-connect can run, and why (docs/design.md lists them). */
+export const UNBUILT_MODES: Record<string, string> = {
+  AWS_SIGV4:
+    "It needs the operator's AWS keys, an STS AssumeRole call and a SigV4 signature on every request; call AWS with the AWS SDK.",
+  CUSTOM:
+    "Its entry (github-app-oauth) is a GitHub App plus a user sign-in that Nango runs in its own code; use github-app or github.",
+  INSTALL_PLUGIN:
+    "Its entry (crisp-plugin-install) is a provider-specific install flow with no declared token request.",
+};
 
 export interface FieldSchema {
   type?: string;
@@ -51,6 +71,25 @@ export interface JwtTemplate {
   expires_in_ms: number;
   header: { alg: string; typ?: string; kid?: string };
   payload: Record<string, string | string[] | undefined>;
+}
+
+/** TWO_STEP: a JWT built from credential fields, sent as the `assertion` credential. */
+export interface AssertionTemplate {
+  type: string;
+  key?: string;
+  singleUse?: boolean;
+  lifetimeInSeconds?: number;
+  header?: Record<string, string>;
+  payload?: Record<string, string>;
+}
+
+/** TWO_STEP: a request made after the token request, reading `${stepN.path}` from earlier answers. */
+export interface TwoStepStep {
+  token_url: string;
+  token_request_method?: "GET";
+  body_format?: string;
+  token_params?: Record<string, unknown>;
+  token_headers?: Record<string, string>;
 }
 
 /** The catalog fields open-connect reads. Field names match `@nangohq/providers`. */
@@ -83,9 +122,25 @@ export interface ProviderSpec {
     refresh_token?: string;
   };
   token_expires_in_ms?: number;
-  signature?: { protocol: string };
+  signature?: { protocol: string; hmac_secret_encoding?: "hex" | "utf8" };
   token?: JwtTemplate;
-  proxy?: { base_url?: string; headers?: Record<string, string> };
+  proxy?: { base_url?: string; headers?: Record<string, string>; query?: Record<string, string> };
+  /** OAUTH1: the request-token endpoint, its extra parameters, and how requests are signed. */
+  request_url?: string;
+  request_params?: Record<string, string>;
+  signature_method?: string;
+  /** TWO_STEP: the token request's parameters and headers when a refresh token is held. */
+  refresh_token_params?: Record<string, unknown>;
+  refresh_token_headers?: Record<string, string>;
+  assertion?: AssertionTemplate;
+  /** TWO_STEP: fields the assertion is signed with, entered with the credential. */
+  assertion_option?: Record<string, FieldSchema>;
+  /** TWO_STEP: fields Nango takes from the integration; open-connect takes them with the credential. */
+  integration_config?: Record<string, FieldSchema>;
+  additional_steps?: TwoStepStep[];
+  /** TWO_STEP: response headers kept with the credential (`set-cookie` becomes `_cookies`). */
+  token_response_headers?: string[];
+  allow_unverified_https?: boolean;
   credentials?: Record<string, FieldSchema>;
   connection_config?: Record<string, FieldSchema>;
   registration_url?: string;
@@ -113,7 +168,15 @@ export interface ResolvedProvider extends ProviderSpec {
    * (Salesforce's instance_url), with their templates: filled at use from the credential.
    */
   deferred?: Partial<Record<DeferredField, string>>;
+  /**
+   * TWO_STEP and BILL: URL fields built from a credential field (`${credentials.username}`), with their
+   * templates, filled at each token request from the credential.
+   */
+  atUse?: Partial<Record<DeferredField, string>>;
 }
+
+/** Auth modes whose token is made from fields a person or admin enters (credentialed.ts). */
+export const CREDENTIAL_MODES: ReadonlySet<AuthMode> = new Set(["TWO_STEP", "JWT", "SIGNATURE", "BILL"]);
 
 /** Where the engine looks providers up. */
 export interface CatalogOptions {
@@ -126,6 +189,7 @@ export interface CatalogOptions {
 }
 
 const URL_FIELDS = [
+  "request_url",
   "authorization_url",
   "token_url",
   "refresh_url",
@@ -169,7 +233,7 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
       if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
         throw new OpenConnectError(
           "config_error",
-          `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
+          `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't run. ${UNBUILT_MODES[String(merged.auth_mode)] ?? ""}`.trim(),
         );
       }
       const connectionConfig = options.connectionConfig ?? {};
@@ -185,9 +249,16 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
       const resolved: ResolvedProvider = { ...merged, name, source: found.source };
       const learned = learnedKeys(merged);
       const deferred: Partial<Record<DeferredField, string>> = {};
+      const atUse: Partial<Record<DeferredField, string>> = {};
       for (const field of URL_FIELDS) {
         const value = merged[field];
         if (typeof value !== "string") continue;
+        // A token URL built from a credential field is filled at each token request.
+        if (CREDENTIAL_MODES.has(merged.auth_mode) && readsBeyondConfig(value)) {
+          delete resolved[field];
+          atUse[field] = value;
+          continue;
+        }
         // A URL built from a value learned per credential can't be filled from config; it waits for one.
         if (needsLearned(value, learned, connectionConfig)) {
           delete resolved[field];
@@ -212,6 +283,7 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
         } else resolved.proxy = { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
       }
       if (Object.keys(deferred).length > 0) resolved.deferred = deferred;
+      if (Object.keys(atUse).length > 0) resolved.atUse = atUse;
       return resolved;
     },
 
@@ -314,6 +386,11 @@ function lookup(name: string, fallback: boolean): { spec: ProviderSpec; source: 
 
 const CONFIG_KEY = /\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g;
 
+/** Whether a template reads anything but connectionConfig (a credential field, a function). */
+function readsBeyondConfig(template: string): boolean {
+  return [...template.matchAll(/\$\{([^}]+)\}/g)].some(([, path]) => !path!.startsWith("connectionConfig."));
+}
+
 /**
  * The connectionConfig keys a provider learns per credential rather than from config: those the
  * catalog marks automated, and those it reads from the token response (token_response_metadata).
@@ -377,7 +454,10 @@ function refuseUnknownKeys(name: string, spec: ProviderSpec, given: Record<strin
 }
 
 /** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
-function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema> | undefined): ValueCheck {
+export function checkAgainstSchema(
+  provider: string,
+  schema: Record<string, FieldSchema> | undefined,
+): ValueCheck {
   return (path, value) => {
     if (!path.startsWith("connectionConfig.")) return undefined;
     const key = path.slice("connectionConfig.".length);
