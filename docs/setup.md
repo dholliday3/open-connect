@@ -131,7 +131,7 @@ export const connect = openConnect({
 });
 ```
 
-**connections.** Name → `{ provider, ... }`. `provider` is a name from the pinned `@nangohq/providers` catalog (or `growthbook`, `sybill`). A name must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` and can't be `callback`, `form` or `connections`, since it becomes a path segment. Fields you may set, from `ConnectionDefinition` in `packages/core/src/types.ts`:
+**connections.** Name → `{ provider, ... }`. `provider` is a name from open-connect's catalog ([providers.md](providers.md)) or, while `catalog.nangoFallback` is on (the default), from the pinned `@nangohq/providers` catalog. A name must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` and can't be `callback`, `form` or `connections`, since it becomes a path segment. Fields you may set, from `ConnectionDefinition` in `packages/core/src/types.ts`:
 
 | Field | For |
 |---|---|
@@ -265,7 +265,7 @@ const url = await connect.connectUrl({
 
 - The link is single use and lives 10 minutes (`FLOW_TTL_MS`). It names the principal; the principal is never read from the query string.
 - `scopes` asks for fewer scopes than the enabled tools need. It must be a subset.
-- `connect.connections.list({ principal })` lists stored connections (no secrets). `connect.connections.revoke(connection, principal)` deletes the stored credential. **It doesn't revoke the token at the provider** unless the connection sets `overrides: { revoke_url }`, open-connect's own field for an RFC 7009 revocation endpoint. No entry in the pinned catalog sets one. With it, `revoke()` first posts `token` (the refresh token if there is one, else the access token) and `token_type_hint` to that URL, with the client authentication and body format the catalog gives for the token endpoint. A failed call doesn't stop the delete; `revokedAtProvider` in the answer says whether it worked.
+- `connect.connections.list({ principal })` lists stored connections (no secrets). `connect.connections.revoke(connection, principal)` deletes the stored credential. It revokes the token at the provider first when the provider has a `revoke_url`, an RFC 7009 revocation endpoint: open-connect's catalog sets one where the provider documents it, and a connection can set or replace it with `overrides: { revoke_url }`. Nango's catalog sets none. With one, `revoke()` first posts `token` (the refresh token if there is one, else the access token) and `token_type_hint` to that URL, with the client authentication and body format the catalog gives for the token endpoint. A failed call doesn't stop the delete; `revokedAtProvider` in the answer says whether it worked.
 
   ```ts
   connections: {
@@ -488,7 +488,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 **Live smoke tests.** [smoke-tests.md](smoke-tests.md) runs open-connect's refresh path and one read-only call against real Google, Linear, Notion, Slack and HubSpot accounts, when you give it credentials (`OPEN_CONNECT_SMOKE=1 pnpm smoke`). It covers the refresh and scope items below for those five, and an optional browser connect. It has not been run against a real provider yet.
 
 **Linear OAuth and eve** (PLAN.md M6 manual check)
-- A real Linear OAuth app accepts the callback URL and the `read` and `write` scope names. Linear supports PKCE, but open-connect doesn't send it for Linear: the pinned catalog's `linear` entry sets `disable_pkce: true`.
+- A real Linear OAuth app accepts the callback URL and the `read` and `write` scope names. Linear supports PKCE, and open-connect sends it.
 - Whether Linear's token response reports the granted `scope`. If a provider doesn't, open-connect records the scopes it asked for, so the scope check trusts the consent.
 - Whether a refresh token comes back and refresh works. An expired credential with no refresh token drops out of `listTools()`.
 - Whether `mcp.linear.app` accepts an access token from your own Linear OAuth app (the `linear` provider), or needs one registered through `linear-mcp`.
@@ -520,7 +520,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 
 **Snowflake** (design.md §5): the SQL API accepting the JWT (`iss` with the key fingerprint, uppercase account and user) with `X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`.
 
-**HubSpot** (design.md §5): `hub_id` in the token response, the introspection fallback at `POST {token_url}/introspect` (the pinned catalog's token URL is `https://api.hubapi.com/oauth/2026-09/token`), and the `scopes` array.
+**HubSpot** (design.md §5): `hub_id` in the token response, the introspection fallback at `POST {token_url}/introspect` (the catalog's token URL is `https://api.hubapi.com/oauth/2026-09/token`), and the `scopes` array.
 
 **API-key providers**: each header and base URL (PostHog Bearer, Metabase `x-api-key`, ClickHouse Basic, GrowthBook Bearer, Sybill Bearer) and that the catalog's patterns (`phx_`, `mb_`, `sk_live_`) accept real keys. Ramp: the client in a Basic header on the token call.
 - ClickHouse: the catalog allows only letters and digits (`^[a-zA-Z0-9]+$`) in both the key id and the key secret. A real key with any other character is refused at the form.

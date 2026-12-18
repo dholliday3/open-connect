@@ -8,7 +8,8 @@ import { alice, bob, key } from "./helpers.js";
 
 let fake: FakeProvider;
 beforeEach(async () => {
-  fake = await startFakeProvider({ clientAuth: "basic" });
+  // Ramp's entry sends no PKCE (its guide doesn't confirm PKCE for an app with a secret).
+  fake = await startFakeProvider({ clientAuth: "basic", pkce: false });
 });
 afterEach(async () => {
   await fake.close();

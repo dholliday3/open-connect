@@ -140,7 +140,6 @@ describe("connectionConfig on a connector: refusals", () => {
     ["a host value with a percent sign", { subdomain: "acme%2e" }, /one label/],
     ["a host value with a space", { subdomain: "ac me" }, /one label/],
     ["a host value with a query", { subdomain: "acme?x" }, /one label/],
-    ["a value the catalog's pattern refuses", { subdomain: "ACME" }, /catalog's pattern/],
     ["a control character", { subdomain: "ac\u0001me" }, /printable ASCII/],
   ])("refuses %s, naming the field and never the value", async (_name, connectionConfig, why) => {
     const s = setup();
@@ -159,22 +158,40 @@ describe("connectionConfig on a connector: refusals", () => {
     expect(await s.storage.listDefinitions()).toEqual([]);
   });
 
+  it("refuses a value the catalog's pattern refuses, naming the field and never the value", async () => {
+    // open-connect's zendesk entry has no pattern; Salesforce's hostname refuses a Lightning host.
+    const s = setup();
+    const input = connector({
+      provider: "salesforce",
+      authMode: "user",
+      clientId: CLIENT_ID,
+      clientSecret: SECRET,
+      connectionConfig: { hostname: "acme.lightning.force.com" },
+    });
+    const refused = await badRequest(s.connect.admin.saveConnector(input, root));
+    expect(refused.message).toMatch(/connectionConfig\.hostname doesn't match the catalog's pattern/);
+    expect(refused.message).not.toContain("acme");
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
   it("refuses a key the catalog marks as learned per credential", async () => {
+    // open-connect's github-app entry reads installation_id in code, not a template; Salesforce's
+    // API base is the learned instance_url.
     const s = setup();
     const refused = await badRequest(
       s.connect.admin.saveConnector(
         connector({
-          provider: "github-app",
-          appId: GITHUB_APP_ID,
-          privateKey: rsaPem().privateKey,
-          permissions: { issues: "read" },
-          connectionConfig: { installation_id: "1" },
+          provider: "salesforce",
+          authMode: "user",
+          clientId: CLIENT_ID,
+          clientSecret: SECRET,
+          connectionConfig: { instance_url: "https://acme.my.salesforce.com" },
         }),
         root,
       ),
     );
     expect(refused.message).toMatch(
-      /installation_id can.t be set on a connector: the provider learns it per credential/,
+      /instance_url can.t be set on a connector: the provider learns it per credential/,
     );
   });
 
@@ -1150,7 +1167,11 @@ describe("API bases and refresh URLs learned per credential", () => {
   }
 
   async function salesforce(instance: string | undefined) {
-    const fake = await provider(instance ? { extraTokenFields: { instance_url: instance } } : {});
+    // open-connect's salesforce entry sends no PKCE (disable_pkce), so the fake doesn't ask for it.
+    const fake = await provider({
+      pkce: false,
+      ...(instance ? { extraTokenFields: { instance_url: instance } } : {}),
+    });
     const s = setup({
       fetch: router({ "https://login.salesforce.com/services/oauth2/token": `${fake.url}/token` }),
     });
@@ -1204,7 +1225,10 @@ describe("API bases and refresh URLs learned per credential", () => {
   });
 
   it("fills a connection in code's API base the same way", async () => {
-    const fake = await provider({ extraTokenFields: { instance_url: "https://acme.my.salesforce.com" } });
+    const fake = await provider({
+      pkce: false,
+      extraTokenFields: { instance_url: "https://acme.my.salesforce.com" },
+    });
     const s = setup({
       fetch: router({ "https://login.salesforce.com/services/oauth2/token": `${fake.url}/token` }),
       connections: { sf: { provider: "salesforce", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } },
@@ -1216,16 +1240,18 @@ describe("API bases and refresh URLs learned per credential", () => {
     expect(token.baseUrl).toBe("https://acme.my.salesforce.com");
   });
 
+  // Nango's myob builds its API base from businessId, which MYOB gives outside the token response.
+  // (open-connect's own mailchimp entry falls back to api.mailchimp.com, so it is no longer refused.)
   it("refuses at startup a connection in code whose API base needs a value open-connect never learns", () => {
     expect(() =>
-      setup({ connections: { mc: { provider: "mailchimp", clientId: "id", clientSecret: "s" } } }),
+      setup({ connections: { mb: { provider: "myob", clientId: "id", clientSecret: "s" } } }),
     ).toThrow(
-      /proxy\.base_url needs connectionConfig\.dc, which the provider gives outside its token response/,
+      /proxy\.base_url needs connectionConfig\.businessId, which the provider gives outside its token response/,
     );
     expect(() =>
       setup({
         connections: {
-          mc: { provider: "mailchimp", clientId: "id", clientSecret: "s", connectionConfig: { dc: "us6" } },
+          mb: { provider: "myob", clientId: "id", clientSecret: "s", connectionConfig: { businessId: "b1" } },
         },
       }),
     ).not.toThrow();
@@ -1235,12 +1261,12 @@ describe("API bases and refresh URLs learned per credential", () => {
     const s = setup();
     const refused = await badRequest(
       s.connect.admin.saveConnector(
-        connector({ provider: "mailchimp", authMode: "user", clientId: CLIENT_ID, clientSecret: SECRET }),
+        connector({ provider: "myob", authMode: "user", clientId: CLIENT_ID, clientSecret: SECRET }),
         root,
       ),
     );
     expect(refused.message).toMatch(
-      /needs connectionConfig\.dc, which the provider gives outside its token response/,
+      /needs connectionConfig\.businessId, which the provider gives outside its token response/,
     );
   });
 
@@ -1276,11 +1302,27 @@ describe("API bases and refresh URLs learned per credential", () => {
     }
   });
 
-  it("falls back to Gong's fixed API base when the token response names none", async () => {
-    for (const [learned, base] of [
-      [undefined, "https://api.gong.io"],
-      ["https://us-1234.api.gong.io", "https://us-1234.api.gong.io"],
-    ] as const) {
+  it("falls back to Mailchimp's fixed API base, as the token response never names a data center", async () => {
+    const fake = await provider({ pkce: false });
+    const s = setup({ fetch: router({ "https://login.mailchimp.com/oauth2/token": `${fake.url}/token` }) });
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "mailchimp",
+        authMode: "user",
+        clientId: CLIENT_ID,
+        clientSecret: CLIENT_SECRET,
+      }),
+      root,
+    );
+    await oauthConnect(s, fake, "https://login.mailchimp.com/oauth2/authorize");
+    expect((await s.connect.token({ connection: "svc", principal: alice, tool: "svc" })).baseUrl).toBe(
+      "https://api.mailchimp.com",
+    );
+  });
+
+  // open-connect's gong-oauth entry has no shared api.gong.io base (design §10): each company has its own.
+  it("fills Gong's API base from the token response, and refuses a credential that names none", async () => {
+    for (const learned of [undefined, "https://us-1234.api.gong.io", "https://evil.example.com"] as const) {
       const fake = await provider({
         pkce: false,
         clientAuth: "basic",
@@ -1299,9 +1341,13 @@ describe("API bases and refresh URLs learned per credential", () => {
         root,
       );
       await oauthConnect(s, fake, "https://app.gong.io/oauth2/authorize");
-      expect((await s.connect.token({ connection: "svc", principal: alice, tool: "svc" })).baseUrl).toBe(
-        base,
-      );
+      const token = s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+      if (learned === "https://us-1234.api.gong.io") expect((await token).baseUrl).toBe(learned);
+      else {
+        const refused = await refusal(token);
+        expect(refused.code).toBe(learned === undefined ? "reconsent_required" : "provider_error");
+        expect(refused.message).not.toContain("evil");
+      }
     }
   });
 

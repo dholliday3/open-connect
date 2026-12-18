@@ -4,7 +4,7 @@ import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@open-connect
 import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import { hashToken, newToken } from "./callers.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, withCatalogEnv } from "./config.ts";
 import { createService } from "./service.ts";
 
 const USAGE = `Usage: open-connect-server [command] [--config <file>]
@@ -24,6 +24,8 @@ Environment:
   PORT                           Default 3000.
   OPEN_CONNECT_SCHEMA            Default ${DEFAULT_SCHEMA}.
   DATABASE_CONNECT_TIMEOUT_MS    How long to wait for a new Postgres connection. Unset: no limit (pg's own).
+  OPEN_CONNECT_NANGO_FALLBACK    "false" looks providers up in open-connect's own catalog only (default "true":
+                                 Nango's catalog fills in providers ours lacks). Wins over the config's catalog.
 `;
 
 function need(env: NodeJS.ProcessEnv, name: string, why: string): string {
@@ -120,8 +122,11 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
   const schema = env.OPEN_CONNECT_SCHEMA || DEFAULT_SCHEMA;
   if (command === "serve") {
     // Check everything, the catalog included, before touching the database, so a bad config fails fast.
-    const config = await loadConfig(
-      values.config ?? need(env, "OPEN_CONNECT_CONFIG", "the path of the service's config file"),
+    const config = withCatalogEnv(
+      await loadConfig(
+        values.config ?? need(env, "OPEN_CONNECT_CONFIG", "the path of the service's config file"),
+        env,
+      ),
       env,
     );
     const publicUrl = need(env, "PUBLIC_URL", "the origin people and providers reach the service at");

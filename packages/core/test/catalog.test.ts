@@ -54,7 +54,7 @@ describe("catalog", () => {
       catalog.get("linear", { connectionConfig: { tenant: "attacker.example/?" }, overrides: tenantUrl }),
     ).toThrow(/must be a host name/);
     expect(() => catalog.get("posthog", { connectionConfig: { subdomain: "evil.example/x?" } })).toThrow(
-      /must be one of us, us\.i, eu, eu\.i/,
+      /must be one of us, eu, us.i, eu.i\./,
     );
     expect(catalog.get("shopify", { connectionConfig: { subdomain: "acme" } }).token_url).toBe(
       "https://acme.myshopify.com/admin/oauth/access_token",
@@ -85,7 +85,14 @@ describe("catalog", () => {
   it("sends a non-string catalog parameter as text", () => {
     // twitch's authorization_params has force_verify: false (a boolean in the catalog).
     expect(catalog.get("twitch").authorization_params?.force_verify).toBe("false");
-    expect(catalog.get("monday").authorization_params?.force_install_if_needed).toBe("true");
+    // No pinned entry open-connect resolves from Nango has a true or numeric parameter (monday's is owned now).
+    const params = { force_verify: true, max_age: 0 } as unknown as Record<string, string>;
+    expect(
+      catalog.get("twitch", { overrides: { authorization_params: params } }).authorization_params,
+    ).toEqual({
+      force_verify: "true",
+      max_age: "0",
+    });
   });
 
   it("returns a fresh copy each time", () => {

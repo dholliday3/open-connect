@@ -448,3 +448,40 @@ describe("exactScopes", () => {
     expect(result.token).toBeTruthy();
   });
 });
+
+describe("revoking a grant the principal still uses elsewhere", () => {
+  it("doesn't revoke a refused token while the principal holds a credential on the same provider and client", async () => {
+    const s = await setup({ exactScopes: true }, {}, { extraGrantedScopes: ["https://mail.google.com/"] });
+    await connectAs(s, "alice", "wide");
+    expect((await s.storage.getCredential("wide", alice))?.status).toBe("active");
+    const refused = await refusedConnect(s);
+    expect(refused[FLOW_TARGET]?.reason).toBe("unexpected_scopes");
+    expect(await s.storage.getCredential("drive", alice)).toBeNull();
+    // Google ends every scope of the grant on a revoke, which would end "wide" too.
+    expect(fake!.calls.revoke).toBe(0);
+    expect((await s.storage.getCredential("wide", alice))?.status).toBe("active");
+  });
+
+  it("revokes a refused token when the principal holds no other credential on that client", async () => {
+    const s = await setup({ exactScopes: true }, {}, { extraGrantedScopes: ["https://mail.google.com/"] });
+    await refusedConnect(s);
+    expect(fake!.calls.revoke).toBe(1);
+  });
+
+  it("disconnects without a revoke while another connection uses the grant, then revokes with the last", async () => {
+    const s = await setup();
+    await connectAs(s, "alice", "wide");
+    await connectAs(s, "alice", "drive");
+    expect(await s.connect.engine.disconnect("drive", alice)).toEqual({
+      deleted: true,
+      revokedAtProvider: false,
+    });
+    expect(fake!.calls.revoke).toBe(0);
+    expect((await s.storage.getCredential("wide", alice))?.status).toBe("active");
+    expect(await s.connect.engine.disconnect("wide", alice)).toEqual({
+      deleted: true,
+      revokedAtProvider: true,
+    });
+    expect(fake!.calls.revoke).toBe(1);
+  });
+});

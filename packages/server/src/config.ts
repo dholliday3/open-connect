@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  type CatalogOptions,
   type ConnectionDefinition,
   type Grants,
   type GroupResolver,
@@ -60,6 +61,11 @@ export interface ServiceConfig {
   definitionsRefreshMs?: number;
   /** The most personal connectors one owner may have. Default 20. */
   maxUserConnectorsPerOwner?: number;
+  /**
+   * Where providers are looked up. `{ "nangoFallback": false }` uses open-connect's own catalog
+   * alone (docs/design.md, "The provider catalogs"). The OPEN_CONNECT_NANGO_FALLBACK variable wins.
+   */
+  catalog?: CatalogOptions;
 }
 
 function configError(message: string): OpenConnectError {
@@ -104,6 +110,7 @@ export function checkConfig(value: unknown): ServiceConfig {
     allowUserConnectors,
     definitionsRefreshMs,
     maxUserConnectorsPerOwner,
+    catalog,
   } = value;
   if (!isPlainObject(connections)) throw configError('The config needs "connections", an object.');
   if (!isPlainObject(callers) || Object.keys(callers).length === 0) {
@@ -144,7 +151,27 @@ export function checkConfig(value: unknown): ServiceConfig {
   if (maxUserConnectorsPerOwner !== undefined && typeof maxUserConnectorsPerOwner !== "number") {
     throw configError('"maxUserConnectorsPerOwner" must be a number.');
   }
+  if (
+    catalog !== undefined &&
+    !(
+      isPlainObject(catalog) &&
+      Object.keys(catalog).every((key) => key === "nangoFallback") &&
+      (catalog.nangoFallback === undefined || typeof catalog.nangoFallback === "boolean")
+    )
+  ) {
+    throw configError('"catalog" must be an object with "nangoFallback": true or false.');
+  }
   return value as unknown as ServiceConfig;
+}
+
+/** OPEN_CONNECT_NANGO_FALLBACK ("true" or "false") over the config's catalog.nangoFallback. */
+export function withCatalogEnv(config: ServiceConfig, env: NodeJS.ProcessEnv): ServiceConfig {
+  const raw = env.OPEN_CONNECT_NANGO_FALLBACK;
+  if (raw === undefined || raw === "") return config;
+  if (raw !== "true" && raw !== "false") {
+    throw configError(`OPEN_CONNECT_NANGO_FALLBACK must be "true" or "false", not "${raw}".`);
+  }
+  return { ...config, catalog: { ...config.catalog, nangoFallback: raw === "true" } };
 }
 
 /**

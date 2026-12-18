@@ -1,10 +1,11 @@
 import {
   type AuthMode,
-  catalog,
+  createCatalog,
   type DeferredField,
   type FieldSchema,
   type ProviderSpec,
   type ResolvedProvider,
+  catalog as withFallback,
 } from "./catalog.js";
 import {
   connectionConfigProblem,
@@ -342,6 +343,7 @@ function connectRuleProblem(
 }
 
 export function createEngine(options: OpenConnectOptions) {
+  const catalog = createCatalog(options.catalog);
   const keyring = new Keyring(options.encryptionKeys);
   const storage = options.storage;
   const fetchImpl = options.fetch ?? fetch;
@@ -367,6 +369,22 @@ export function createEngine(options: OpenConnectOptions) {
     }
     // JWT and TWO_STEP are signed in code per provider, and APP is GitHub's: any other has no flow to run.
     const mode = catalog.authMode(def.provider, def.overrides);
+    if (catalog.source(def.provider) === undefined && withFallback.source(def.provider) === "nango") {
+      throw new OpenConnectError(
+        "config_error",
+        `Connection "${name}": provider "${def.provider}" is only in Nango's catalog, and catalog.nangoFallback is off.`,
+      );
+    }
+    if (def.connectionConfig !== undefined && mode !== undefined) {
+      try {
+        catalog.checkConfigKeys(def.provider, def.connectionConfig, def.overrides);
+      } catch (error) {
+        throw new OpenConnectError(
+          "config_error",
+          `Connection "${name}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     if ((mode === "JWT" || mode === "TWO_STEP") && !isSignedProvider(def.provider)) {
       throw new OpenConnectError(
         "config_error",
@@ -513,7 +531,13 @@ export function createEngine(options: OpenConnectOptions) {
     const providerName = fields.provider ?? "mcp-generic";
     const mode = catalog.authMode(providerName);
     const spec = catalog.spec(providerName);
-    if (mode === undefined || spec === undefined) throw fail("provider isn't in the catalog.");
+    if (mode === undefined || spec === undefined) {
+      throw fail(
+        withFallback.source(providerName) === "nango"
+          ? "provider is only in Nango's catalog, and catalog.nangoFallback is off. An operator can turn the fallback on, or add an entry to open-connect's catalog."
+          : "provider isn't in the catalog.",
+      );
+    }
     if (fields.protocol === "mcp" ? !MCP_MODES.has(mode) : !OPENAPI_CONNECTOR_MODES.has(mode)) {
       throw fail(
         fields.protocol === "mcp"
@@ -1441,15 +1465,53 @@ export function createEngine(options: OpenConnectOptions) {
     return hubId;
   }
 
-  /** Best effort: revokes a token that was just issued and won't be stored, where the catalog names a revoke URL. */
+  /**
+   * Whether the principal holds a stored credential, on another connection than `except`, for the
+   * same provider and OAuth client as `def`. Some providers revoke the whole grant a client holds for
+   * an account (Google ends every scope), and many hand back the same grant on a second consent, so
+   * revoking a token there would end that working credential too.
+   */
+  async function holdsSharedGrant(
+    def: ConnectionDefinition,
+    principal: Principal,
+    except?: string,
+  ): Promise<boolean> {
+    const rows = await storage.listCredentials({ principal });
+    return rows.some((row) => {
+      if (row.status !== "active" || row.connection === except) return false;
+      if (!Object.hasOwn(snapshot.connections, row.connection)) return false;
+      const other = snapshot.connections[row.connection];
+      return (
+        other !== undefined &&
+        other.provider === def.provider &&
+        other.clientId === def.clientId &&
+        rowBelongs(row.connection, row)
+      );
+    });
+  }
+
+  /**
+   * Best effort: revokes a token that was just issued and won't be stored, where the catalog names a
+   * revoke URL. Skipped when the principal holds a credential on the same provider and client (on
+   * any connection but `except`): the revoke could end that grant too.
+   */
   async function revokeIssued(
     connection: string,
     provider: ResolvedProvider,
     def: ConnectionDefinition,
     tokens: ParsedTokens,
+    principal: Principal,
+    except?: string,
   ): Promise<void> {
     const token = tokens.refreshToken ?? tokens.accessToken;
     if (!provider.revoke_url || !token) return;
+    try {
+      if (await holdsSharedGrant(def, principal, except)) return;
+    } catch (error) {
+      // Can't tell whether a grant is shared: leave the token rather than risk a working credential.
+      report(error);
+      return;
+    }
     try {
       await postTokenEndpoint(
         fetchFor(connection),
@@ -1530,7 +1592,7 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<void> {
     const requested = stringList(flow.data.scopes) ?? [];
     const refuse = async (code: string, error: Error): Promise<never> => {
-      await revokeIssued(flow.connection, provider, def, tokens);
+      await revokeIssued(flow.connection, provider, def, tokens, flow.principal);
       await audit({
         action: "connect",
         decision: "refused",
@@ -2251,7 +2313,7 @@ export function createEngine(options: OpenConnectOptions) {
       // What the connection asks for now, and what it was granted at connect (which passed this check).
       const extra = extraScopes(tokens.scopes, [...consentScopes(connection, provider), ...row.scopes]);
       if (extra.length > 0) {
-        await revokeIssued(connection, provider, def, tokens);
+        await revokeIssued(connection, provider, def, tokens, principal, connection);
         await storage.saveCredential({ ...row, status: "revoked", updatedAt: now() });
         await audit({
           action: "refresh",
@@ -2522,14 +2584,16 @@ export function createEngine(options: OpenConnectOptions) {
       if (!row) return { deleted: false, revokedAtProvider: false };
       let revokedAtProvider = false;
       // A row made for another connector id is only deleted: this connector's client and revoke URL
-      // may belong to another provider than the one that issued its token.
+      // may belong to another provider than the one that issued its token. Nor is a token revoked
+      // while the principal holds another credential on the same provider and client, whose grant the
+      // revoke could end (Google revokes every scope the account gave the client).
       // A revoke URL built from a learned value is filled from this row; one that can't be is skipped.
       const revokeUrl =
         provider.revoke_url ??
         (rowBelongs(connection, row)
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
-      if (revokeUrl && rowBelongs(connection, row)) {
+      if (revokeUrl && rowBelongs(connection, row) && !(await holdsSharedGrant(def, principal, connection))) {
         const secret = openSecret(row);
         const token = secret.refreshToken ?? secret.accessToken;
         if (token) {
@@ -2604,6 +2668,8 @@ export function createEngine(options: OpenConnectOptions) {
     maxUserConnectorsPerOwner,
     /** Every stored connector, active or ignored, as of the last ensureDefinitions. */
     connectors: () => snapshot.connectors,
+    /** Which catalog a provider resolves from (open-connect's own or Nango's fallback). */
+    providerSource: (name: string) => catalog.source(name),
   };
 }
 

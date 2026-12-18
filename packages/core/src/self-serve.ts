@@ -152,7 +152,11 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   function infoOf(def: ConnectorDefinition): ConnectorInfo {
-    return connectorInfo(def, engine.connectors().get(def.slug)?.problem);
+    return connectorInfo(
+      def,
+      engine.connectors().get(def.slug)?.problem,
+      def.provider === undefined ? undefined : engine.providerSource(def.provider),
+    );
   }
 
   /**

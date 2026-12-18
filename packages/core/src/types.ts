@@ -1,4 +1,4 @@
-import type { ProviderOverrides } from "./catalog.js";
+import type { CatalogOptions, ProviderOverrides } from "./catalog.js";
 import type { Storage } from "./storage.js";
 
 export type PrincipalType = "user" | "agent" | "app";
@@ -154,6 +154,11 @@ export interface VerifyConnectContext {
 
 export interface OpenConnectOptions {
   storage: Storage;
+  /**
+   * Where providers are looked up. open-connect's own catalog always comes first; with
+   * `nangoFallback: false` a provider only Nango's catalog has is refused with a config_error.
+   */
+  catalog?: CatalogOptions;
   encryptionKeys: EncryptionKeys;
   /** Public URL the connect routes are mounted at, for example `https://app.example.com/connect`. */
   baseUrl: string;

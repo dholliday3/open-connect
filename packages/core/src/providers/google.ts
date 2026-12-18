@@ -1,5 +1,4 @@
-import { getProvider } from "@nangohq/providers";
-import type { ResolvedProvider } from "../catalog.js";
+import { catalogEntry, type ResolvedProvider } from "../catalog.js";
 
 const GOOGLE_AUTHORIZE = "https://accounts.google.com/";
 
@@ -12,7 +11,7 @@ export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 /** A catalog provider that signs people in through Google's OAuth server (google, google-drive, google-calendar…). */
 export function isGoogleOAuth(provider: ResolvedProvider): boolean {
   if (provider.auth_mode !== "OAUTH2") return false;
-  const raw = getProvider(provider.name) as { authorization_url?: unknown } | null;
+  const raw = catalogEntry(provider.name, provider.source) as { authorization_url?: unknown } | null;
   return typeof raw?.authorization_url === "string" && raw.authorization_url.startsWith(GOOGLE_AUTHORIZE);
 }
 

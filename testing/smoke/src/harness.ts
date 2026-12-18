@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { type ServerType, serve } from "@hono/node-server";
 import {
   type AuditEvent,
+  type CatalogSource,
   type ConnectionDefinition,
   FLOW_TTL_MS,
   type Grants,
@@ -91,7 +92,23 @@ export interface Smoke {
   baseUrl: string;
   /** The local port the interactive server listens on. */
   port: number;
+  /** Connection → the catalog its provider resolved from (open-connect's own or Nango's fallback). */
+  catalogSources: Record<string, CatalogSource | undefined>;
   close(): Promise<void>;
+}
+
+/**
+ * OPEN_CONNECT_NANGO_FALLBACK=false runs the smoke tests against open-connect's own catalog only.
+ * Like the server, only "true" and "false" are read; any other value stops the run.
+ */
+const NANGO_FALLBACK = nangoFallback(env.OPEN_CONNECT_NANGO_FALLBACK);
+
+export function nangoFallback(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "") return true;
+  if (raw !== "true" && raw !== "false") {
+    throw new Error(`OPEN_CONNECT_NANGO_FALLBACK must be "true" or "false", not "${raw}".`);
+  }
+  return raw === "true";
 }
 
 export async function startSmoke(input: {
@@ -143,8 +160,15 @@ export async function startSmoke(input: {
       connections: input.connections,
       tools: input.tools,
       grants: input.grants ?? { smoke: ["user:smoke", "app:app"] },
+      catalog: { nangoFallback: NANGO_FALLBACK },
     });
-    return { connect, storage, redactor, baseUrl, port, close: release };
+    const catalogSources: Record<string, CatalogSource | undefined> = {};
+    for (const [name, def] of Object.entries(input.connections)) {
+      const source = connect.engine.providerSource(def.provider);
+      catalogSources[name] = source;
+      redactor.say(`[${name}] provider ${def.provider} resolved from the ${source ?? "no"} catalog`);
+    }
+    return { connect, storage, redactor, baseUrl, port, catalogSources, close: release };
   } catch (error) {
     await release().catch(() => undefined);
     throw error;

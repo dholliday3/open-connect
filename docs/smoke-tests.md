@@ -38,6 +38,7 @@ OPEN_CONNECT_SMOKE=1 pnpm smoke linear    # one provider (a file-name filter)
 | `OPEN_CONNECT_TEST_DATABASE_URL` | use Postgres storage instead of memory |
 | `OPEN_CONNECT_SMOKE_KEY` | with the database URL: a fixed 32-byte base64 key (`openssl rand -base64 32`). Credentials then persist in schema `open_connect_smoke` |
 | `OPEN_CONNECT_SMOKE_RESEED` | `1` replaces a stored credential with the refresh token from the environment |
+| `OPEN_CONNECT_NANGO_FALLBACK` | `false` runs with Nango's catalog off (design §10). Each run prints which catalog every connection's provider resolved from (`resolved from the open-connect catalog`) |
 
 Per provider, `SMOKE_<PROVIDER>_CLIENT_ID` and `SMOKE_<PROVIDER>_CLIENT_SECRET` are required, plus `SMOKE_<PROVIDER>_REFRESH_TOKEN` unless you run interactive mode or reuse a stored credential. `SMOKE_<PROVIDER>_SCOPES` (space or comma separated) lists the scopes the grant holds; the run makes one tool per scope. The provider names are `GOOGLE`, `LINEAR`, `NOTION`, `SLACK` and `HUBSPOT`.
 
@@ -109,7 +110,7 @@ Only needed if you don't use interactive mode. Do the provider's authorization-c
 
 **Checks.** Refresh audited, new access token, refresh token rotated and saved, and the expiry printed (Notion's guides don't say whether public access tokens expire; open-connect never refreshes a token with no expiry on its own); the tool gets a token; `GET https://api.notion.com/v1/users/me` answers a `user` (the integration's bot).
 
-**Possible gap.** Notion's [refresh reference](https://developers.notion.com/reference/refresh-a-token) lists a `Notion-Version` header as required on the token endpoint; the catalog sends none there (it sends `2022-06-28` on API calls only). If the refresh fails with a 400, rerun with `SMOKE_NOTION_TOKEN_VERSION` set to a version the reference lists: it adds the header through a catalog override (`token_headers`), so you can tell whether that is the cause.
+**Possible gap.** Notion's [refresh reference](https://developers.notion.com/reference/refresh-a-token) lists a `Notion-Version` header as required on the token endpoint; the catalog sends none there (it sends `2022-06-28`, or a connection's `connectionConfig.notion_version`, on API calls only). If the refresh fails with a 400, rerun with `SMOKE_NOTION_TOKEN_VERSION` set to a version the reference lists: it adds the header through a catalog override (`token_headers`), so you can tell whether that is the cause.
 
 ## Slack
 

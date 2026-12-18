@@ -8,6 +8,7 @@ import { expectEveryToolGetsAToken } from "../src/checks.js";
 import {
   forceRefresh,
   interactiveConnect,
+  nangoFallback,
   refreshAuditedSince,
   SMOKE_USER,
   type Smoke,
@@ -55,6 +56,11 @@ async function setUp(quirks: Partial<Quirks> = {}): Promise<{ fake: FakeProvider
 }
 
 describe("smoke harness", () => {
+  it("records which catalog each connection's provider resolved from", async () => {
+    const { smoke } = await setUp();
+    expect(smoke.catalogSources).toEqual({ linear: "open-connect" });
+  });
+
   it("seeds a refresh-token-only credential that token() refreshes, and records the rotation", async () => {
     const { fake, smoke } = await setUp();
     const refreshed = await forceRefresh(smoke, {
@@ -101,6 +107,21 @@ describe("smoke harness", () => {
     expect(refreshed.answerHadScopes).toBe(false);
     expect(refreshed.scopesAfter).toEqual(["read", "write"]);
     expect((await smoke.storage.getCredential("linear", SMOKE_USER))?.scopes).toEqual(["read", "write"]);
+  });
+});
+
+describe("OPEN_CONNECT_NANGO_FALLBACK", () => {
+  it("refuses anything but true or false, like the server", () => {
+    for (const raw of ["0", "no", "False", "off"]) {
+      expect(() => nangoFallback(raw), raw).toThrow(/must be "true" or "false"/);
+    }
+  });
+
+  it("defaults to on, and reads true and false", () => {
+    expect(nangoFallback(undefined)).toBe(true);
+    expect(nangoFallback("")).toBe(true);
+    expect(nangoFallback("true")).toBe(true);
+    expect(nangoFallback("false")).toBe(false);
   });
 });
 

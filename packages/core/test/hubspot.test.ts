@@ -22,7 +22,8 @@ afterEach(async () => {
 });
 
 async function setup(quirks: Partial<Quirks>, tokenResponseMetadata?: string[]): Promise<OpenConnect> {
-  fake = await startFakeProvider(quirks);
+  // The hubspot entry sends no PKCE: HubSpot's OAuth docs don't confirm it for an app with a secret.
+  fake = await startFakeProvider({ pkce: false, ...quirks });
   return openConnect({
     storage: memoryStorage(),
     encryptionKeys: { current: "k1", keys: { k1: key() } },

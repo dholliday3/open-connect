@@ -26,7 +26,7 @@ open-connect is the missing cell: a library in your own Postgres, like Better Au
 
 ## 2. Concepts
 
-- **Provider:** a third-party system and how to authenticate with it, for example `linear`, `slack` or `google`. Provider settings come from Nango's catalog.
+- **Provider:** a third-party system and how to authenticate with it, for example `linear`, `slack` or `google`. Provider settings come from open-connect's own catalog, or, for a provider it lacks, from Nango's catalog as an optional fallback (§10). A resolved provider says which one it came from (`source`).
 - **Connection:** a configured use of a provider in your app. It names the provider, your OAuth client or app credentials, and who holds its credentials. One provider can back several connections, for example two Slack apps for two agents.
 - **Principal:** who a credential belongs to, or who is asking for a token.
   - `user`: a person, identified by your app's user id.
@@ -169,7 +169,9 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 - **A refresh rejected for good** (`invalid_grant`): the credential is marked revoked, and later requests get refusal `reconsent_required` with a connect URL.
 - **A temporary failure:** retried by the caller, never in a loop.
-- **Disconnect:** deletes the credential. It revokes it at the provider first only where the connection sets `overrides: { revoke_url }` (an RFC 7009 endpoint, open-connect's own field); the pinned catalog sets none, so by default nothing is revoked at the provider. A failed revoke call doesn't stop the delete; the answer's `revokedAtProvider` says whether it succeeded.
+- **Disconnect:** deletes the credential. It revokes it at the provider first where the provider has a `revoke_url` (an RFC 7009 endpoint): open-connect's catalog sets one wherever the provider documents one in a shape open-connect can send, except Google (below) ([providers.md](providers.md) lists which), and a connection can set or replace it with `overrides: { revoke_url }`. Nango's catalog sets none, so a provider resolved from it is revoked only with that override. A failed revoke call doesn't stop the delete; the answer's `revokedAtProvider` says whether it succeeded.
+- **A revoke can end more than one credential.** Google's revoke ends the whole grant the account gave the OAuth client, every scope, so one `google-*` connection's revoke ends every other `google-*` credential of the same account on the same client. Other providers hand back the same grant on a second consent. So open-connect doesn't revoke a token, on disconnect or when it refuses a fresh token at the callback (`exactScopes`, `identity`, `verifyConnect`) or at a refresh, while the same principal holds another active credential on the same provider and `clientId`; the credential is still deleted or refused. If that check itself fails, the token is left rather than revoked.
+- **Google has no `revoke_url` by default.** Even with the check above, a revoke would end credentials of the same account held by another principal or by connections on another deployment sharing the client. An operator who gives each Google connection its own OAuth client, or who wants a disconnect to end every grant, opts in per connection with `overrides: { revoke_url: "https://oauth2.googleapis.com/revoke" }`.
 
 ### API keys, basic auth, client credentials, JWT
 
@@ -209,7 +211,7 @@ connections: {
   - A person's consent never writes the bot token, even if Slack's answer carries one. Otherwise anyone handed a connect link (refusals carry them) could replace the shared bot with one from another workspace. This differs from storing both tokens from one install: the admin installs the bot, and each person consents for their own token.
   - **One workspace.** A Slack token is good only in the workspace that issued it, so a connection is pinned to one: `slackTeamId` if set, otherwise the `team.id` (and `enterprise.id`, if any) of the stored bot install. At the callback, before anything is stored, an install or consent from another workspace (or another enterprise org) is refused `not_granted` and audited. With no `slackTeamId` and no bot install, only the admin's app install is taken, and it sets the workspace; a person's consent is refused `not_connected`, saying to install the app first or set `slackTeamId`. An admin's reinstall into another workspace is refused too, unless `slackTeamId` names the new one. An answer that names no team is refused `provider_error`.
 - **Token rotation**, when the app has it on: tokens expire in 43,200 seconds and come with a refresh token ([token rotation](https://docs.slack.dev/authentication/using-token-rotation)). The ordinary refresh path handles it: `oauth.v2.access` with `grant_type=refresh_token`, under the credential's lock. Slack's `invalid_refresh_token` marks the credential revoked.
-- **Secret metadata.** The catalog's `token_response_metadata` for Slack includes `incoming_webhook.url`, and Slack says that URL "contains a secret" ([incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks)). Such values are sealed inside the credential's ciphertext, not kept in the `metadata` column, and no listing returns them. The list is explicit, after reading every metadata key in the pinned catalog: `incoming_webhook.url` and `id_token` (an OpenID Connect ID token is a bearer assertion). The others are ids, names and API base URLs that apps need to read. Code can read the sealed values with `connect.engine.openSecret(row).metadata`.
+- **Secret metadata.** The catalog's `token_response_metadata` for Slack includes `incoming_webhook.url`, and Slack says that URL "contains a secret" ([incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks)). Such values are sealed inside the credential's ciphertext, not kept in the `metadata` column, and no listing returns them. The list is explicit, after reading every metadata key in the catalogs: `incoming_webhook.url` and `id_token` (an OpenID Connect ID token is a bearer assertion). The others are ids, names and API base URLs that apps need to read. Code can read the sealed values with `connect.engine.openSecret(row).metadata`.
 
 **GitHub App**
 
@@ -293,11 +295,11 @@ snowflake: {
 **API-key providers**
 | Provider | Catalog | Credential | Base URL |
 |---|---|---|---|
-| PostHog | `posthog`, API_KEY, `phx_` pattern | Bearer | `https://{us,us.i,eu,eu.i}.posthog.com`; self-hosted: `overrides: { proxy: { base_url: "https://posthog.acme.com" } }` |
-| Metabase | `metabase`, API_KEY, `mb_` pattern | `x-api-key` | `https://{connectionConfig.hostname}`; no hostname fails closed |
+| PostHog | `posthog`, API_KEY, `phx_` pattern | Bearer | `https://{us,eu}.posthog.com`; self-hosted: `overrides: { proxy: { base_url: "https://posthog.acme.com" } }` |
+| Metabase | `metabase` (Nango's catalog), API_KEY, `mb_` pattern | `x-api-key` | `https://{connectionConfig.hostname}`; no hostname fails closed |
 | ClickHouse Cloud | `clickhouse`, BASIC | key id and secret as Basic | `https://api.clickhouse.cloud` |
-| GrowthBook | not in the catalog: `providers/extra.ts` | Bearer | `https://api.growthbook.io/api`; self-hosted: `connectionConfig.apiHost` |
-| Sybill | not in the catalog: `providers/extra.ts` | Bearer, `sk_live_` pattern | `https://api.sybill.ai` |
+| GrowthBook | `growthbook`, API_KEY | Bearer | `https://api.growthbook.io/api`; self-hosted: `connectionConfig.apiHost` |
+| Sybill | `sybill`, API_KEY | Bearer, `sk_live_` pattern | `https://api.sybill.ai` |
 | Ramp | `ramp`, OAUTH2 | OAuth, client in a Basic header | `https://api.ramp.com` |
 
 - Keys come in through the connect form (or `saveCredentials`) and are sealed like any credential. A `user` tool uses the principal's own key; an `app` or `bot` tool uses the one an admin connected for `app:app`.
@@ -305,7 +307,6 @@ snowflake: {
 - open-connect never fetches `baseUrl`; the calling code does, and sends the key to whatever host the admin configured. Internal hosts are what self-hosting means, so there is no private-address block: choosing the host is the admin's trust decision, like choosing the key.
 - GrowthBook's `apiHost` template is https-only. A self-hosted GrowthBook on its default `http://localhost:3100` uses `overrides: { proxy: { base_url: "http://localhost:3100/api" } }`, which the loopback rule allows.
 - An override of `proxy.base_url` keeps the catalog's proxy headers.
-- GrowthBook and Sybill specs follow their API docs (docs.growthbook.io/api/introduction; api.sybill.ai/docs/authentication). The pinned catalog's own entry wins once it has one.
 - Sybill keys carry their own scopes (`ingest`, `read`, `ask_sybill`) that open-connect can't see, so tools on API-key connections declare no scopes.
 
 **Never run against the real providers.** Every M9 flow is tested only against `testing/fake-provider`: Google's consent and JWT bearer grant, Snowflake's JWT checks (a verifier written from Snowflake's docs, not Snowflake), HubSpot's token and introspection answers, and each API-key header. The manual checks in PLAN.md M9 are still to do.
@@ -530,15 +531,52 @@ URLs that an admin or a provider supplies at runtime (MCP servers and their auth
 - NAT64 prefixes an operator chose for its own network (RFC 6052 network-specific prefixes). Only the well-known `64:ff9b::/96` and the local-use `64:ff9b:1::/48` are refused; an operator-specific prefix looks like any public IPv6 address, so on such a network add egress rules for it.
 - `HTTP_PROXY` and `HTTPS_PROXY`. The guarded fetch connects directly; behind an egress proxy, inject a `fetch` and enforce the rules at the proxy.
 - Public addresses that reach something private, such as a cloud load balancer in front of an internal service. Only the address ranges are checked.
-- Calls to catalog URLs (token endpoints, Slack, GitHub, Google) for a connection in code. They come from the pinned catalog or the code, not from runtime input, and still use `options.fetch` or global fetch. A self-serve connector's catalog calls use the guarded fetch (above).
+- Calls to catalog URLs (token endpoints, Slack, GitHub, Google) for a connection in code. They come from the catalogs or the code, not from runtime input, and still use `options.fetch` or global fetch. A self-serve connector's catalog calls use the guarded fetch (above).
 
-## 10. The catalog
+## 10. The provider catalogs
 
-- `@nangohq/providers` is pinned, read at startup, and kept as data. Aliases resolve (`google-calendar` → `google`).
-- An upgrade is a pull request: bump the pin, run the provider tests, read the changelog for the providers we support.
-- Overrides for one provider go in config, not in a fork of the catalog.
-- The API base, refresh URL or revoke URL built from a value the provider sends in its token answer (`token_response_metadata`, such as Salesforce's `instance_url` or Deputy's `endpoint`) is filled from each credential at use and checked like a value from config (shape, fixed suffix, the catalog's `allowed_hosts`, https, address rules and DNS); a credential that doesn't hold the value is refused (`reconsent_required`), and a refresh never falls back to `token_url` (self-serve.md, "Values learned per credential"). A sign-in URL that needs such a value, or an API base or refresh URL that needs a value the provider never sends in its token answer (Mailchimp's `dc`) and config doesn't set, fails at startup. A catalog parameter that is a number or boolean (`force_verify: false`) is sent as its text; any other non-string is refused rather than sent as `[object Object]`.
-- **License:** the Nango repository is ELv2. Using the package as a dependency is fine for us. Before publishing open-connect under another license, check how ELv2 applies to a dependency used as data.
+A provider name resolves in one of two catalogs, both read through `catalog.get(name)` in `packages/core/src/catalog.ts`, so the engine doesn't care which one answered.
+
+1. **open-connect's own catalog** (`packages/core/src/providers/catalog/`), about 160 entries for what a small or mid-sized business or a SaaS company connects: Google Workspace, Microsoft 365, Slack, GitHub, Atlassian, the CRMs, payments and accounting, support desks, and the hosted MCP servers. It is the default, and its entry wins whenever both catalogs have the name. [providers.md](providers.md) lists every entry, generated from the data by `pnpm providers-doc`.
+2. **Nango's catalog** (`@nangohq/providers`, pinned), an optional fallback for a name open-connect's catalog lacks. On by default, so existing configs keep working.
+
+One provider's entry comes from one catalog: fields are never merged across the two. A resolved provider carries `source: "open-connect" | "nango"`, which `connect.engine.providerSource(name)`, the admin connector API (`providerSource` on each connector) and the smoke tests' output show.
+
+**Turning the fallback off.** `openConnect({ catalog: { nangoFallback: false } })`; in the service, `"catalog": { "nangoFallback": false }` in the config file or `OPEN_CONNECT_NANGO_FALLBACK=false` (the environment wins; any value but `true` or `false` is a config error). With the fallback off, a code connection whose provider is only in Nango's catalog fails at startup with a `config_error` naming the provider, and a runtime connector naming one is refused at save (the message says the provider is only in Nango's catalog and the fallback is off) or, if stored earlier, skipped at load. Nothing else changes.
+
+**The exported `catalog`.** `import { catalog } from "@open-connect/core"` is a convenience for one-off lookups and always has the fallback on; it doesn't read an engine's `catalog` options. Code that must match an engine with the fallback off uses the engine (`connect.engine.providerSource(name)`) or its own `createCatalog({ nangoFallback: false })`.
+
+**License.** The fallback comes from a package published by Nango whose repo is under the Elastic License 2.0; operators who sell a managed service should review it and can turn the fallback off. open-connect's own catalog doesn't come from Nango.
+
+**How an entry is written.** Each value comes from the provider's own developer docs or discovery metadata (RFC 8414 `/.well-known/oauth-authorization-server`, OpenID `/.well-known/openid-configuration`, MCP `/.well-known/oauth-protected-resource`), and the entry lists those pages in `source`. Nango's data is never the source of a value. Entries were compared with Nango's afterwards only to flag disagreements, and each disagreement was settled by reading the provider's docs again.
+
+- `verified: true` means every value in the entry was found in those pages. An unverified entry has a `note` saying what couldn't be confirmed (docs behind a sign-in, conflicting pages). A value that couldn't be found is left out, never guessed.
+- `revoke_url` is set only where the provider documents the request shape and open-connect can send it: a form body with `token` (and `token_type_hint`) and the entry's client authentication. A revoke that needs another shape (Square's `Authorization: Client`, Dropbox's bearer-authenticated call, Intuit's JSON body for QuickBooks) is left out and noted. Google's is left out on purpose (§4, "Refresh failure and revocation").
+- **PKCE.** open-connect sends PKCE by default, but a provider that hasn't documented PKCE for a confidential client sending a client secret may reject it or, like Slack, treat a PKCE flow as a public client. So every OAuth 2 entry sets `disable_pkce: true` unless the provider's docs confirm PKCE alongside a secret: Google, Microsoft, Linear, Figma, monday, Airtable, Klaviyo, Canva, PagerDuty, Zoom, Zendesk and Calendly (each reason is in `PKCE_CONFIRMED` in `catalog/index.ts`; providers.md shows the column). A connection turns it back on with `overrides: { disable_pkce: false }`.
+- **connectionConfig keys.** A key the resolved entry doesn't declare or read is a `config_error` naming the keys it takes, at startup for a code connection. Every value is checked against its field's `enum` or `pattern`, including values only a header reads. A runtime connector is held to the stricter rule in self-serve.md ("connectionConfig"), checked against the entry from whichever catalog the provider resolved from: only keys the templates (or a signed provider's code) read, not learned keys, and each value shaped for where it lands.
+- **Learned values.** Some entries build a URL from a value the token response returns (Salesforce `instance_url`, Pipedrive and Zoho `api_domain`, Gong `api_base_url_for_customer`, Deputy `endpoint`); the entry declares it in `token_response_metadata` (and as an automated `connection_config` key where it has a schema). The API base, refresh URL or revoke URL built from one is left out of the resolved provider as `deferred` and filled from each credential at use, for connectors and connections in code alike, and checked like a value from config (shape, fixed suffix, the catalog's `allowed_hosts`, https, address rules and DNS); a credential that doesn't hold the value is refused (`reconsent_required`), and a refresh never falls back to `token_url` (self-serve.md, "Values learned per credential"). A template with a fixed alternative falls back to it when the credential holds none: open-connect's Mailchimp entry, whose `dc` the token response doesn't carry, uses `|| https://api.mailchimp.com`; its Gong entry has no shared base, so a Gong credential without `api_base_url_for_customer` is refused. Each owned entry whose host comes from a value lists `allowed_hosts` (Salesforce, Pipedrive, Gong, Zendesk, Intercom, Smartsheet, Typeform, the Zoho family), and `catalog-compat.test.ts` fails if an owned entry lists none where Nango's lists some. A sign-in URL that needs such a value, or an API base or refresh URL that needs a value the provider never sends in its token answer and config doesn't set, fails at startup. A connection in code can set a learned key in `connectionConfig` or `overrides`; a connector can't.
+
+**Compatibility with Nango's entries.** For a name Nango's catalog also has, the owned entry must not break a connection or stored credential written against Nango's entry: the same `auth_mode`, the same `connection_config` keys or more (same names), the same `proxy.base_url` host and path depth, the same MCP server URL, the same proxy header names, and `allowed_hosts` wherever Nango's entry has them. New APIs or products go under new names (`supabase-management`, `cloudflare-api-mcp`, `render-mcp-oauth`). `packages/core/test/catalog-compat.test.ts` compares every such entry with `@nangohq/providers` and fails on any difference not in its allow-list, which is the list below.
+
+**Changes from the Nango entries.** Each is kept because the provider's docs say the old value doesn't work, or because the old value can't be sourced from the provider:
+
+- `google-service-account`: auth mode `JWT`, where Nango's is `TWO_STEP`. Same grant (an RS256 JWT exchanged at Google's token URL) and the same credential fields.
+- `trello`: `API_KEY` (key and token in the `Authorization` header, Trello's documented REST authorization); OAuth 1.0a isn't supported.
+- `google-analytics`: base `https://analyticsdata.googleapis.com`. Google sunset the Universal Analytics APIs under www.googleapis.com/analytics on July 1, 2024.
+- `brex-api-key`: base `https://api.brex.com`. Brex "currently only offers a production API server at https://api.brex.com"; platform.brexapis.com isn't on Brex's pages.
+- `gong-oauth`: no shared `api.gong.io` base. Each Gong company has its own base URL, returned as `api_base_url_for_customer`.
+- `salesloft`: no base URL; Salesloft's developer pages don't name an API host to source. Set one with `overrides.proxy.base_url`.
+- `supabase`: the key goes on `apikey` only. Supabase: "Send publishable and secret keys on the apikey header, not on Authorization: Bearer"; they aren't JWTs, so anything that verifies the Bearer header fails.
+- `sentry-mcp`: server URL `https://mcp.sentry.dev/mcp`, the resource Sentry's protected-resource metadata names; Nango's is the bare host.
+
+Smaller changes that keep existing connections working: `notion` keeps `Notion-Version: 2022-06-28` (Notion still supports it) and takes an optional `notion_version`; `klaviyo-oauth` sends `revision: 2026-10-15` because the older revision is retired, and takes an optional `revision`; `github-pat` sends `X-GitHub-Api-Version: 2022-11-28` and takes an optional `version`; `quickbooks` has no `revoke_url`; `sentry`'s `hostname` takes sentry.io, us.sentry.io and de.sentry.io; `posthog` takes the ingestion hosts `us.i` and `eu.i` too; `cloudflare-mcp` stays the generic entry for a Cloudflare Worker's own URL, with Cloudflare's hosted API server under `cloudflare-api-mcp`; `supabase-mcp` and `render-mcp` stay on an access token, with OAuth under `supabase-mcp-oauth` (already in Nango) and `render-mcp-oauth`.
+
+**Fallback only.** Some names stay in Nango's catalog alone: `zendesk-api-key` sends `Authorization: Basic` built from `email/token:key`, a computed header open-connect's templates can't express (use `zendesk` with OAuth, or a `BASIC` override); anything else not listed in providers.md resolves from the fallback when it's on.
+- Adding or changing an entry: edit the data, run `pnpm providers-doc`, and the integrity test in `packages/core/test/owned-catalog.test.ts` checks https URLs, the fields each auth mode needs, fillable templates, unique names, a source on every entry and that providers.md is current.
+
+**Nango upgrades.** Bumping the pin is a pull request: run the provider tests and read the changelog. Aliases in Nango's catalog resolve (`google-calendar` → `google`). Overrides for one provider go in config, not in a fork of either catalog.
+
+**Template values.** A catalog parameter that is a number or boolean (`force_verify: false`) is sent as its text; any other non-string is refused rather than sent as `[object Object]`.
 
 ## 11. Testing
 

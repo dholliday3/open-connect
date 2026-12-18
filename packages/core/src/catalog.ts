@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { getProvider, getProviders } from "@nangohq/providers";
 import { OpenConnectError } from "./errors.js";
-import { EXTRA_PROVIDERS } from "./providers/extra.js";
+import { OWNED_PROVIDERS } from "./providers/catalog/index.js";
 import { fillRecord, fillUrl, type TemplateVars, type ValueCheck } from "./template.js";
 
 export type AuthMode =
@@ -102,13 +102,27 @@ export interface ProviderSpec {
 
 export type ProviderOverrides = Partial<ProviderSpec>;
 
+/** Which catalog a provider's entry came from: open-connect's own, or Nango's optional fallback. */
+export type CatalogSource = "open-connect" | "nango";
+
 export interface ResolvedProvider extends ProviderSpec {
   name: string;
+  source: CatalogSource;
   /**
    * URL fields left out because they are built from a value the provider learns per credential
    * (Salesforce's instance_url), with their templates: filled at use from the credential.
    */
   deferred?: Partial<Record<DeferredField, string>>;
+}
+
+/** Where the engine looks providers up. */
+export interface CatalogOptions {
+  /**
+   * Look up a provider open-connect's own catalog lacks in the @nangohq/providers package. Default
+   * true. That package's repo is under the Elastic License 2.0; set false to use open-connect's
+   * catalog alone.
+   */
+  nangoFallback?: boolean;
 }
 
 const URL_FIELDS = [
@@ -123,124 +137,182 @@ const URL_FIELDS = [
 /** A URL field catalog.get can leave out until a credential has the values it needs. */
 export type DeferredField = (typeof URL_FIELDS)[number] | "proxy.base_url";
 
-/** The pinned provider catalog, read as data. */
-export const catalog = {
-  /** Looks up a provider, resolving aliases, applying overrides and filling `${connectionConfig.*}`. */
-  get(
-    name: string,
-    options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
-  ) {
-    const found = lookup(name);
-    if (!found) {
-      throw new OpenConnectError(
-        "config_error",
-        `Unknown provider "${name}". Use a name from @nangohq/providers.`,
-      );
-    }
-    // The package caches provider objects, so work on a copy.
-    const raw = structuredClone(found) as unknown as ProviderSpec;
-    const overrides = Object.fromEntries(
-      Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
-    ) as ProviderOverrides;
-    const merged: ProviderSpec = { ...raw, ...overrides };
-    // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
-    if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
-    if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
-      throw new OpenConnectError(
-        "config_error",
-        `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
-      );
-    }
-    const connectionConfig = options.connectionConfig ?? {};
-    const vars: TemplateVars = { connectionConfig };
-    const check = checkAgainstSchema(name, merged.connection_config);
-    const where = (field: string) => `Provider "${name}" field ${field}`;
-    const resolved: ResolvedProvider = { ...merged, name };
-    const learned = learnedKeys(merged);
-    const deferred: Partial<Record<DeferredField, string>> = {};
-    for (const field of URL_FIELDS) {
-      const value = merged[field];
-      if (typeof value !== "string") continue;
-      // A URL built from a value learned per credential can't be filled from config; it waits for one.
-      if (needsLearned(value, learned, connectionConfig)) {
-        delete resolved[field];
-        deferred[field] = value;
-      } else resolved[field] = fillUrl(value, vars, where(field), check);
-    }
-    if (merged.authorization_params) {
-      // Some providers ask for a fresh nonce as `${random}`.
-      resolved.authorization_params = fillRecord(
-        merged.authorization_params,
-        { ...vars, random: randomBytes(16).toString("hex") },
-        where("authorization_params"),
-        check,
-      );
-    }
-    if (merged.proxy?.base_url) {
-      // An API base learned per credential (Salesforce's instance_url) waits the same way.
-      const { base_url: base, ...rest } = merged.proxy;
-      if (needsLearned(base, learned, connectionConfig)) {
-        resolved.proxy = rest;
-        deferred["proxy.base_url"] = base;
-      } else resolved.proxy = { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
-    }
-    if (Object.keys(deferred).length > 0) resolved.deferred = deferred;
-    return resolved;
-  },
-
-  /**
-   * Fills a deferred URL field with the connection's values and those its credential learned. Throws
-   * a config_error naming the missing key (never a value) when one isn't there.
-   */
-  fillDeferred(provider: ResolvedProvider, field: DeferredField, values: Record<string, string>): string {
-    const template = provider.deferred?.[field];
-    if (template === undefined) {
-      throw new OpenConnectError("config_error", `Provider "${provider.name}" has no deferred ${field}.`);
-    }
-    const connectionConfig: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(values)) {
-      connectionConfig[key] = value;
-      // A learned key can be a path in the token response (Teamwork's installation.apiEndPoint).
-      const parts = key.split(".");
-      if (parts.length > 1) {
-        let node = connectionConfig;
-        for (const part of parts.slice(0, -1)) {
-          const next = Object.hasOwn(node, part) ? node[part] : undefined;
-          if (!next || typeof next !== "object") node[part] = {};
-          node = node[part] as Record<string, unknown>;
-        }
-        node[parts.at(-1)!] = value;
+/**
+ * The provider catalog, read as data: open-connect's own entries first, then (unless turned off)
+ * Nango's. One provider's entry comes from one catalog; fields are never merged across the two.
+ */
+export function createCatalog(catalogOptions: CatalogOptions = {}) {
+  const fallback = catalogOptions.nangoFallback !== false;
+  return {
+    /** Looks up a provider, resolving aliases, applying overrides and filling `${connectionConfig.*}`. */
+    get(
+      name: string,
+      options: { connectionConfig?: Record<string, string>; overrides?: ProviderOverrides } = {},
+    ) {
+      const found = lookup(name, fallback);
+      if (!found) {
+        throw new OpenConnectError(
+          "config_error",
+          !fallback && lookup(name, true)
+            ? `Provider "${name}" is only in Nango's catalog, and catalog.nangoFallback is off. Turn the fallback on, or add an entry for it to open-connect's catalog.`
+            : `Unknown provider "${name}". Use a name from open-connect's catalog${fallback ? " or @nangohq/providers" : ""}.`,
+        );
       }
-    }
-    return fillUrl(
-      template,
-      { connectionConfig },
-      `Provider "${provider.name}" field ${field}`,
-      checkAgainstSchema(provider.name, provider.connection_config),
-    );
-  },
+      // The package caches provider objects, so work on a copy.
+      const raw = structuredClone(found.spec) as ProviderSpec;
+      const overrides = Object.fromEntries(
+        Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
+      ) as ProviderOverrides;
+      const merged: ProviderSpec = { ...raw, ...overrides };
+      // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
+      if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
+      if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
+        throw new OpenConnectError(
+          "config_error",
+          `Provider "${name}" uses auth mode ${String(merged.auth_mode)}, which open-connect doesn't support yet.`,
+        );
+      }
+      const connectionConfig = options.connectionConfig ?? {};
+      refuseUnknownKeys(name, merged, connectionConfig);
+      const vars: TemplateVars = { connectionConfig };
+      const check = checkAgainstSchema(name, merged.connection_config);
+      // Every given value meets its field's enum or pattern, including those only a header reads.
+      for (const [key, value] of Object.entries(connectionConfig)) {
+        const problem = check(`connectionConfig.${key}`, value);
+        if (problem) throw new OpenConnectError("config_error", problem);
+      }
+      const where = (field: string) => `Provider "${name}" field ${field}`;
+      const resolved: ResolvedProvider = { ...merged, name, source: found.source };
+      const learned = learnedKeys(merged);
+      const deferred: Partial<Record<DeferredField, string>> = {};
+      for (const field of URL_FIELDS) {
+        const value = merged[field];
+        if (typeof value !== "string") continue;
+        // A URL built from a value learned per credential can't be filled from config; it waits for one.
+        if (needsLearned(value, learned, connectionConfig)) {
+          delete resolved[field];
+          deferred[field] = value;
+        } else resolved[field] = fillUrl(value, vars, where(field), check);
+      }
+      if (merged.authorization_params) {
+        // Some providers ask for a fresh nonce as `${random}`.
+        resolved.authorization_params = fillRecord(
+          merged.authorization_params,
+          { ...vars, random: randomBytes(16).toString("hex") },
+          where("authorization_params"),
+          check,
+        );
+      }
+      if (merged.proxy?.base_url) {
+        // An API base learned per credential (Salesforce's instance_url) waits the same way.
+        const { base_url: base, ...rest } = merged.proxy;
+        if (needsLearned(base, learned, connectionConfig)) {
+          resolved.proxy = rest;
+          deferred["proxy.base_url"] = base;
+        } else resolved.proxy = { ...rest, base_url: fillUrl(base, vars, where("proxy.base_url"), check) };
+      }
+      if (Object.keys(deferred).length > 0) resolved.deferred = deferred;
+      return resolved;
+    },
 
-  /** A copy of the provider's catalog entry, templates unfilled; undefined for an unknown name. */
-  spec(name: string): ProviderSpec | undefined {
-    const found = lookup(name);
-    return found ? (structuredClone(found) as unknown as ProviderSpec) : undefined;
-  },
+    /**
+     * Fills a deferred URL field with the connection's values and those its credential learned. Throws
+     * a config_error naming the missing key (never a value) when one isn't there.
+     */
+    fillDeferred(provider: ResolvedProvider, field: DeferredField, values: Record<string, string>): string {
+      const template = provider.deferred?.[field];
+      if (template === undefined) {
+        throw new OpenConnectError("config_error", `Provider "${provider.name}" has no deferred ${field}.`);
+      }
+      const connectionConfig: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(values)) {
+        connectionConfig[key] = value;
+        // A learned key can be a path in the token response (Teamwork's installation.apiEndPoint).
+        const parts = key.split(".");
+        if (parts.length > 1) {
+          let node = connectionConfig;
+          for (const part of parts.slice(0, -1)) {
+            const next = Object.hasOwn(node, part) ? node[part] : undefined;
+            if (!next || typeof next !== "object") node[part] = {};
+            node = node[part] as Record<string, unknown>;
+          }
+          node[parts.at(-1)!] = value;
+        }
+      }
+      return fillUrl(
+        template,
+        { connectionConfig },
+        `Provider "${provider.name}" field ${field}`,
+        checkAgainstSchema(provider.name, provider.connection_config),
+      );
+    },
 
-  /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
-  authMode(name: string, overrides: ProviderOverrides = {}): AuthMode | undefined {
-    return overrides.auth_mode ?? (lookup(name) as ProviderSpec | null)?.auth_mode;
-  },
-};
+    /**
+     * A copy of the provider's entry from the catalog it resolves from (open-connect's, or Nango's when
+     * the fallback is on), templates unfilled; undefined for an unknown name.
+     */
+    spec(name: string): ProviderSpec | undefined {
+      const found = lookup(name, fallback);
+      return found ? structuredClone(found.spec) : undefined;
+    },
 
-function lookup(name: string): object | null {
-  const all = getProviders() ?? {};
-  const found = Object.hasOwn(all, name)
-    ? getProvider(name)
-    : Object.hasOwn(EXTRA_PROVIDERS, name)
-      ? EXTRA_PROVIDERS[name]
-      : null;
-  return found && typeof found === "object" ? found : null;
+    /**
+     * Checks a connection's connectionConfig keys against the provider's entry without filling
+     * anything: a key the entry doesn't declare or use is a config_error naming the valid keys.
+     */
+    checkConfigKeys(
+      name: string,
+      connectionConfig: Record<string, string>,
+      overrides: ProviderOverrides = {},
+    ) {
+      const found = lookup(name, fallback);
+      if (!found) return;
+      const defined = Object.fromEntries(
+        Object.entries(overrides).filter(([, value]) => value !== undefined),
+      );
+      refuseUnknownKeys(name, { ...found.spec, ...defined } as ProviderSpec, connectionConfig);
+    },
+
+    /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */
+    authMode(name: string, overrides: ProviderOverrides = {}): AuthMode | undefined {
+      return overrides.auth_mode ?? lookup(name, fallback)?.spec.auth_mode;
+    },
+
+    /** Which catalog a provider resolves from; undefined for an unknown name. */
+    source(name: string): CatalogSource | undefined {
+      return lookup(name, fallback)?.source;
+    },
+  };
 }
+
+/**
+ * A catalog with Nango's fallback always on, for code that has no engine options (scripts, tests,
+ * one-off lookups). It ignores `catalog.nangoFallback`: an engine looks providers up in its own
+ * catalog, made from its options, so library code serving connections should use the engine, or
+ * `createCatalog({ nangoFallback: false })` to match an engine with the fallback off.
+ */
+export const catalog = createCatalog();
+
+/** A provider's catalog entry before overrides and templates, from the catalog it resolved from. */
+export function catalogEntry(name: string, source: CatalogSource): ProviderSpec | null {
+  const found = lookup(name, source === "nango");
+  return found?.source === source ? found.spec : null;
+}
+
+function lookup(name: string, fallback: boolean): { spec: ProviderSpec; source: CatalogSource } | null {
+  if (Object.hasOwn(OWNED_PROVIDERS, name)) {
+    const owned = OWNED_PROVIDERS[name];
+    if (owned) return { spec: owned.spec, source: "open-connect" };
+  }
+  if (!fallback) return null;
+  const all = getProviders() ?? {};
+  const found = Object.hasOwn(all, name) ? getProvider(name) : null;
+  return found && typeof found === "object"
+    ? { spec: found as unknown as ProviderSpec, source: "nango" }
+    : null;
+}
+
+const CONFIG_KEY = /\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g;
 
 /**
  * The connectionConfig keys a provider learns per credential rather than from config: those the
@@ -264,13 +336,44 @@ export function learnedKeys(
 function needsLearned(template: string, learned: Set<string>, given: Record<string, string>): boolean {
   const set = (key: string) => Object.hasOwn(given, key) && given[key] !== "";
   for (const alternative of template.split(" || ")) {
-    const missing = [...alternative.matchAll(/\$\{connectionConfig\.([A-Za-z0-9_.-]+)\}/g)]
-      .map(([, key]) => key!)
-      .filter((key) => !set(key));
+    const missing = [...alternative.matchAll(CONFIG_KEY)].map(([, key]) => key!).filter((key) => !set(key));
     if (missing.length === 0) return false;
     if (missing.every((key) => learned.has(key))) return true;
   }
   return false;
+}
+
+/** Every string a spec's templates can read: URLs, params, headers and the JWT template. */
+function templateStrings(spec: ProviderSpec): string[] {
+  const out: string[] = [];
+  const walk = (value: unknown) => {
+    if (typeof value === "string") out.push(value);
+    else if (Array.isArray(value)) for (const item of value) walk(item);
+    else if (value && typeof value === "object") for (const item of Object.values(value)) walk(item);
+  };
+  walk({ ...spec, connection_config: undefined, credentials: undefined });
+  return out;
+}
+
+/** The connectionConfig keys an entry takes: those it declares and those its templates read. */
+export function configKeys(spec: ProviderSpec): string[] {
+  const keys = new Set(Object.keys(spec.connection_config ?? {}));
+  for (const text of templateStrings(spec))
+    for (const [, key] of text.matchAll(CONFIG_KEY)) if (key) keys.add(key);
+  return [...keys].sort();
+}
+
+/** A connectionConfig key the entry doesn't take would be silently ignored, so refuse it. */
+function refuseUnknownKeys(name: string, spec: ProviderSpec, given: Record<string, string>): void {
+  const valid = configKeys(spec);
+  const unknown = Object.keys(given).filter((key) => !valid.includes(key));
+  if (unknown.length === 0) return;
+  throw new OpenConnectError(
+    "config_error",
+    `Provider "${name}" doesn't take connectionConfig ${unknown.map((key) => `"${key}"`).join(", ")}. ${
+      valid.length > 0 ? `It takes: ${valid.join(", ")}.` : "It takes no connectionConfig."
+    }`,
+  );
 }
 
 /** Refuses a connectionConfig value that the catalog's enum or pattern rules out. */
@@ -283,7 +386,13 @@ function checkAgainstSchema(provider: string, schema: Record<string, FieldSchema
     if (field.enum && !field.enum.includes(value)) {
       return `Provider "${provider}": connectionConfig.${key} must be one of ${field.enum.join(", ")}.`;
     }
-    if (field.pattern && !new RegExp(field.pattern).test(value)) {
+    let pattern: RegExp | undefined;
+    try {
+      pattern = field.pattern ? new RegExp(field.pattern) : undefined;
+    } catch {
+      return `Provider "${provider}": connectionConfig.${key} can't be checked: the catalog's pattern for it isn't a JavaScript regular expression.`;
+    }
+    if (pattern && !pattern.test(value)) {
       return `Provider "${provider}": connectionConfig.${key} doesn't match the pattern ${field.pattern}.`;
     }
     return undefined;
