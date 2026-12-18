@@ -34,7 +34,7 @@ The same engine also runs as a standalone service.
 
 ```
 packages/core     catalog, auth flows, refresh, encryption, the two checks, audit events, storage interface, in-memory storage
-packages/pg       Postgres storage: migrations, advisory locks, the open-connect CLI (migrate, rotate-key)
+packages/pg       Postgres storage: migrations, credential leases, the open-connect CLI (migrate, rotate-key)
 packages/server   the service: HTTP API, service tokens, its own Postgres
 packages/client   HTTP client with the same token() and listTools()
 packages/eve      getToken adapter for eve connections
@@ -187,7 +187,7 @@ Also:
 | ELv2 on the catalog blocks publishing under MIT | Decide the license before publishing; until then, keep the repo private |
 | Provider quirks the catalog doesn't capture | Overrides in config. A hook only for a provider we support, with a test |
 | Slack's configuration token needs a manual click and expires | Store it with its refresh token as a credential. Show a clear refusal when it lapses |
-| Refresh storms or races | Advisory lock per credential; expiry buffer from the catalog |
+| Refresh storms or races | A lease per credential; expiry buffer from the catalog |
 | Scope creep toward Nango | Section 2's "Out" list. A request for syncs or unified APIs needs Daniel's yes |
 
 ## 7. Open questions

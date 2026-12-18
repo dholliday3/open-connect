@@ -271,6 +271,23 @@ export function storageConformance(
       expect(scopes).toEqual(["read"]);
     });
 
+    it("counts a write started inside a lock and not awaited as inside it", async () => {
+      const writes: Promise<unknown>[] = [];
+      for (let round = 0; round < 20; round++) {
+        await s.withCredentialLock("linear", alice, async () => {
+          const row = credential("linear", alice, { secret: { ciphertext: `r${round}`, keyId: "k1" } });
+          writes.push(
+            s.saveCredential(row).then(
+              () => "saved",
+              (e: unknown) => e,
+            ),
+          );
+        });
+      }
+      expect(await Promise.all(writes)).toEqual(Array(20).fill("saved"));
+      expect((await s.getCredential("linear", alice))?.secret.ciphertext).toBe("r19");
+    });
+
     it("refuses a lock taken inside another, and releases the outer one", async () => {
       for (const principal of [alice, bob]) {
         const nested = await s
