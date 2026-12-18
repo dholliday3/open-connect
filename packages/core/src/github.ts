@@ -1,6 +1,6 @@
 import { createPrivateKey, type KeyObject, sign } from "node:crypto";
 import type { ResolvedProvider } from "./catalog.js";
-import { randomToken } from "./crypto.js";
+import { randomToken, safeEqual } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
@@ -78,9 +78,23 @@ function grantedPermissions(row: CredentialRow): Record<string, PermissionLevel>
   return permissionsOf(row.metadata.permissions) ?? {};
 }
 
+/** A minted installation token and when it was made, for the cache. */
+interface Minted {
+  token: string;
+  expiresAt: number;
+  issuedAt: number;
+}
+
 /** GitHub App installations linked per principal, and installation tokens narrowed per tool (design §5). */
 export function createGitHub(engine: Engine) {
   const { storage } = engine;
+  // Installation tokens in memory only, never in storage, keyed by everything that shapes one (design §5).
+  const cache = new Map<string, Minted>();
+  const inflight = new Map<string, Promise<Minted>>();
+
+  function sweep(now: number): void {
+    for (const [k, v] of cache) if (v.expiresAt <= now) cache.delete(k);
+  }
 
   function app(connection: string): {
     provider: ResolvedProvider;
@@ -345,7 +359,8 @@ export function createGitHub(engine: Engine) {
 
   /**
    * An installation token for exactly this tool: its declared permissions (or fewer) and the
-   * repositories the request names. Never cached: each call asks GitHub for a new token.
+   * repositories the request names. Kept in memory per installation, permissions and repositories,
+   * and reused while it has half its hour left; a token the caller reports turned down is dropped.
    */
   async function installationToken(
     request: TokenRequest,
@@ -386,6 +401,70 @@ export function createGitHub(engine: Engine) {
       throw new OpenConnectError("config_error", "A linked GitHub installation has no installation id.");
     }
     const { apiBase, appId, key } = app(request.connection);
+    const cacheKey = [
+      request.connection,
+      `${owner.type}:${owner.id}`,
+      row.id,
+      installationId,
+      appId,
+      engine.connectorData(request.connection).connectorId ?? "",
+      Object.entries(permissions)
+        .map(([name, level]) => `${name}:${level}`)
+        .sort()
+        .join(","),
+      repositories ? [...new Set(repositories.map((name) => name.toLowerCase()))].sort().join(",") : "*",
+    ].join("\u0000");
+    const now = engine.now();
+    sweep(now);
+    const cached = cache.get(cacheKey);
+    const rejected = typeof request.rejectedToken === "string" ? request.rejectedToken : "";
+    if (cached && rejected !== "" && safeEqual(cached.token, rejected)) cache.delete(cacheKey);
+    else if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2)
+      return resultOf(cached);
+    const running = inflight.get(cacheKey);
+    if (running) return resultOf(await running);
+    const work = (async () => {
+      const minted = await mint(
+        request,
+        owner,
+        installationId,
+        apiBase,
+        appId,
+        key,
+        permissions,
+        repositories,
+      );
+      sweep(engine.now());
+      cache.set(cacheKey, minted);
+      return minted;
+    })();
+    inflight.set(cacheKey, work);
+    try {
+      return resultOf(await work);
+    } finally {
+      if (inflight.get(cacheKey) === work) inflight.delete(cacheKey);
+    }
+  }
+
+  function resultOf(minted: Minted): TokenResult {
+    return {
+      token: minted.token,
+      expiresAt: minted.expiresAt,
+      headers: { authorization: `Bearer ${minted.token}` },
+    };
+  }
+
+  async function mint(
+    request: TokenRequest,
+    owner: Principal,
+    installationId: string,
+    apiBase: string,
+    appId: string,
+    key: KeyObject,
+    permissions: Record<string, PermissionLevel>,
+    repositories: string[] | undefined,
+  ): Promise<Minted> {
+    const issuedAt = engine.now();
     let body: Record<string, unknown>;
     try {
       body = await call(
@@ -461,7 +540,7 @@ export function createGitHub(engine: Engine) {
         "GitHub returned a token broader than the one asked for, so it wasn't used.",
       );
     }
-    return { token, expiresAt, headers: { authorization: `Bearer ${token}` } };
+    return { token, expiresAt, issuedAt };
   }
 
   return { linkInstallation, installationToken, missingPermissions };
