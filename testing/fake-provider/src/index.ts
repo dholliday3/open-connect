@@ -46,6 +46,13 @@ export interface Quirks {
    * prompt=consent, and include_granted_scopes=true adds the account's earlier grants to the new token.
    */
   google?: boolean;
+  /**
+   * Google mode: what each account's ID token says. With the email scope it carries `email` (default
+   * `<account>@example.com`) and `email_verified` (default true); `hd` whenever set.
+   */
+  googleAccounts?: Record<string, { email?: string; emailVerified?: unknown; hd?: string }>;
+  /** Add these scopes to every code exchange's grant, as a provider that grants more than asked. */
+  extraGrantedScopes?: string[];
   /** Act like HubSpot: token responses carry this `hub_id` and a `scopes` array instead of `scope`. */
   hubId?: number;
   /** With hubId: leave `hub_id` out of token responses, so only token introspection returns it. */
@@ -61,15 +68,23 @@ export function googleSubFor(account: string): string {
 }
 
 /** An ID token as Google's token endpoint returns it; unsigned, since open-connect needn't check the signature there. */
-function googleIdToken(account: string): string {
+function googleIdToken(account: string, scopes: string[], quirks: Partial<Quirks>): string {
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const iat = Math.floor(Date.now() / 1000);
+  const said = quirks.googleAccounts?.[account] ?? {};
   const claims = {
     iss: "https://accounts.google.com",
     aud: CLIENT_ID,
     sub: googleSubFor(account),
     iat,
     exp: iat + 3600,
+    ...(scopes.includes("email")
+      ? {
+          email: said.email ?? `${account}@example.com`,
+          email_verified: "emailVerified" in said ? said.emailVerified : true,
+        }
+      : {}),
+    ...(said.hd !== undefined ? { hd: said.hd } : {}),
   };
   return `${part({ alg: "RS256", typ: "JWT" })}.${part(claims)}.c2ln`;
 }
@@ -232,6 +247,7 @@ export async function startFakeProvider(
         const challenge = createHash("sha256").update(verifier).digest("base64url");
         if (!grant.challenge || challenge !== grant.challenge) return error(response, 400, "invalid_grant");
       }
+      if (q.extraGrantedScopes) grant.scopes = [...new Set([...grant.scopes, ...q.extraGrantedScopes])];
       if (!q.google) return send(response, 200, issue(grant.scopes, true));
       const account = accounts.get(grant.account) ?? { scopes: new Set<string>(), refreshIssued: false };
       const withRefresh = !account.refreshIssued || grant.prompt === "consent";
@@ -239,7 +255,7 @@ export async function startFakeProvider(
       for (const scope of grant.scopes) account.scopes.add(scope);
       accounts.set(grant.account, account);
       const body = issue(grant.scopes, withRefresh, grant.account);
-      if (grant.scopes.includes("openid")) body.id_token = googleIdToken(grant.account);
+      if (grant.scopes.includes("openid")) body.id_token = googleIdToken(grant.account, grant.scopes, q);
       return send(response, 200, body);
     }
     if (params.grant_type === "refresh_token") {

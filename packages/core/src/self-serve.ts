@@ -2,18 +2,23 @@ import type { createChecks } from "./checks.js";
 import {
   ADMIN_CAPABILITY,
   type AvailableConnector,
+  CONNECTOR_LIMITS,
   type ConnectorDefinition,
   type ConnectorFields,
   type ConnectorInfo,
   type ConnectorPolicy,
   connectorInfo,
+  isToolName,
   parseConnectorInput,
   policyFor,
+  remoteToolAllowed,
   storableText,
 } from "./connectors.js";
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { type McpProbe, mcpServerUrl } from "./mcp.js";
+import type { RemoteToolInfo, RemoteToolList } from "./remote-tools.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
 import { type Principal, principalKey } from "./types.js";
 
@@ -25,6 +30,34 @@ export interface AdminCallOptions {
   caller?: string;
 }
 
+export interface ListRemoteToolsOptions {
+  /** The service caller's name, recorded with the audit event. */
+  caller?: string;
+  /** Refusals carry a connect link (default true), as token()'s do. */
+  refusalLinks?: boolean;
+}
+
+export interface ProbeOptions extends AdminCallOptions {
+  /** Who asks: an admin, or (with allowUserConnectors) anyone, for a personal connector. */
+  actor: Principal;
+  /** Probe with a personal connector's URL rules (no allowHosts). Default: org for an admin, user for anyone else. */
+  ownerScope?: "org" | "user";
+}
+
+function parseUrl(value: unknown): string {
+  if (typeof value !== "string" || value === "" || value.length > CONNECTOR_LIMITS.url) {
+    throw new OpenConnectError(
+      "bad_request",
+      `url must be a URL of at most ${CONNECTOR_LIMITS.url} characters.`,
+    );
+  }
+  try {
+    return new URL(value).href;
+  } catch {
+    throw new OpenConnectError("bad_request", "url isn't a valid URL.");
+  }
+}
+
 export interface SaveConnectorOptions extends AdminCallOptions {
   /**
    * The revision the admin's edit was based on (from listConnectors). When another write landed
@@ -34,19 +67,30 @@ export interface SaveConnectorOptions extends AdminCallOptions {
 }
 
 /**
- * The fields that decide where a connector's tokens come from and whose they are. When one changes,
- * the connector gets a new id, so credentials made for the old target are never used for the new one.
+ * The fields that decide where a connector's tokens come from, whose they are, and which accounts and
+ * scopes a credential had to pass at connect. When one changes, the connector gets a new id, so
+ * credentials made for the old target, or checked against older rules, are never used again.
  */
 function target(def: ConnectorFields): string {
+  const identity = def.identity;
   return JSON.stringify([
     def.protocol,
     def.provider ?? null,
     def.url ?? null,
+    def.specUrl ?? null,
     def.authMode,
     def.clientId ?? null,
     def.authorizationServer ?? null,
     def.ownerScope,
     def.owner ? principalKey(def.owner) : null,
+    identity
+      ? [
+          [...(identity.emailDomains ?? [])].sort(),
+          [...(identity.hostedDomains ?? [])].sort(),
+          identity.matchEmail === true,
+        ]
+      : null,
+    def.exactScopes === true,
   ]);
 }
 
@@ -156,20 +200,28 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   async function audited<T>(
-    event: { action: string; connection: string; actor: Principal; caller?: string },
+    event: {
+      action: string;
+      connection?: string;
+      actor: Principal;
+      caller?: string;
+      /** Filled in by `run` once the actor is authorized: only then is the host recorded. */
+      detail?: { host?: string };
+    },
     run: () => Promise<T>,
   ): Promise<T> {
-    const base = {
+    const fields = {
       action: event.action,
-      connection: event.connection,
+      ...(event.connection !== undefined ? { connection: event.connection } : {}),
       ...(storable(event.actor) ? { principal: event.actor } : {}),
       ...(event.caller !== undefined ? { caller: event.caller } : {}),
     };
+    const base = () => ({ ...fields, ...(event.detail?.host ? { host: event.detail.host } : {}) });
     try {
       const result = await run().catch((error: unknown) => {
         throw missingAsUnavailable(error);
       });
-      await engine.audit({ ...base, decision: "allowed" });
+      await engine.audit({ ...base(), decision: "allowed" });
       return result;
     } catch (error) {
       // The code only: a message could repeat what the admin sent.
@@ -179,7 +231,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           ? error.code
           : "unavailable";
       await engine
-        .audit({ ...base, decision: "refused", code })
+        .audit({ ...base(), decision: "refused", code })
         .catch((auditError) => engine.report(auditError));
       throw error;
     }
@@ -305,6 +357,40 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     );
   }
 
+  /**
+   * Probes an MCP server's sign-in, for an admin setting up a connector: whether it needs auth, its
+   * authorization server, whether it takes dynamic registration or client ID metadata documents, its
+   * scopes, and how to shape the connector. Stores nothing. Admins probe with org connectors' URL rules
+   * (allowHosts applies) unless `ownerScope` is "user"; anyone else only for a personal connector, and
+   * only while allowUserConnectors is on. Audited (action connector_probe), with the URL's host only, once the actor may probe.
+   */
+  async function probeMcp(url: unknown, opts: ProbeOptions): Promise<McpProbe> {
+    const actor = opts?.actor;
+    const detail: { host?: string } = {};
+    return audited({ action: "connector_probe", actor, caller: opts?.caller, detail }, async () => {
+      checkActor(actor);
+      if (opts.ownerScope !== undefined && opts.ownerScope !== "org" && opts.ownerScope !== "user") {
+        throw new OpenConnectError("bad_request", 'ownerScope must be "org" or "user".');
+      }
+      const admin = await isAdmin(actor);
+      if (!admin && options.allowUserConnectors !== true) {
+        throw new Refusal(
+          "not_granted",
+          `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", which probing an MCP server needs. Ask an operator to grant it in code.`,
+        );
+      }
+      if (!admin && opts.ownerScope === "org") {
+        throw new Refusal(
+          "not_granted",
+          `This ${actor.type} doesn't hold "${ADMIN_CAPABILITY}", so it may only probe for a personal connector.`,
+        );
+      }
+      const href = parseUrl(url);
+      detail.host = new URL(href).host;
+      return engine.probeMcp(href, !admin || opts.ownerScope === "user");
+    });
+  }
+
   /** The connectors this principal may use, each with where the principal stands with it. */
   async function listAvailableConnectors(principal: Principal): Promise<AvailableConnector[]> {
     try {
@@ -315,14 +401,43 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       for (const [slug, loaded] of [...engine.connectors()].sort(([a], [b]) => a.localeCompare(b))) {
         if (loaded.problem !== undefined || !checks.mayUse(keys, slug)) continue;
         const { def } = loaded;
+        const { status, row } = await checks.credentialState(slug, principal);
+        let url: string | undefined;
+        let baseUrl: string | undefined;
+        try {
+          const provider = engine.providerFor(slug);
+          if (def.protocol === "mcp") url = mcpServerUrl(provider);
+          else baseUrl = provider.proxy?.base_url;
+        } catch {
+          url = undefined;
+          baseUrl = undefined;
+        }
         out.push({
           slug,
           name: def.name,
           ...(def.description !== undefined ? { description: def.description } : {}),
           protocol: def.protocol,
           authMode: def.authMode,
-          status: await checks.credentialStatus(slug, principal),
+          status,
           canConnect: def.authMode === "user" && principal.type !== "app" && engine.hasConnectFlow(slug),
+          id: def.id,
+          ownerScope: def.ownerScope,
+          ...(url !== undefined ? { url } : {}),
+          ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(def.toolFilter ? { toolFilter: structuredClone(def.toolFilter) } : {}),
+          approval: structuredClone(def.approval),
+          dmOnly: def.dmOnly,
+          ...(row
+            ? {
+                credential: {
+                  scopes: [...row.scopes],
+                  connectedAt: row.createdAt,
+                  refreshedAt: row.refreshedAt,
+                  expiresAt: row.expiresAt,
+                },
+              }
+            : {}),
         });
       }
       return out;
@@ -330,6 +445,68 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
       throw checks.asRefusal(error);
     }
+  }
+
+  /**
+   * The remote tools a connector offers, for anyone who may use it (the same refusal whether or not a
+   * connector of that name exists). MCP: initialize and tools/list with the principal's own token
+   * (grant and scope checks as token(); the token never leaves open-connect). OpenAPI: the operations
+   * in its JSON spec, fetched from specUrl with no credential. Every tool is listed, each marked with
+   * whether its name is usable and whether the tool filter allows it. Audited (list_remote_tools).
+   */
+  async function listRemoteTools(
+    slug: string,
+    principal: Principal,
+    opts: ListRemoteToolsOptions = {},
+  ): Promise<RemoteToolList> {
+    return audited(
+      {
+        action: "list_remote_tools",
+        connection: String(slug),
+        actor: principal,
+        ...(typeof opts.caller === "string" ? { caller: opts.caller } : {}),
+      },
+      async () => {
+        try {
+          checkActor(principal);
+          await engine.ensureDefinitions();
+          const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
+          if (
+            !loaded ||
+            loaded.problem !== undefined ||
+            !checks.mayUse(await checks.holders(principal), slug)
+          ) {
+            throw new Refusal("not_granted", `This ${principal.type} may not use a connector of that name.`);
+          }
+          const { def } = loaded;
+          let listed: { tools: RemoteToolInfo[]; truncated?: boolean; skipped: number };
+          if (def.protocol === "mcp") {
+            const access = await checks.connectorAccess({
+              connection: slug,
+              tool: slug,
+              principal,
+              ...(opts.refusalLinks === false ? { refusalLinks: false } : {}),
+            });
+            listed = await engine.remoteMcpTools(slug, access.headers);
+          } else {
+            listed = await engine.remoteOperations(slug);
+          }
+          return {
+            slug,
+            protocol: def.protocol,
+            tools: listed.tools.map((tool) => {
+              const usable = isToolName(tool.name);
+              return { ...tool, usable, allowed: usable && remoteToolAllowed(def.toolFilter, tool.name) };
+            }),
+            truncated: listed.truncated === true,
+            skipped: listed.skipped,
+          };
+        } catch (error) {
+          if (error instanceof OpenConnectError && error.code === "bad_request") throw error;
+          throw checks.asRefusal(error);
+        }
+      },
+    );
   }
 
   /**
@@ -365,10 +542,12 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       getConnector,
       saveConnector,
       deleteConnector,
+      probeMcp,
       /** Whether the principal holds open-connect:admin, through a grant in code. */
       isAdmin,
     },
     listAvailableConnectors,
+    listRemoteTools,
     connectorPolicy,
   };
 }

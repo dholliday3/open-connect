@@ -68,8 +68,11 @@ describe("client", () => {
       ...search,
       repositories: ["octo/repo"],
       permissions: { issues: "read" },
+      toolFilterEnforced: true,
     });
     expect(sent).toMatchObject({ repositories: ["octo/repo"], permissions: { issues: "read" } });
+    // Library-only: the client never sends it.
+    expect(sent).not.toHaveProperty("toolFilterEnforced");
     expect(result.baseUrl).toBe("https://api.hubapi.com");
     expect(result.metadata).toEqual({ portalId: 1234567 });
   });
@@ -91,6 +94,47 @@ describe("client", () => {
     const catchAll = answering(404, JSON.stringify({ error: "not_found", message: "No such endpoint." }));
     await unavailable(catchAll.connectors.get("notes", alice));
     await unavailable(catchAll.connectors.policy("notes", alice));
+  });
+
+  it("maps the probe and tool-list routes' refusals and fails closed on a bad shape", async () => {
+    const refused = answering(
+      403,
+      JSON.stringify({ error: "not_granted", code: "not_granted", message: "Not yours." }),
+    );
+    for (const call of [
+      refused.connectors.probe("https://mcp.example.com/mcp", alice),
+      refused.connectors.tools("notes", alice),
+    ]) {
+      const error = await call.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Refusal);
+      expect((error as Refusal).code).toBe("not_granted");
+    }
+    const odd = answering(200, JSON.stringify({ authRequired: "yes", tools: "none" }));
+    await unavailable(odd.connectors.probe("https://mcp.example.com/mcp", alice));
+    await unavailable(odd.connectors.tools("notes", alice));
+    let sent: { url?: string; body?: unknown } = {};
+    const client = createClient({
+      url: "https://connect.example.com",
+      token: "oc_test",
+      fetch: async (input, init) => {
+        sent = { url: String(input), body: JSON.parse(String(init?.body)) };
+        return Response.json(
+          sent.url?.endsWith("/probe")
+            ? { authRequired: false, authorizationServers: [], suggestion: { kind: "no_auth", message: "" } }
+            : { slug: "a/b", protocol: "mcp", tools: [], truncated: false, skipped: 0 },
+        );
+      },
+    });
+    await client.connectors.probe("https://mcp.example.com/mcp", alice, { ownerScope: "user" });
+    expect(sent).toEqual({
+      url: "https://connect.example.com/v1/connectors/probe",
+      body: { url: "https://mcp.example.com/mcp", actor: alice, ownerScope: "user" },
+    });
+    await client.connectors.tools("a/b", alice);
+    expect(sent).toEqual({
+      url: "https://connect.example.com/v1/connectors/a%2Fb/tools",
+      body: { principal: alice },
+    });
   });
 
   it("refuses to follow a redirect, so the service token never goes elsewhere", async () => {

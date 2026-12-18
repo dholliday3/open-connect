@@ -143,11 +143,11 @@ describe.skipIf(!url)("postgres", () => {
     fake = await startFakeProvider();
     const schema = await freshSchema();
     const p = pool(2);
-    // The database as an older release left it: no migration 3.
+    // The database as an older release left it: no migrations 3 and 4.
     await p.query(
       `DROP TABLE "${schema}".connector_definitions, "${schema}".connector_revision;
-       ALTER TABLE "${schema}".audit_events DROP COLUMN remote_tool;
-       DELETE FROM "${schema}".schema_migrations WHERE version = 3`,
+       ALTER TABLE "${schema}".audit_events DROP COLUMN remote_tool, DROP COLUMN tool_filter_enforced, DROP COLUMN host;
+       DELETE FROM "${schema}".schema_migrations WHERE version >= 3`,
     );
     const errors: Error[] = [];
     const clock = { now: Date.parse("2026-12-17T00:00:00Z") };

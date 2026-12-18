@@ -1,12 +1,18 @@
 import {
   APP_PRINCIPAL,
+  type ApprovalMode,
+  type AvailableConnector,
   FLOW_TTL_MS,
   type GroupResolver,
   isRefusal,
+  OPENAPI_TOOL_NAME_MAX,
   type OpenConnect,
   OpenConnectError,
+  openApiToolName,
   type Principal,
   parsePrincipal,
+  principalKey,
+  type ToolFilter,
 } from "@open-connect/core";
 import {
   type ConnectionAuthDefinition,
@@ -14,9 +20,16 @@ import {
   ConnectionAuthorizationRequiredError,
   type ConnectionAuthResolver,
   type ConnectionPrincipal,
+  type DynamicConnectionDefinition,
+  type DynamicConnectionSet,
+  type DynamicContext,
+  defineMcpClientConnection,
+  defineOpenAPIConnection,
   type InteractiveAuthorizationDefinition,
   type TokenResult,
+  type ToolFilterDefinition,
 } from "eve/connections";
+import { type ApprovalContext, type ApprovalPolicy, always, never, once } from "eve/tools/approval";
 
 /**
  * A caller eve authenticated that isn't a person: a Slack bot (`slack:<team>:bot:<id>`), a service
@@ -65,7 +78,7 @@ function isEveApp(auth: SessionAuthContext): boolean {
 }
 
 /** Who called the agent this turn. Only a turn with no caller, or eve's own app identity, is eve's app. */
-function caller(ctx: SessionContext): EveCaller {
+function caller(ctx: { session: { auth: SessionContext["session"]["auth"] } }): EveCaller {
   const current = ctx.session.auth.current;
   if (!current || isEveApp(current)) return { type: "app" };
   const issuer = current.issuer ?? current.authenticator;
@@ -107,7 +120,6 @@ export function openConnectAuth(
   options: OpenConnectAuthOptions,
 ): ConnectionAuthDefinition {
   const { connection, tool: toolName } = options;
-  const map = options.principal ?? evePrincipal;
   const tools = connect.engine.options.tools ?? {};
   const tool = Object.hasOwn(tools, toolName) ? tools[toolName] : undefined;
   if (!tool) throw new OpenConnectError("config_error", `There is no tool named "${toolName}".`);
@@ -117,7 +129,29 @@ export function openConnectAuth(
       `Tool "${toolName}" uses connection "${tool.connection}", not "${connection}".`,
     );
   }
-  const displayName = connect.engine.providerFor(connection).display_name;
+  return authFor(connect, {
+    connection,
+    toolName,
+    shared: tool.token !== "user",
+    displayName: connect.engine.providerFor(connection).display_name,
+    map: options.principal ?? evePrincipal,
+    toolFilterEnforced: false,
+  });
+}
+
+interface AuthSpec {
+  connection: string;
+  toolName: string;
+  /** The tool uses the shared (`bot`/`app`) credential, not the caller's own. */
+  shared: boolean;
+  displayName: string;
+  map: PrincipalMapper;
+  /** Only where eve was given the connector's tool filter: see TokenRequest.toolFilterEnforced. */
+  toolFilterEnforced: boolean;
+}
+
+function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition {
+  const { connection, toolName, displayName, map } = spec;
 
   function report(error: Error): void {
     try {
@@ -164,7 +198,12 @@ export function openConnectAuth(
 
   async function token(principal: Principal, mode: "user" | "app" | "complete"): Promise<TokenResult> {
     try {
-      const result = await connect.token({ connection, principal, tool: toolName });
+      const result = await connect.token({
+        connection,
+        principal,
+        tool: toolName,
+        ...(spec.toolFilterEnforced ? { toolFilterEnforced: true } : {}),
+      });
       return result.expiresAt === undefined
         ? { token: result.token }
         : { token: result.token, expiresAt: result.expiresAt };
@@ -173,7 +212,7 @@ export function openConnectAuth(
     }
   }
 
-  if (tool.token !== "user") {
+  if (spec.shared) {
     return (ctx) => {
       if (ctx.session.auth.steeredBy?.length) {
         const refusal = failed(
@@ -252,4 +291,281 @@ export function groupsFromAccess(
       .filter(([, members]) => members.some((member) => names(member, principal)))
       .map(([group]) => group);
   };
+}
+
+// ---------------------------------------------------------------------------
+// Self-serve connectors as eve dynamic connections.
+// ---------------------------------------------------------------------------
+
+/**
+ * The runtime name eve gives a connection's tool: `<connection>__<tool>` (eve 1.9.0,
+ * `connectionToolName`). The approval policy reads the remote tool's name back from it.
+ */
+const TOOL_SEPARATOR = "__";
+
+/** eve's own policy for one open-connect approval mode. */
+function policyOf(mode: ApprovalMode): ApprovalPolicy {
+  switch (mode) {
+    case "never":
+      return never();
+    case "once":
+      return once();
+    default:
+      // "always", and anything a newer core might add: ask every time.
+      return always();
+  }
+}
+
+const STRICTNESS: Record<ApprovalMode, number> = { never: 0, once: 1, always: 2 };
+
+/** The stricter of the modes; a mode this version doesn't know counts as `always`. */
+function strictest(...modes: ApprovalMode[]): ApprovalMode {
+  let out: ApprovalMode = "never";
+  for (const mode of modes) {
+    const rank = Object.hasOwn(STRICTNESS, mode) ? STRICTNESS[mode] : STRICTNESS.always;
+    if (rank > STRICTNESS[out]) out = rank === STRICTNESS.always ? "always" : mode;
+  }
+  return out;
+}
+
+/** eve's `_2`, `_3`… on an OpenAPI tool name an earlier operation took. */
+const DUPLICATE_SUFFIX = /_([2-9]|[1-9][0-9]+)$/;
+
+/**
+ * The approval mode for one remote tool, as eve names it. An MCP tool keeps its server's name, so
+ * `perTool` is read as written. eve renames OpenAPI operations ({@link openApiToolName}), and adds
+ * `_2`, `_3`… to a name an earlier operation took, without telling the policy which operationId it
+ * renamed, so for OpenAPI (and a connector that doesn't say its protocol):
+ * - a name eve keeps gets its own mode;
+ * - a renamed name gets the stricter of its mode and the default, because another operation's own
+ *   ID could be that name;
+ * - a name that could be a renamed one with eve's `_N` added gets the strictest of the default and
+ *   every mode it could stand for;
+ * - any other name gets the default.
+ */
+function approvalModes(
+  approval: AvailableConnector["approval"],
+  protocol: AvailableConnector["protocol"] | undefined,
+): (remote: string) => ApprovalMode {
+  const perTool = approval.perTool ?? {};
+  if (protocol === "mcp") {
+    return (remote) => (Object.hasOwn(perTool, remote) ? perTool[remote]! : approval.default);
+  }
+  const byName = new Map<string, ApprovalMode>();
+  // Modes whose operation eve names by method and path: any name could be theirs.
+  const unnamed: ApprovalMode[] = [];
+  for (const [operationId, mode] of Object.entries(perTool)) {
+    const name = openApiToolName(operationId);
+    if (name === "") {
+      unnamed.push(mode);
+      continue;
+    }
+    const own = name === operationId ? mode : strictest(mode, approval.default);
+    const before = byName.get(name);
+    byName.set(name, before === undefined ? own : strictest(before, own));
+  }
+  return (remote) => {
+    const exact = byName.get(remote);
+    if (exact !== undefined) return strictest(exact, ...unnamed);
+    const candidates = [approval.default, ...unnamed];
+    const suffix = DUPLICATE_SUFFIX.exec(remote)?.[0];
+    if (suffix !== undefined) {
+      const stem = remote.slice(0, -suffix.length);
+      for (const [name, mode] of byName) {
+        if (name.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === stem) candidates.push(mode);
+      }
+    }
+    return strictest(...candidates);
+  };
+}
+
+/**
+ * The connector's approval policy as an eve approval policy, for an eve connection named
+ * `connectionName` (the connector's slug unless you name it otherwise). A tool with its own mode in
+ * `approval.perTool` gets that mode; any other gets `approval.default`. For an OpenAPI connector, eve
+ * renames operations, and a name eve changed can only make approval stricter than the default (see
+ * docs/eve.md). A tool name that doesn't start with `<connectionName>__` (so isn't this
+ * connection's) asks every time.
+ */
+export function approvalFor(
+  connector: Pick<AvailableConnector, "slug" | "approval"> & {
+    protocol?: AvailableConnector["protocol"];
+  },
+  connectionName: string = connector.slug,
+): ApprovalPolicy {
+  const prefix = `${connectionName}${TOOL_SEPARATOR}`;
+  const modeOf = approvalModes(connector.approval, connector.protocol);
+  const policies = new Map<ApprovalMode, ApprovalPolicy>();
+  const strict = always();
+  return (ctx: ApprovalContext) => {
+    if (!ctx.toolName.startsWith(prefix)) return strict(ctx);
+    const mode = modeOf(ctx.toolName.slice(prefix.length));
+    let policy = policies.get(mode);
+    if (!policy) {
+      policy = policyOf(mode);
+      policies.set(mode, policy);
+    }
+    return policy(ctx);
+  };
+}
+
+/**
+ * Whether the connector may be offered in a conversation of this kind: a `dmOnly` connector only in
+ * a direct conversation (eve's `ctx.conversation.space.type === "direct"`). An unknown kind counts as
+ * shared, so a `dmOnly` connector is left out wherever eve doesn't say it is a DM.
+ */
+export function allowedIn(
+  connector: Pick<AvailableConnector, "dmOnly">,
+  spaceType: string | undefined,
+): boolean {
+  return !connector.dmOnly || spaceType === "direct";
+}
+
+/**
+ * The connector's tool filter as eve's (`tools` for MCP, `operations` for OpenAPI), which takes an
+ * allow list or a block list, not both: an allow list loses the names its block list also names.
+ * Undefined when the connector has no filter.
+ */
+export function toolFilterFor(connector: { toolFilter?: ToolFilter }): ToolFilterDefinition | undefined {
+  const filter = connector.toolFilter;
+  if (filter?.allow !== undefined) {
+    const blocked = new Set(filter.block ?? []);
+    return { allow: filter.allow.filter((name) => !blocked.has(name)) };
+  }
+  if (filter?.block !== undefined) return { block: [...filter.block] };
+  return undefined;
+}
+
+export interface ConnectorConnectionOptions {
+  /** Defaults to {@link evePrincipal}. Must map the same caller the same way as the listing did. */
+  principal?: PrincipalMapper;
+  /** The eve connection's name. Defaults to the connector's slug. */
+  connectionName?: string;
+  /** What the model reads about the connection. Defaults to the connector's description, else its name. */
+  description?: string;
+}
+
+/**
+ * One connector as an eve dynamic connection (made with eve's own `defineMcpClientConnection` or
+ * `defineOpenAPIConnection`): its URL or spec, open-connect auth on the connector's tool, its
+ * approval policy and its tool filter. `instanceKey` is the connector's id, which changes whenever
+ * the connector is re-created or points somewhere else. Returns null for a connector this can't
+ * offer: an MCP connector with no URL, or an OpenAPI connector with no spec URL or no `baseUrl`
+ * (eve's `baseUrl` is set to it, so the token never goes to a server the spec names instead).
+ *
+ * Every tool call still runs `connect.token()` (grant, scopes, refresh, audit). eve can't say which
+ * remote tool a token is for, so the token request tells open-connect that eve enforces the tool
+ * filter, which this definition gives eve; a filter change reaches eve when the host next resolves
+ * its dynamic connections (each turn with {@link connectorConnections}).
+ */
+export function connectorConnection(
+  connect: OpenConnect,
+  connector: AvailableConnector,
+  options: ConnectorConnectionOptions = {},
+): DynamicConnectionDefinition | null {
+  const connectionName = options.connectionName ?? connector.slug;
+  const filter = toolFilterFor(connector);
+  const auth = authFor(connect, {
+    connection: connector.slug,
+    toolName: connector.slug,
+    shared: connector.authMode !== "user",
+    displayName: connector.name,
+    map: options.principal ?? evePrincipal,
+    toolFilterEnforced: true,
+  });
+  const common = {
+    description: options.description ?? connector.description ?? connector.name,
+    instanceKey: `open-connect:${connector.slug}:${connector.id}`,
+    approval: approvalFor(connector, connectionName),
+    auth,
+  };
+  if (connector.protocol === "mcp") {
+    if (!connector.url) return null;
+    return defineMcpClientConnection({ ...common, url: connector.url, ...(filter ? { tools: filter } : {}) });
+  }
+  // Without the provider's base URL eve would send the token wherever the spec's servers say.
+  if (!connector.specUrl || !connector.baseUrl) return null;
+  return defineOpenAPIConnection({
+    ...common,
+    spec: connector.specUrl,
+    baseUrl: connector.baseUrl,
+    ...(filter ? { operations: filter } : {}),
+  });
+}
+
+export interface ConnectorConnectionsOptions {
+  /** Defaults to {@link evePrincipal}. A caller it maps to null gets no connectors. */
+  principal?: PrincipalMapper;
+  /**
+   * Offer connectors a person created for themselves (`ownerScope: "user"`). Off by default: eve
+   * calls a connector's MCP server, OpenAPI spec and API itself, not through open-connect's guarded
+   * fetch, so a personal connector would let a person point the agent's own network requests at any
+   * address. Turn it on only where the agent's host can't reach anything private.
+   */
+  includePersonal?: boolean;
+  /** Keep only these connectors, after the built-in checks. */
+  filter?: (connector: AvailableConnector) => boolean;
+}
+
+/**
+ * For a host's `defineDynamic` (from `eve/connections`): the connectors the current caller may use,
+ * as eve dynamic connections keyed by slug. Leaves out a `dmOnly` connector outside a direct
+ * conversation, a shared (`app`) connector whose credential isn't connected, and personal
+ * connectors unless `includePersonal`. The list is read once per turn through `ctx.memo`.
+ *
+ * ```ts
+ * export default defineDynamic((ctx) => connectorConnections(connect, ctx));
+ * ```
+ */
+export async function connectorConnections(
+  connect: OpenConnect,
+  ctx: Pick<DynamicContext, "session" | "conversation" | "turn" | "memo">,
+  options: ConnectorConnectionsOptions = {},
+): Promise<DynamicConnectionSet | null> {
+  const map = options.principal ?? evePrincipal;
+  let principal: Principal | null;
+  try {
+    principal = await map(caller(ctx));
+  } catch (error) {
+    reportTo(connect, error);
+    return null;
+  }
+  if (
+    !principal ||
+    typeof principal.id !== "string" ||
+    !parsePrincipal(`${principal.type}:${principal.id}`)
+  ) {
+    return null;
+  }
+  const who = principal;
+  let connectors: AvailableConnector[];
+  try {
+    connectors = await ctx.memo(["open-connect:connectors", principalKey(who), ctx.turn?.id ?? null], () =>
+      connect.listAvailableConnectors(who),
+    );
+  } catch (error) {
+    // Fail closed: no connectors this turn, rather than a turn that fails.
+    reportTo(connect, error);
+    return null;
+  }
+  const space = ctx.conversation?.space?.type;
+  const set: Record<string, DynamicConnectionDefinition> = {};
+  for (const connector of connectors) {
+    if (connector.ownerScope === "user" && options.includePersonal !== true) continue;
+    if (!allowedIn(connector, space)) continue;
+    if (connector.authMode === "app" && connector.status !== "connected") continue;
+    if (options.filter && !options.filter(connector)) continue;
+    const definition = connectorConnection(connect, connector, { principal: map });
+    if (definition) set[connector.slug] = definition;
+  }
+  return set;
+}
+
+function reportTo(connect: OpenConnect, error: unknown): void {
+  if (!(error instanceof Error)) return;
+  try {
+    connect.engine.options.onError?.(error);
+  } catch {
+    // A failing error hook must not change the answer.
+  }
 }

@@ -184,14 +184,16 @@ export function storageConformance(
           principal: alice,
           tool: "t",
           remoteTool: "search_notes",
+          toolFilterEnforced: true,
           caller: "svc",
         },
         { at: T + 1, action: "token", decision: "refused", code: "not_granted", principal: bob },
         { at: T + 2, action: "connect", decision: "allowed" },
+        { at: T + 3, action: "connector_probe", decision: "allowed", host: "mcp.example.com" },
       ];
       for (const event of events) await s.appendAudit(event);
       expect(await s.listAudit({})).toEqual([...events].reverse());
-      expect(await s.listAudit({ limit: 1 })).toEqual([events[2]]);
+      expect(await s.listAudit({ limit: 1 })).toEqual([events[3]]);
     });
 
     it("upserts registrations per connection and issuer", async () => {

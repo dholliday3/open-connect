@@ -56,7 +56,7 @@ Then, once per environment, migrate as `open_connect`. It creates the schema, ow
 
 ```sh
 OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-connect migrate
-# Applied migrations 1, 2 to open_connect.
+# Applied migrations 1, 2, 3, 4 to open_connect.
 ```
 
 Or call `migrate(pool)` from `@open-connect/postgres` at startup, with the same pool as step 5. With a superuser you can instead run `CREATE SCHEMA open_connect AUTHORIZATION open_connect;` and skip the `GRANT`; a non-superuser admin gets `must be able to SET ROLE "open_connect"` on Postgres 16 and later.
@@ -234,3 +234,48 @@ The failed error's `reason` is the code. Right after a sign-in every refusal is 
 ## Tools on the shared credential
 
 A tool with `token: "bot"` or `"app"` uses one credential held by `app:app`. The grant check still applies to whoever called the agent; a turn with no caller (a schedule) is checked as `app:app`, so grant `app:app` for scheduled use. A refusal never sends a sign-in: an admin connects the shared credential once, with a link made by `connect.connectUrl({ connection, principal: APP_PRINCIPAL })`. With `allowBearerLinks`, that link connects whoever opens it as everyone's credential, so hand it to the admin directly.
+
+## Self-serve connectors
+
+Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no file each. One dynamic connection file offers each caller the connectors they may use, every turn:
+
+```ts
+// agent/connections/connectors.ts
+import { connectorConnections } from "@open-connect/eve";
+import { defineDynamic } from "eve/connections";
+import { connect } from "../lib/open-connect.js";
+import { slackUser } from "../lib/slack-user.js"; // step 8
+
+export default defineDynamic((ctx) => connectorConnections(connect, ctx, { principal: slackUser }));
+```
+
+`connectorConnections` returns an eve connection set keyed by slug (eve names the tools `<slug>__<tool>`), built with eve's own `defineMcpClientConnection` or `defineOpenAPIConnection`:
+
+| Connector | eve connection |
+|---|---|
+| `url` (MCP) or `specUrl` (OpenAPI) | `url`, or `spec` (eve fetches the spec itself) |
+| `baseUrl` (OpenAPI: the provider's catalog `proxy.base_url`, the base URL `token()` returns) | `baseUrl`, so eve sends the token to the provider's API, never to a server the spec's `servers` names. An OpenAPI connector without one isn't offered |
+| `description`, else `name` | `description` |
+| `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created, repointed, or given a new `identity` or `exactScopes` ([self-serve.md](self-serve.md#the-model)) |
+| `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
+| `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
+| `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |
+| `approval` | `approval`: a policy that reads the tool's name after `<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
+| `dmOnly` | left out of the set unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
+
+It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call, so a name that later points at an internal address reaches it. `filter: (connector) => boolean` narrows the set further.
+
+What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request can't name the remote tool; it says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter. The token's audit event records `toolFilterEnforced: true`, so the log shows which tokens open-connect handed out without checking a remote tool. A filter that changes reaches eve on the next turn, when the dynamic connection is resolved again. The list itself is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
+
+### Approval and eve's OpenAPI names
+
+eve 1.9.0 keeps an MCP tool's name, so `perTool` is read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). The approval policy sees only eve's name, not the operationId, so for an OpenAPI connector:
+
+- An operationId eve keeps (`list_invoices`) gets its own mode.
+- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`: another operation's own ID could be `invoices_delete`, so a renamed name can make approval stricter than the default, never looser.
+- A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
+- Any other name gets `default`.
+
+A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`). An operationId eve keeps is trusted as the spec's own: a spec that has both `a.b` and `a_b`, with `a.b` first, gives `a.b` the name `a_b` and so the mode set for `a_b`. The tool filter isn't affected: eve matches `operations` against the operationId as well as its own name.
+
+The pieces, for a host that builds its own set: `connectorConnection(connect, connector, { principal?, connectionName?, description? })` (one connector, or null with no URL or spec), `approvalFor(connector, connectionName?)`, `allowedIn(connector, spaceType)` and `toolFilterFor(connector)`. eve 1.9.0 can register connections dynamically (`defineDynamic` in `eve/connections`); none of this has run inside a real eve agent, only against eve's types and helpers in tests.

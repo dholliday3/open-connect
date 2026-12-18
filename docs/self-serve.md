@@ -20,7 +20,7 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `name`, `description` | shown to people; up to 100 and 1000 characters (our choice) |
 | `protocol` | `mcp` or `openapi` |
 | `url` | `mcp`: the MCP server URL. Leave it out to use a catalog MCP entry's own (`provider: "linear-mcp"`) |
-| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below; open-connect never fetches it |
+| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below. open-connect fetches it only for `listRemoteTools` (below), through the guarded fetch and with no credential |
 | `provider` | a catalog provider whose sign-in the connector reuses. `mcp`: a catalog MCP entry (default `mcp-generic`). `openapi`: required, and its auth mode must be `OAUTH2`, `API_KEY` or `BASIC` |
 | `authMode` | `user` (each person's own credential) or `app` (one shared credential, `app:app`) |
 | `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration. The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret`. It is never copied into a connect flow or a credential: every code exchange and refresh reads the connector's current secret, so rotating or removing it takes effect for every credential at once |
@@ -31,10 +31,13 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `dmOnly` | default `true` when `authMode` is `user`. Stored only; the caller enforces it |
 | `allowedGroups` | the groups (from your `groups` resolver) granted `connector:<slug>` |
 | `ownerScope`, `owner` | `org` (default) or `user` with `owner` a user principal: a personal connector, for its owner only |
-| `identity` | `{ emailDomains?, matchEmail? }`. Stored for the next step (checking the connected account's email at connect time); nothing checks it yet |
+| `identity` | `{ emailDomains?, hostedDomains?, matchEmail? }`: which account may connect, checked at the callback before anything is stored. Google OAuth providers only ([below](#identity-check-at-connect-time)) |
+| `exactScopes` | `true`: refuse a token that carries scopes the connector doesn't ask for, at the callback and at every refresh. OAuth and MCP providers only ([below](#exact-scopes)) |
 | `id`, `createdBy`, `createdAt`, `updatedAt` | set by open-connect |
 
 A save sends the whole connector (no partial updates). A `clientSecret` left out keeps the stored one while the connector points at the same place; `null` removes it.
+
+A save that changes where tokens come from or which credentials pass (`protocol`, `provider`, `url`, `specUrl`, `authMode`, `clientId`, `authorizationServer`, `ownerScope`, `owner`, `identity`, `exactScopes`) gives the connector a new `id` and deletes every credential stored for it, without revoking at the provider (the stored secret goes too unless the save sends one). So a credential connected before an identity rule or `exactScopes` was added, or before the connector was pointed elsewhere, is never used under the new rules; each person connects again. Any change counts, a looser rule too; the same domains in another order don't.
 
 **Not allowed for a connector** (each needs a connection in code): Slack, GitHub Apps, signed providers (`JWT`, `TWO_STEP`), client credentials (`OAUTH2_CC`), and any catalog entry that needs `connectionConfig` (a subdomain, a region). A connector can't set `connectionConfig` or `overrides`: a catalog template filled from a database row could point a token request anywhere. Scopes on an `API_KEY` or `BASIC` provider, and a client on one, are refused.
 
@@ -69,10 +72,11 @@ open-connect hands out tokens; it never runs a tool and never sees a channel. So
 |---|---|
 | Who may use the connector (`allowedGroups`, owner) | open-connect: the grant check in `token()` |
 | Scopes | open-connect: the scope check |
-| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed, or when the connector has a filter and the request names no `remoteTool`. A `remoteTool` must be a tool name (1 to 128 letters, digits, `_`, `-` or `.`), and the token's audit event records it. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for |
+| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed, or when the connector has a filter and the request names no `remoteTool`. A `remoteTool` must be a tool name (1 to 128 letters, digits, `_`, `-` or `.`), and the token's audit event records it. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for. One exception, in the library only: a request with `toolFilterEnforced: true` and no `remoteTool` isn't refused for naming none, since the caller says it gave the filter to its runtime itself. The eve bridge sets it, because eve's token callback is told no tool name; the service and the client never send it |
 | `approval` | the caller: ask the person before running the tool. Read it with `connectorPolicy` |
 | `dmOnly` | the caller: run the connector only in a direct message. Read it with `connectorPolicy` |
-| `identity` | nothing yet |
+| `identity` | open-connect, at the OAuth callback, before the credential is stored |
+| `exactScopes` | open-connect, at the callback and at every refresh |
 
 ## Library API
 
@@ -101,10 +105,15 @@ await connect.admin.saveConnector(
 ); // { revision, connector }
 await connect.admin.deleteConnector("notes", { type: "user", id: "admin-1" }); // { deleted, credentialsDeleted }
 await connect.admin.isAdmin({ type: "user", id: "admin-1" });
+// What an MCP server's sign-in needs, before saving a connector. Stores nothing.
+await connect.admin.probeMcp("https://mcp.notes.example/mcp", { actor: { type: "user", id: "admin-1" } }); // McpProbe
 
 // A person's side.
 await connect.listAvailableConnectors({ type: "user", id: "alice" });
-// [{ slug, name, description?, protocol, authMode, status: "connected" | "not_connected" | "reconsent_required", canConnect }]
+// [{ slug, name, description?, protocol, authMode, status: "connected" | "not_connected" | "reconsent_required",
+//    canConnect, id, ownerScope, url?, specUrl?, baseUrl?, toolFilter?, approval, dmOnly,
+//    credential?: { scopes, connectedAt, refreshedAt, expiresAt } }]
+await connect.listRemoteTools("notes", alice); // { slug, protocol, tools: [{ name, title?, description?, annotations?, usable, allowed }], truncated, skipped }
 await connect.connectUrl({ connection: "notes", principal: alice }); // the usual connect link; not_granted unless alice may use it
 await connect.connections.revoke("notes", alice); // the usual disconnect
 
@@ -114,7 +123,92 @@ await connect.connectorPolicy("notes", alice, "search_notes"); // { approval, dm
 // connectorPolicy refuses not_granted unless alice may use "notes", the same answer as for no such connector.
 ```
 
-`canConnect` is false for an `app` connector: an admin connects the shared credential with `connectUrl({ principal: APP_PRINCIPAL })`. The library's settings route (`GET /connect/connections`, with `authenticate`) lists the connectors the signed-in person may use beside the connections in code.
+`status` is the principal's own credential for a `user` connector, the shared one for an `app` connector; `reconsent_required` covers a credential that lacks a scope, was revoked, or can't be refreshed. `credential` never holds a token. `canConnect` is false for an `app` connector: an admin connects the shared credential with `connectUrl({ principal: APP_PRINCIPAL })`. The library's settings route (`GET /connect/connections`, with `authenticate`) lists the connectors the signed-in person may use beside the connections in code.
+
+## Probe an MCP server
+
+`connect.admin.probeMcp(url, { actor, ownerScope?, caller? })` tells an admin filling in a connector what the server's sign-in needs, using the same discovery connect uses (`packages/core/src/mcp.ts`), and stores nothing:
+
+1. An unauthenticated MCP `initialize` POST. A 2xx answer means no auth; a 401's `WWW-Authenticate: Bearer resource_metadata="…"` names the protected-resource metadata (RFC 9728). Connect makes the same request and follows the same hint. RFC 9728 §5 lets the hint name any origin, so open-connect doesn't require the MCP server's: the hinted URL must pass the same rules as every URL discovery fetches (https, a public address or `allowHosts`), and the metadata's `resource` must still cover the MCP server URL.
+2. That metadata, else `/.well-known/oauth-protected-resource` with the server's path inserted, else at the root.
+3. The first authorization server's metadata: RFC 8414 `/.well-known/oauth-authorization-server` and OpenID `/.well-known/openid-configuration`, with the path-insertion rules the MCP SDK applies. Its issuer must match, as at connect.
+
+The answer (`McpProbe`): `authRequired`, `status`, `resource`, `authorizationServers` (connect uses the first; the probe checks only that one), `issuer`, `dynamicRegistration` (a `registration_endpoint`), `clientIdMetadataDocuments` (`client_id_metadata_document_supported`), `scopesSupported`, `problem` (why discovery stopped, as connect would refuse it; never a URL or a secret) and `suggestion`:
+
+| `suggestion.kind` | Means |
+|---|---|
+| `dcr` | Leave `clientId`, `clientSecret` and `authorizationServer` out: open-connect registers a client on the first connect |
+| `pre_registered` | No registration endpoint: register an OAuth client with the provider (the message gives the callback URL), then set `clientId`, `clientSecret` and `authorizationServer` to the issuer |
+| `no_auth` | The server answered without auth. Connectors always carry a credential, so such a server isn't a fit as one |
+| `unsupported` | Discovery failed; `problem` says where |
+
+A server that only takes client ID metadata documents gets `pre_registered`: a connector can't set `clientMetadataUrl` (it is for connections in code), so the message says so.
+
+Who may probe: an admin; with `allowUserConnectors`, anyone, under a personal connector's rules (no `allowHosts`). `ownerScope: "user"` makes an admin probe under those rules too. Every fetch goes through the guarded fetch, with the same timeout (`PROVIDER_TIMEOUT_MS`), the same size cap (`MCP_MAX_BYTES`) and same-origin redirects only as discovery at connect. A URL the rules refuse is `bad_request`; a refusal `not_granted`. Each probe is audited as `connector_probe` (actor, caller, decision, and the URL's host once the actor may probe; never the path or query, which could hold something pasted by mistake). There is no rate limit on probes: each one makes a few requests to the URL's host, so an admin UI that exposes it to people (`allowUserConnectors`) should limit how often they can call it.
+
+## List a connector's remote tools
+
+`connect.listRemoteTools(slug, principal, { caller?, refusalLinks? })` lists what the connector's server offers, for anyone who may use the connector (the same grant and scope checks as `token()`, and `not_granted` for one they may not use, the same answer as for no connector of that name). It is audited as `list_remote_tools`.
+
+- **MCP:** open-connect gets the principal's (or, for an `app` connector, the shared) token through the normal token path, then speaks MCP over streamable HTTP itself: `initialize`, `notifications/initialized`, then `tools/list`, following `nextCursor` for at most `MCP_TOOLS_MAX_PAGES` (10, our choice) pages, then a best-effort `DELETE` of the session. Each answer may be JSON or an SSE stream, and is capped at `MCP_TOOLS_MAX_BYTES` (2 MiB after decompression, our choice). `truncated` says the server kept paging; a repeated cursor stops it too. eve 1.9.0 reads up to 100 pages and fails the connection past that, so a listing marked `truncated` may leave out tools eve offers; a filter can still name them. The token never leaves open-connect: an error names an HTTP status or a JSON-RPC error code, never the server's message, which could echo the request.
+- **OpenAPI:** open-connect fetches `specUrl` through the guarded fetch with no credential, at most `OPENAPI_MAX_BYTES` (16 MiB, our choice). JSON only: a spec that isn't JSON (YAML, say) is refused with `provider_error`, because open-connect has no YAML parser and won't add one for this. Each operation is listed by `operationId`, else `METHOD /path`, with its `summary`, `method`, `path` and `readOnly` (GET or HEAD).
+
+Each tool says `usable` (its name is a tool name, so a filter and `token()` can name it; `GET /x` and `bad name` aren't) and `allowed` (usable, and the tool filter lets it through). The filter decides only what is reported here: listing shows every tool. MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) are the server's hints, not guarantees. Entries open-connect can't list are counted in `skipped`: an MCP tool with no name, an operation that isn't an object, and an OpenAPI path item that is a `$ref` (not followed; eve 1.9.0 doesn't follow it either, so it offers no tool for it).
+
+## Identity check at connect time
+
+A connector's `identity`, or a connection's in code (`connections.drive.identity`), says which account may be connected:
+
+- `emailDomains: ["acme.com"]`: the account's email must be at one of these domains.
+- `hostedDomains: ["acme.com"]`: the account must be in one of these Google Workspace organizations (the ID token's `hd`). This is separate from `emailDomains` on purpose: Google says not to rely on the email's domain to identify Workspace users and to check `hd` instead (https://developers.google.com/identity/openid-connect/openid-connect).
+- `matchEmail: true`: the account's email must equal, ignoring case, what the new engine option `emailOf(principal)` returns for the person connecting (a host maps a Slack user to their email, say).
+
+Every list is non-empty and lower case, and at least one rule must be set. Any email rule also needs `email_verified === true`.
+
+How it is checked: at the OAuth callback, after the code exchange and before anything is stored, open-connect reads `email`, `email_verified` and `hd` from the ID token in the token response, which it got straight from Google's token endpoint over TLS (OpenID Connect Core 3.1.3.7 lets a client skip the signature check then). When `identity` is set, connect asks for the `email` scope as well as `openid` (Google sends `email` and `email_verified` only with it); the consent screen shows it.
+
+**Only Google OAuth providers.** The pinned catalog names no userinfo endpoint for any provider and no OpenID sign-in for Slack or Microsoft, so open-connect has no identity source for anything else. Setting `identity` on another provider is refused (`config_error` at startup for code, `bad_request` at save for a connector) rather than silently skipped. So are:
+
+- `identity` on a connection whose token URL isn't exactly Google's `https://oauth2.googleapis.com/token` (an `overrides.token_url`, or the two catalog Google entries that name another endpoint): the ID token is trusted only because it came straight from Google.
+- `matchEmail` without `emailOf`.
+- `matchEmail` on a shared credential: a connector with `authMode: "app"`, or a connection in code that a `bot` or `app` tool uses. No one person's email applies to it; use `emailDomains` or `hostedDomains`.
+
+On a mismatch, an unverified email, no ID token, or `emailOf` returning null: nothing is stored; the just-issued token is revoked where the catalog names a revoke URL (Google's entries don't, and open-connect doesn't add one: revoking a Google token can withdraw the whole grant other connections with the same client rely on); a `connect` event is audited as refused with code `identity_mismatch`; the person sees a plain failure page that says which rule failed but not the email. An `emailOf` that throws refuses with `unavailable`.
+
+**`verifyConnect`** (engine option) runs after the built-in checks with `{ connection, principal, provider, scopes, identity }` (the verified claims: `subject`, `email?`, `emailVerified?`, `hostedDomain?`; never a token). It must return exactly `true` to allow; `{ refuse: "message" }` refuses with that message (up to 500 characters, no control characters, else a generic one) and the code `connect_refused`; a throw refuses with `unavailable`. It runs at OAuth and MCP callbacks, not for API keys entered in the form. The service accepts `emailOf` and `verifyConnect` from a host that embeds it in code.
+
+## Exact scopes
+
+Google's catalog entries send `include_granted_scopes=true`, so a new token also carries every scope the person granted the same OAuth client before. Google: "the new access token will also cover any scopes to which the user previously granted the application access" and "the combined authorization includes all scopes that the user granted to the API project" (https://developers.google.com/identity/protocols/oauth2/web-server). That page doesn't say what a token carries when the parameter is left out.
+
+`exactScopes: true` (on a connector, or a connection in code) does two things:
+
+- **Leaves `include_granted_scopes` out** of Google's authorization URL.
+- **Checks what was granted.** At the callback and at every refresh, the token response's `scope` (Google: "the scopes of access granted by the access_token"; the same page says apps must check which scopes were granted) must be a subset of what the connection asked for, plus `openid`, `email`, `profile` and the `userinfo.email` / `userinfo.profile` URLs that sign-in adds. Those two URLs are allowed on the assumption that they are aliases of `email` and `profile`; that is our reading, not something we confirmed in Google's docs. A response with no `scope` counts as the scopes asked for (RFC 6749 §5.1). At the callback an extra scope means nothing is stored, the token is revoked where the catalog names a revoke URL, and `connect` is audited refused with `unexpected_scopes`. At a refresh the credential is marked revoked, the refresh is audited refused with `unexpected_scopes`, and the call is refused with `reconsent_required` and a connect link.
+
+An MCP connector with `exactScopes` must name `scopes`: with none, connect asks for whatever the server lists, so there is nothing of the admin's to compare with, and the save is refused.
+
+What it guarantees: open-connect never stores or hands out a token whose reported scopes go beyond what this connection asked for. What it can't do: stop Google from combining grants, so if another connection or app shares the OAuth client and was granted more, this connection's tokens may come back with those scopes and be refused every time. The fix is a separate OAuth client for this connection. It also trusts the `scope` the provider reports.
+
+## What each UI calls
+
+| Need | Library | Service route | Client |
+|---|---|---|---|
+| **Admin UI** | | | |
+| List, read, save, delete connectors | `admin.listConnectors`, `getConnector`, `saveConnector`, `deleteConnector` | `GET`, `GET /:slug`, `PUT /:slug`, `DELETE /:slug` under `/v1/connectors` | `connectors.list`, `.get`, `.save`, `.delete` |
+| Probe an MCP URL before saving | `admin.probeMcp(url, { actor })` | `POST /v1/connectors/probe` | `connectors.probe(url, actor)` |
+| Preview a connector's tools to set the filter | `listRemoteTools(slug, principal)` (an admin who may use it) | `POST /v1/connectors/:slug/tools` | `connectors.tools(slug, principal)` |
+| Connect a shared (`app`) connector | `connectUrl({ connection, principal: APP_PRINCIPAL })` | `POST /v1/connect-url` | `connectUrl` |
+| **User settings UI** | | | |
+| My connectors, status, policy | `listAvailableConnectors(principal)` | `POST /v1/connectors/available` | `connectors.available(principal)` |
+| Connect or reconnect | `connectUrl({ connection: slug, principal })` | `POST /v1/connect-url` | `connectUrl` |
+| Disconnect (this person only) | `connections.revoke(slug, principal)` | `DELETE /v1/connections/:slug?principal=` | `connections.revoke(slug, principal)` |
+| Make my own connector | `admin.probeMcp` then `admin.saveConnector` with `ownerScope: "user"` | as the admin rows | as the admin rows |
+| **eve bridge** | | | |
+| Connectors for this caller, as eve connections | `connectorConnections(connect, ctx)` from `@open-connect/eve` ([eve.md](eve.md#self-serve-connectors)) | in-process only | |
+| Policy helpers | `approvalFor`, `allowedIn`, `toolFilterFor`, `connectorConnection` | | |
+
+Connect links are made when asked for, not in the listing, so listing creates no flow rows.
 
 ## Service API
 
@@ -126,6 +220,9 @@ await connect.connectorPolicy("notes", alice, "search_notes"); // { approval, dm
 | `DELETE /v1/connectors/:slug` | `manageConnectors` | `?actor=` | `{ deleted, credentialsDeleted }` |
 | `POST /v1/connectors/available` | `connectors` | `{ principal }` | `{ connectors }` |
 | `GET /v1/connectors/:slug/policy` | `connectors` | `?principal=user:alice&remoteTool=` | `{ approval, dmOnly, allowed }`; 403 `not_granted` unless the principal may use the connector, whether or not it exists |
+| `POST /v1/connectors/probe` | `manageConnectors` | `{ actor, url, ownerScope? }` | `McpProbe`; 403 `not_granted` unless the actor is an admin, or may make a personal connector |
+| `POST /v1/connectors/:slug/tools` | `connectors` | `{ principal }` | `RemoteToolList`; 403 `not_granted` unless the principal may use the connector, whether or not it exists; 409 `not_connected` before they connect, with a connect link only for a `refusalLinks` caller (audited as `connect_url`, as for `/v1/token`) |
+| `DELETE /v1/connections/:slug` | `connectors` | `?principal=` | `{ deleted, revokedAtProvider }`: one person's disconnect |
 | `POST /v1/token` | | `remoteTool?` added | |
 
 Caller config:
@@ -149,14 +246,14 @@ Caller config:
 - A refused call is `403 not_granted` and audited with the caller.
 - `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 614,381 bytes. Every other `/v1` route keeps the smaller bound (design §7).
 
-The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null only for the route's own `connector_not_found` 404: another 404, such as an older server's, is `unavailable`), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, principal, remoteTool?)`, and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
+The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null only for the route's own `connector_not_found` 404: another 404, such as an older server's, is `unavailable`), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, principal, remoteTool?)`, `.probe(url, actor, { ownerScope? })`, `.tools(slug, principal)`, and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
 
 ## Storage
 
 `Storage` gains `listDefinitions`, `getDefinition`, `saveDefinition(row, { expectedRevision?, expectedVersion?, ownerLimit? })` (returns `{ revision }` or `{ refused: "conflict" | "owner_limit" }`), `deleteDefinition(slug, { expectedVersion? })`, `definitionsRevision` and `swapDefinitionSecret`; a storage without the connector tables throws `DefinitionsMissingError` from them. A custom `Storage` must implement them; `@open-connect/storage-conformance` tests them. In Postgres, `connector_definitions` holds the slug, the id, the version, the connector as jsonb, the sealed client secret and its key id, and the times; `connector_revision` holds one row. Each write is one short transaction that first locks the revision row, so writes run one at a time and each check (revision, version, owner count) sees every write before it; a transaction-mode pooler keeps a transaction on one connection. `migrate` closes both tables like the others. `rotate-key` re-seals client secrets too.
 
-**Upgrading:** run `migrate` before starting the new version. Until migration 3 has run, the engine uses no stored connector and reports that once through `onError`; connections in code keep working, and the admin API refuses with `unavailable`. Once `migrate` runs, the next check finds the tables, with no restart. `rotate-key` fails until then.
+**Upgrading:** run `migrate` before starting the new version. Migration 4 adds two audit columns (`tool_filter_enforced`, `host`); until it runs, those details are left out of the audit log and nothing else changes. Until migration 3 has run, the engine uses no stored connector and reports that once through `onError`; connections in code keep working, and the admin API refuses with `unavailable`. Once `migrate` runs, the next check finds the tables, with no restart. `rotate-key` fails until then.
 
 ## What isn't tested
 
-Everything here runs against the fake provider and the fake MCP server in `testing/`, on 127.0.0.1 through `allowHosts`; personal connectors, which never get `allowHosts`, reach it through an injected fetch that shows it at a public address. Nothing has been tried against a real MCP server or a real provider as a connector. An `openapi` connector on an OAuth provider is tested up to the authorize URL (client id, no secret in it), not through a real token exchange; on an API-key provider it is tested end to end through the connect form. The eve adapter (`openConnectAuth`) is built per tool in code and doesn't pick up connectors; the eve bridge that will use them, and the web UI, live in other repositories.
+Everything here runs against the fake provider and the fake MCP server in `testing/`, on 127.0.0.1 through `allowHosts`; personal connectors, which never get `allowHosts`, reach it through an injected fetch that shows it at a public address. Nothing has been tried against a real MCP server or a real provider as a connector: not the probe, not tool listing, not the identity check against Google's real ID tokens, and not `exactScopes` against what Google really grants. An `openapi` connector on an OAuth provider is tested up to the authorize URL (client id, no secret in it), not through a real token exchange; on an API-key provider it is tested end to end through the connect form. The eve bridge helpers are tested against eve 1.9.0's types and its own definition helpers, approval policies and tool-filter rules, but not inside a running eve agent; the host's `defineDynamic` wiring and the web UIs live in other repositories.

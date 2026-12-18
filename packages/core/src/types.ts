@@ -91,6 +91,18 @@ export interface ConnectionDefinition {
    * client id when the server takes such documents; otherwise open-connect registers a client itself.
    */
   clientMetadataUrl?: string;
+  /**
+   * Who may connect: checked at the OAuth callback, before the credential is stored, against the
+   * connected account's OpenID claims. Google OAuth providers only (their ID token); any other
+   * provider is refused at startup. See docs/self-serve.md, "Identity check".
+   */
+  identity?: IdentityRule;
+  /**
+   * Store only tokens whose granted scopes are ones this connection asks for (plus the OpenID
+   * identity scopes): checked at the callback and at every refresh. On Google it also stops asking
+   * for include_granted_scopes. OAuth and MCP providers only. See docs/self-serve.md, "Exact scopes".
+   */
+  exactScopes?: boolean;
 }
 
 export type KeyMaterial = string | Uint8Array;
@@ -103,6 +115,42 @@ export interface EncryptionKeys {
 }
 
 export type GroupResolver = (principal: Principal) => Promise<string[]> | string[];
+
+/** A rule on which account a person may connect. Every rule set must hold. */
+export interface IdentityRule {
+  /** The account's email, verified by the provider, is at one of these domains (exact match, lower case). */
+  emailDomains?: string[];
+  /**
+   * Google Workspace: the ID token's `hd` claim is one of these. Google: "use the hd claim" rather than
+   * the email's domain to tell an organization's accounts apart.
+   */
+  hostedDomains?: string[];
+  /** The account's email, verified by the provider, equals `emailOf(principal)`, ignoring case. */
+  matchEmail?: boolean;
+}
+
+/** What the provider said about the connected account. Never a token. */
+export interface ConnectIdentity {
+  /** The account's stable id (`sub`). */
+  subject: string;
+  email?: string;
+  /** The provider's `email_verified`, only when it is a JSON boolean. */
+  emailVerified?: boolean;
+  /** Google's `hd`: the Workspace domain, absent for consumer accounts. */
+  hostedDomain?: string;
+}
+
+/** What `verifyConnect` sees at an OAuth callback, after the built-in checks passed. Never a token. */
+export interface VerifyConnectContext {
+  connection: string;
+  principal: Principal;
+  /** The catalog provider name. */
+  provider: string;
+  /** The scopes the provider says it granted (or, when it doesn't say, the ones asked for). */
+  scopes: string[];
+  /** The account's OpenID claims, where open-connect reads them (Google). */
+  identity?: ConnectIdentity;
+}
 
 export interface OpenConnectOptions {
   storage: Storage;
@@ -161,6 +209,19 @@ export interface OpenConnectOptions {
    * choice: an admin's change reaches other processes within about five seconds.
    */
   definitionsRefreshMs?: number;
+  /**
+   * The email the host app knows for a principal (a Slack user's profile email, say), for identity
+   * rules with `matchEmail`. Return null when there is none: the connect is then refused.
+   */
+  emailOf?: (principal: Principal) => Promise<string | null> | string | null;
+  /**
+   * Your own check at every OAuth callback, after the built-in ones and before the credential is
+   * stored. Return true to allow; anything else refuses (fail closed), and `{ refuse }` is shown to
+   * the person. A throw refuses too.
+   */
+  verifyConnect?: (
+    context: VerifyConnectContext,
+  ) => Promise<true | { refuse: string }> | true | { refuse: string };
 }
 
 export interface TokenRequest {
@@ -180,6 +241,14 @@ export interface TokenRequest {
    * Required when the connector has a tool filter, and refused `not_granted` when the filter blocks it.
    */
   remoteTool?: string;
+  /**
+   * Self-serve connectors, library only (the service never forwards it): the caller has already
+   * kept the model to the connector's tool filter and can't name the remote tool on each request,
+   * as with eve, whose token callback is told no tool name. A request with this and no `remoteTool`
+   * isn't refused for naming none; a `remoteTool` that is named is still checked against the filter.
+   * Only the eve bridge's connector auth sets it, after giving eve the filter.
+   */
+  toolFilterEnforced?: boolean;
 }
 
 export interface TokenResult {

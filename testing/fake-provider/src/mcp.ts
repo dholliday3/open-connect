@@ -27,6 +27,24 @@ export interface McpQuirks {
   responseTypes: string[];
   /** Advertise and send `iss` on authorization responses (RFC 9207). */
   issParameter: boolean;
+  /** The MCP endpoint answers without a token. */
+  noAuth: boolean;
+  /** Serve the protected-resource metadata only at /meta/prm, named by the 401's WWW-Authenticate hint. */
+  hintedMetadata: boolean;
+  /** The URL the 401's WWW-Authenticate hint names instead of the server's own metadata URL. */
+  metadataHint?: string;
+  /** The tools tools/list returns. */
+  tools: Record<string, unknown>[];
+  /** Tools per tools/list page. Default: all on one page. */
+  pageSize?: number;
+  /** Every tools/list page names a next cursor. */
+  endlessPages: boolean;
+  /** Answer JSON-RPC requests as a server-sent event stream instead of JSON. */
+  sse: boolean;
+  /** Answer tools/list with a JSON-RPC error whose message repeats the Authorization header. */
+  toolsError: boolean;
+  /** Pad every JSON-RPC answer with this many bytes. */
+  padBytes: number;
 }
 
 interface Client {
@@ -49,7 +67,14 @@ export interface FakeMcpServer {
   /** The MCP endpoint, which takes a bearer token. */
   serverUrl: string;
   quirks: McpQuirks;
-  calls: { register: number; authorization_code: number; refresh_token: number };
+  calls: {
+    register: number;
+    authorization_code: number;
+    refresh_token: number;
+    initialize: number;
+    tools_list: number;
+    unauthenticated: number;
+  };
   clients: Map<string, Client>;
   /** Drops every registered client, as an authorization server that lost or expired them. */
   forgetClients(): void;
@@ -72,13 +97,28 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     expiresIn: 3600,
     responseTypes: ["code"],
     issParameter: false,
+    noAuth: false,
+    hintedMetadata: false,
+    tools: [],
+    endlessPages: false,
+    sse: false,
+    toolsError: false,
+    padBytes: 0,
     ...quirks,
   };
   const clients = new Map<string, Client>();
   const codes = new Map<string, Grant>();
   const refreshTokens = new Map<string, Grant>();
   const accessTokens = new Map<string, { resource: string; expiresAt: number }>();
-  const calls = { register: 0, authorization_code: 0, refresh_token: 0 };
+  const calls = {
+    register: 0,
+    authorization_code: 0,
+    refresh_token: 0,
+    initialize: 0,
+    tools_list: 0,
+    unauthenticated: 0,
+  };
+  const sessions = new Set<string>();
   let url = "";
   const resource = () => q.resource ?? `${url}/mcp`;
 
@@ -191,10 +231,86 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     return null;
   }
 
+  function rpcAnswer(
+    response: ServerResponse,
+    message: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ) {
+    const padded = q.padBytes > 0 ? { ...message, pad: "x".repeat(q.padBytes) } : message;
+    if (q.sse) {
+      return send(
+        response,
+        200,
+        `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: {} })}\n\nevent: message\ndata: ${JSON.stringify(padded)}\n\n`,
+        "text/event-stream",
+        headers,
+      );
+    }
+    return send(response, 200, padded, "application/json", headers);
+  }
+
+  async function handleRpc(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === "DELETE") {
+      sessions.delete(String(request.headers["mcp-session-id"]));
+      return send(response, 200, "", "text/plain");
+    }
+    const message = JSON.parse(await readBody(request)) as Record<string, unknown>;
+    if (message.method === "initialize") {
+      calls.initialize++;
+      const session = token("session");
+      sessions.add(session);
+      return rpcAnswer(
+        response,
+        {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: (message.params as { protocolVersion?: string })?.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "fake-mcp", version: "1" },
+          },
+        },
+        { "mcp-session-id": session },
+      );
+    }
+    if (
+      !sessions.has(String(request.headers["mcp-session-id"])) ||
+      !request.headers["mcp-protocol-version"]
+    ) {
+      return send(response, 400, { error: "no session" });
+    }
+    if (message.method === "notifications/initialized") return send(response, 202, "", "text/plain");
+    if (message.method === "tools/list") {
+      calls.tools_list++;
+      if (q.toolsError) {
+        return rpcAnswer(response, {
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32603, message: `failed for ${request.headers.authorization ?? ""}` },
+        });
+      }
+      const start = Number((message.params as { cursor?: string } | undefined)?.cursor ?? 0);
+      const size = q.pageSize ?? Math.max(q.tools.length, 1);
+      const page = q.tools.slice(start, start + size);
+      const more = q.endlessPages || start + size < q.tools.length;
+      return rpcAnswer(response, {
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { tools: page, ...(more ? { nextCursor: String(start + size) } : {}) },
+      });
+    }
+    return rpcAnswer(response, {
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32601, message: "no method" },
+    });
+  }
+
   const server = createServer((request, response) => {
     const path = new URL(request.url ?? "/", "http://localhost").pathname;
     void (async () => {
-      if (request.method === "GET" && path === "/.well-known/oauth-protected-resource") {
+      const metadataPath = q.hintedMetadata ? "/meta/prm" : "/.well-known/oauth-protected-resource";
+      if (request.method === "GET" && path === metadataPath) {
         if (q.noResourceMetadata) return send(response, 404, { error: "not_found" });
         return send(response, 200, {
           resource: resource(),
@@ -256,12 +372,14 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
       if (request.method === "POST" && path === "/token") return handleToken(request, response);
       if (path === "/mcp") {
         const held = accessTokens.get((request.headers.authorization ?? "").replace(/^Bearer /, ""));
-        if (!held || held.expiresAt < Date.now() || held.resource !== resource()) {
+        if (!q.noAuth && (!held || held.expiresAt < Date.now() || held.resource !== resource())) {
+          calls.unauthenticated++;
           return send(response, 401, { error: "invalid_token" }, "application/json", {
-            "www-authenticate": `Bearer resource_metadata="${url}/.well-known/oauth-protected-resource"`,
+            "www-authenticate": `Bearer resource_metadata="${q.metadataHint ?? `${url}${metadataPath}`}"`,
           });
         }
-        return send(response, 200, { ok: true });
+        if (request.method === "GET") return send(response, 200, { ok: true });
+        return handleRpc(request, response);
       }
       return send(response, 404, { error: "not_found" });
     })().catch(() => send(response, 500, { error: "server_error" }));

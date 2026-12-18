@@ -24,7 +24,10 @@ import { adminBodyLimit, formBodyLimit, jsonBodyLimit } from "./limits.ts";
 /** The service's options: its config file, plus what the process supplies (storage, keys, URL). */
 export interface ServiceOptions
   extends ServiceConfig,
-    Pick<OpenConnectOptions, "storage" | "encryptionKeys" | "fetch" | "now" | "onError"> {
+    Pick<
+      OpenConnectOptions,
+      "storage" | "encryptionKeys" | "fetch" | "now" | "onError" | "emailOf" | "verifyConnect"
+    > {
   /** The origin the service is reachable at, for example `https://connect.example.com`. */
   publicUrl: string;
 }
@@ -283,18 +286,21 @@ export function createService(options: ServiceOptions): Service {
     try {
       return c.json(await connect.token(request));
     } catch (error) {
-      if (isRefusal(error) && error.connectUrl !== undefined) {
-        await audit({
-          action: "connect_url",
-          decision: "allowed",
-          connection: request.connection,
-          principal: request.principal,
-          caller: caller.name,
-        });
-      }
+      await auditRefusalLink(error, request.connection, request.principal, caller.name);
       return failed(c, error);
     }
   });
+
+  /** A refusal that carries a live connect link is audited as one, like a link made on request. */
+  async function auditRefusalLink(
+    error: unknown,
+    connection: string,
+    principal: Principal,
+    callerName: string,
+  ): Promise<void> {
+    if (!isRefusal(error) || error.connectUrl === undefined) return;
+    await audit({ action: "connect_url", decision: "allowed", connection, principal, caller: callerName });
+  }
 
   app.post("/v1/tools/list", async (c) => {
     const body = await jsonBody(c);
@@ -498,6 +504,58 @@ export function createService(options: ServiceOptions): Service {
     try {
       return c.json({ connectors: await connect.listAvailableConnectors(body.principal) });
     } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.post("/v1/connectors/probe", async (c) => {
+    const body = await jsonBody(c);
+    if (body instanceof Response) return body;
+    const caller = c.get("caller");
+    if (!caller.manageConnectors) {
+      return connectorsRefused(c, "connector_probe", undefined, body.actor, "manageConnectors");
+    }
+    if (!validPrincipal(body.actor))
+      return badRequest(c, "actor needs a type (user, agent or app) and an id.");
+    const { ownerScope } = body;
+    if (ownerScope !== undefined && ownerScope !== "org" && ownerScope !== "user") {
+      return badRequest(c, 'ownerScope must be "org" or "user".');
+    }
+    try {
+      // Refused not_granted unless the actor is an admin, or may make a personal connector.
+      return c.json(
+        await connect.admin.probeMcp(body.url, {
+          actor: body.actor,
+          caller: caller.name,
+          ...(ownerScope !== undefined ? { ownerScope } : {}),
+        }),
+      );
+    } catch (error) {
+      return failed(c, error);
+    }
+  });
+
+  app.post("/v1/connectors/:slug/tools", async (c) => {
+    const slug = c.req.param("slug");
+    const body = await jsonBody(c);
+    if (body instanceof Response) return body;
+    const caller = c.get("caller");
+    if (!caller.connectors) {
+      return connectorsRefused(c, "list_remote_tools", slug, body.principal, "connectors");
+    }
+    if (!validPrincipal(body.principal)) {
+      return badRequest(c, "A principal needs a type (user, agent or app) and an id.");
+    }
+    try {
+      // Refused not_granted unless the principal may use it, whether or not it exists.
+      return c.json(
+        await connect.listRemoteTools(slug, body.principal, {
+          caller: caller.name,
+          refusalLinks: caller.refusalLinks,
+        }),
+      );
+    } catch (error) {
+      await auditRefusalLink(error, slug, body.principal, caller.name);
       return failed(c, error);
     }
   });

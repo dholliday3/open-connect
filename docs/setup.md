@@ -79,9 +79,11 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 | `--database-url <url>` | `$OPEN_CONNECT_DATABASE_URL`, then `$DATABASE_URL`. Prefer the variable: other users on the machine can see command lines |
 | `--schema <name>` | `open_connect` |
 
-It prints `Applied migrations 1, 2, 3 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
+It prints `Applied migrations 1, 2, 3, 4 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@open-connect/postgres` does the same; the examples call it at startup.
+
+**Upgrading to a version with migration 4.** Migration 4 adds two audit columns: `tool_filter_enforced` (a connector token the eve bridge asked for, which applies the tool filter itself) and `host` (the host an MCP probe reached). Until it runs, audit events are written without them.
 
 **Upgrading to a version with migration 3.** Migration 3 adds the `connector_definitions` and `connector_revision` tables for [self-serve connectors](self-serve.md). Run `migrate` before starting the new version. Until it has run, a process uses no stored connector and reports that once through `onError`; connections in code keep working, the admin API refuses with `unavailable`, and `rotate-key` fails. The tables are picked up at the next check once `migrate` runs.
 
@@ -142,6 +144,8 @@ export const connect = openConnect({
 | `slackAppId`, `slackTeamId`, `slackManifest` | Slack ([step 11](#11-provider-specific-setup)) |
 | `clientMetadataUrl` | an MCP server that takes client ID metadata documents |
 | `authorizationServer` | MCP with `clientId` and `clientSecret`: the issuer the client is registered with; the secret is never sent to another |
+| `identity` | Google OAuth: which account may connect (`emailDomains`, `hostedDomains`, `matchEmail` with the `emailOf` option), checked at the callback ([self-serve.md](self-serve.md#identity-check-at-connect-time)) |
+| `exactScopes` | OAuth and MCP: refuse a token that carries scopes the connection didn't ask for ([self-serve.md](self-serve.md#exact-scopes)) |
 
 **tools.** Name → `{ connection, scopes?, token, capability }`, plus `permissions` and `allRepositories` on a GitHub App. `token` says whose credential the tool uses:
 - `"user"`: the caller's own. Each person connects their own account.
@@ -152,6 +156,18 @@ Consent asks for the union of the enabled tools' scopes on that connection (plus
 **grants.** Capability → list of holders: `user:<id>`, `agent:<id>`, `app:app`, or `group:<name>`.
 
 **groups.** `(principal) => string[]`, sync or async, returning bare group names (`"engineering"`, not `"group:engineering"`). It runs on every token request. If it throws, the request is refused `unavailable` and the error goes to `onError`.
+
+**Changing `identity` or `exactScopes` in code** checks new connects and refreshes (`exactScopes`) only: credentials connected before keep working. To make everyone pass the new rule, disconnect them once:
+
+```ts
+for (const { principal } of await storage.listCredentials({ connection: "drive" })) {
+  await connect.connections.revoke("drive", principal);
+}
+```
+
+A self-serve connector does this by itself ([self-serve.md](self-serve.md#the-model)).
+
+**emailOf and verifyConnect.** `emailOf: (principal) => Promise<string | null>` says a principal's email, for `identity.matchEmail`. `verifyConnect: (context) => true | { refuse }` adds your own check at every OAuth and MCP callback, after the built-in ones, with the verified identity claims and granted scopes (never a token). Both are described in [self-serve.md](self-serve.md#identity-check-at-connect-time).
 
 **Principals** are `{ type: "user" | "agent" | "app", id }`. `user` is a person, by your app's user id; `agent` is an agent acting as itself; `app` is the app as a whole.
 

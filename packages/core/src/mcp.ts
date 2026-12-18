@@ -2,6 +2,7 @@ import {
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
   exchangeAuthorization,
+  extractResourceMetadataUrl,
   refreshAuthorization,
   registerClient,
   startAuthorization,
@@ -9,10 +10,12 @@ import {
 import type {
   AuthorizationServerMetadata,
   OAuthClientInformationFull,
+  OAuthProtectedResourceMetadata,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
-import type { AuthMode, ResolvedProvider } from "./catalog.js";
+import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { type AuthMode, catalog, type ResolvedProvider } from "./catalog.js";
 import { type Keyring, registrationAad } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import {
@@ -27,6 +30,7 @@ import {
   unsafeUrl,
 } from "./net.js";
 import { ProviderCallError } from "./provider-http.js";
+import { listMcpTools, MCP_TOOLS_MAX_BYTES } from "./remote-tools.js";
 import type { Storage } from "./storage.js";
 import type { ConnectionDefinition } from "./types.js";
 
@@ -68,6 +72,33 @@ export interface McpServer {
   scopesSupported?: string[];
   /** The server sends `iss` on its authorization responses (RFC 9207). */
   issParameter: boolean;
+}
+
+/** How an admin should shape a connector for an MCP server, from what probeMcp found. */
+export type McpSuggestionKind = "dcr" | "pre_registered" | "no_auth" | "unsupported";
+
+/** What probeMcp learned about an MCP server's sign-in. Nothing in it is secret, and nothing is stored. */
+export interface McpProbe {
+  url: string;
+  /** The server answered an unauthenticated initialize with 401, or publishes protected-resource metadata. */
+  authRequired: boolean;
+  /** The HTTP status of the unauthenticated initialize request (0 when it failed before an answer). */
+  status: number;
+  /** The protected resource (RFC 9728) the metadata names. */
+  resource?: string;
+  /** Every authorization server the metadata lists; connect uses the first. */
+  authorizationServers: string[];
+  /** The first authorization server's issuer, once its metadata (RFC 8414 or OpenID) passed open-connect's checks. */
+  issuer?: string;
+  /** The authorization server offers dynamic client registration (a registration_endpoint, RFC 7591). */
+  dynamicRegistration: boolean;
+  /** The authorization server takes client ID metadata documents (client_id_metadata_document_supported). */
+  clientIdMetadataDocuments: boolean;
+  /** scopes_supported from the protected-resource metadata, else the authorization server's. */
+  scopesSupported?: string[];
+  suggestion: { kind: McpSuggestionKind; message: string };
+  /** Why discovery stopped, when it did: the refusal connect would give. Never a URL or a secret. */
+  problem?: string;
 }
 
 const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -146,6 +177,13 @@ export function createMcp(deps: {
   const devFetch = deps.fetch
     ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
     : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
+  // The same rules with a larger body cap, for tools/list.
+  const strictToolsFetch = deps.fetch
+    ? checkedFetch(deps.fetch, allowance, true, MCP_TOOLS_MAX_BYTES)
+    : pinnedFetch(allowance, MCP_TOOLS_MAX_BYTES);
+  const devToolsFetch = deps.fetch
+    ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_TOOLS_MAX_BYTES)
+    : pinnedFetch(DEV_ALLOWANCE, MCP_TOOLS_MAX_BYTES);
 
   /** Dev mode: allowed by the caller, and the configured MCP server is on loopback. */
   function devMode(provider: ResolvedProvider): boolean {
@@ -258,14 +296,22 @@ export function createMcp(deps: {
     return metadata;
   }
 
-  /** Protected-resource metadata (RFC 9728) for the MCP server, then its authorization server's metadata. */
-  async function discover(provider: ResolvedProvider): Promise<McpServer> {
-    const serverUrl = mcpServerUrl(provider);
-    requireSecure(provider, serverUrl, "an MCP server URL");
-    let resource: { resource: string; authorization_servers?: string[]; scopes_supported?: string[] };
+  /** Protected-resource metadata (RFC 9728): from the WWW-Authenticate hint when there is one, else the well-known URLs. */
+  async function resourceMetadata(
+    provider: ResolvedProvider,
+    serverUrl: string,
+    hint?: URL,
+  ): Promise<OAuthProtectedResourceMetadata> {
+    // RFC 9728 §5 lets the hint name any origin; it must pass the same host rules as every other URL.
+    if (hint) requireSecure(provider, hint.href, "a protected-resource metadata URL");
+    let resource: OAuthProtectedResourceMetadata;
     try {
       resource = await call(provider, (fetchFn) =>
-        discoverOAuthProtectedResourceMetadata(serverUrl, undefined, fetchFn),
+        discoverOAuthProtectedResourceMetadata(
+          serverUrl,
+          hint ? { resourceMetadataUrl: hint } : undefined,
+          fetchFn,
+        ),
       );
     } catch (error) {
       throw refuse(
@@ -283,6 +329,51 @@ export function createMcp(deps: {
     if (!allowed) {
       throw refuse(provider, "names a protected resource that doesn't cover the MCP server URL.");
     }
+    return resource;
+  }
+
+  /**
+   * An unauthenticated MCP initialize POST: its status, and on a 401 the WWW-Authenticate
+   * `resource_metadata` hint (RFC 9728 §5.1), which the MCP auth spec says clients should use. Probe and
+   * connect both start here. Through the guarded fetch; throws a Refusal when the server can't be reached.
+   */
+  async function initialize(
+    provider: ResolvedProvider,
+    url: string,
+  ): Promise<{ status: number; hint?: URL }> {
+    let status = 0;
+    let hint: URL | undefined;
+    await call(provider, async (fetchFn) => {
+      const response = await fetchFn(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "open-connect", version: "probe" },
+          },
+        }),
+      });
+      status = response.status;
+      if (response.status === 401) hint = extractResourceMetadataUrl(response);
+      await response.body?.cancel().catch(() => undefined);
+    }).catch((error: unknown) => {
+      throw refuse(provider, "didn't answer an MCP initialize request.", error);
+    });
+    return { status, ...(hint ? { hint } : {}) };
+  }
+
+  /** Protected-resource metadata (RFC 9728) for the MCP server, then its authorization server's metadata. */
+  async function discover(provider: ResolvedProvider): Promise<McpServer> {
+    const serverUrl = mcpServerUrl(provider);
+    requireSecure(provider, serverUrl, "an MCP server URL");
+    // A server that can't be reached gives no hint; the well-known URLs then say why discovery fails.
+    const { hint } = await initialize(provider, serverUrl).catch(() => ({ hint: undefined }));
+    const resource = await resourceMetadata(provider, serverUrl, hint);
     const authorizationServer = resource.authorization_servers?.[0];
     if (!authorizationServer) throw refuse(provider, "names no authorization server for the MCP server URL.");
     const metadata = await serverMetadata(provider, authorizationServer);
@@ -295,6 +386,86 @@ export function createMcp(deps: {
       issParameter:
         (metadata as Record<string, unknown>).authorization_response_iss_parameter_supported === true,
     };
+  }
+
+  /**
+   * What an MCP server needs to sign in, for an admin deciding how to set up a connector: an
+   * unauthenticated initialize, its WWW-Authenticate hint, the protected-resource metadata, then the
+   * first authorization server's metadata, each through the guarded fetch and checked the way connect
+   * checks them. Nothing is registered or stored.
+   */
+  async function probe(url: string): Promise<McpProbe> {
+    const provider = catalog.get("mcp-generic", {
+      overrides: { display_name: "The MCP server", mcp_server_url: url, proxy: { base_url: url } },
+    });
+    requireSecure(provider, url, "an MCP server URL");
+    const result: McpProbe = {
+      url,
+      authRequired: false,
+      status: 0,
+      authorizationServers: [],
+      dynamicRegistration: false,
+      clientIdMetadataDocuments: false,
+      suggestion: { kind: "unsupported", message: "" },
+    };
+    let hint: URL | undefined;
+    try {
+      ({ status: result.status, hint } = await initialize(provider, url));
+    } catch (error) {
+      result.problem = refuse(provider, "didn't answer an MCP initialize request.", error).message;
+      result.suggestion = {
+        kind: "unsupported",
+        message:
+          "open-connect couldn't reach the server. Check the URL and that it serves MCP over streamable HTTP.",
+      };
+      return result;
+    }
+    if (result.status >= 200 && result.status < 300) {
+      result.suggestion = {
+        kind: "no_auth",
+        message:
+          "The server answered without sign-in, so there is no credential for open-connect to hold. A connector for it can't be connected; call it without open-connect.",
+      };
+      return result;
+    }
+    result.authRequired = result.status === 401;
+    try {
+      const resource = await resourceMetadata(provider, url, hint);
+      result.authRequired = true;
+      result.resource = resource.resource;
+      result.authorizationServers = [...(resource.authorization_servers ?? [])];
+      if (resource.scopes_supported) result.scopesSupported = [...resource.scopes_supported];
+      const first = result.authorizationServers[0];
+      if (!first) throw refuse(provider, "names no authorization server for the MCP server URL.");
+      const metadata = await serverMetadata(provider, first);
+      result.issuer = metadata.issuer;
+      result.dynamicRegistration = typeof metadata.registration_endpoint === "string";
+      result.clientIdMetadataDocuments = metadata.client_id_metadata_document_supported === true;
+      if (!result.scopesSupported && metadata.scopes_supported) {
+        result.scopesSupported = [...metadata.scopes_supported];
+      }
+    } catch (error) {
+      if (!isRefusal(error)) throw error;
+      result.problem = error.message;
+      result.suggestion = {
+        kind: "unsupported",
+        message: result.authRequired
+          ? "The server needs sign-in, but its OAuth metadata doesn't pass the checks connect makes (see problem), so a connector for it would fail to connect."
+          : `The server answered ${result.status} and publishes no OAuth metadata open-connect can use (see problem).`,
+      };
+      return result;
+    }
+    result.suggestion = result.dynamicRegistration
+      ? {
+          kind: "dcr",
+          message:
+            "Use dynamic client registration: leave clientId, clientSecret and authorizationServer out, and open-connect registers itself on first connect.",
+        }
+      : {
+          kind: "pre_registered",
+          message: `The server offers no dynamic client registration. Register an OAuth client with it ahead of time (redirect URL: ${callbackUrl}) and set clientId, clientSecret if it has one, and authorizationServer: ${result.issuer}.${result.clientIdMetadataDocuments ? " It also takes client ID metadata documents, which only a connection in code can use (clientMetadataUrl)." : ""}`,
+        };
+    return result;
   }
 
   function chooseAuthMethod(metadata: AuthorizationServerMetadata): string {
@@ -514,5 +685,12 @@ export function createMcp(deps: {
     );
   }
 
-  return { discover, client, authorize, exchange, refresh };
+  /** The MCP server's tools, asked with the credential's headers (which go to the server URL only). */
+  async function listTools(provider: ResolvedProvider, headers: Record<string, string>) {
+    const serverUrl = mcpServerUrl(provider);
+    requireSecure(provider, serverUrl, "an MCP server URL");
+    return listMcpTools(devMode(provider) ? devToolsFetch : strictToolsFetch, serverUrl, headers);
+  }
+
+  return { discover, probe, client, authorize, exchange, refresh, listTools };
 }

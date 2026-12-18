@@ -1,6 +1,6 @@
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
-import type { ConnectionDefinition, Principal, ToolDefinition } from "./types.js";
+import type { ConnectionDefinition, IdentityRule, Principal, ToolDefinition } from "./types.js";
 import { principalKey } from "./types.js";
 
 /** A self-serve connector's name: a path segment of the connect routes, and its tool's name. */
@@ -39,11 +39,7 @@ export interface ApprovalPolicy {
   perTool?: Record<string, ApprovalMode>;
 }
 
-/** Stored for the next step (an identity check at connect time); nothing checks it yet. */
-export interface IdentityRule {
-  emailDomains?: string[];
-  matchEmail?: boolean;
-}
+export type { IdentityRule } from "./types.js";
 
 /** Every field an admin sets on a connector, after defaults. */
 export interface ConnectorFields {
@@ -53,7 +49,7 @@ export interface ConnectorFields {
   protocol: ConnectorProtocol;
   /** MCP: the server URL. */
   url?: string;
-  /** OpenAPI: where the spec is. open-connect checks it but never fetches it. */
+  /** OpenAPI: where the spec is. open-connect fetches it only to list the operations, with no credential. */
   specUrl?: string;
   /** A catalog provider whose auth the connector reuses (an MCP entry, or an OAuth or API-key provider). */
   provider?: string;
@@ -72,14 +68,18 @@ export interface ConnectorFields {
   ownerScope: ConnectorOwnerScope;
   /** The one principal a personal (`ownerScope: "user"`) connector is for. */
   owner?: Principal;
+  /** Which account may connect, checked at the callback (Google providers only). */
   identity?: IdentityRule;
+  /** Refuse tokens carrying scopes the connector doesn't ask for (OAuth and MCP providers). */
+  exactScopes?: boolean;
 }
 
 /** A connector as storage keeps it. The client secret is ciphertext. */
 export interface ConnectorDefinition extends ConnectorFields {
   /**
-   * A random id, new whenever the connector is created or points somewhere else. Credentials and
-   * connect flows record it, so a re-created slug never inherits an old connector's tokens.
+   * A random id, new whenever the connector is created, points somewhere else, or changes its identity
+   * or exactScopes. Credentials and connect flows record it, so a re-created slug never inherits an
+   * old connector's tokens.
    */
   id: string;
   clientSecret: Sealed | null;
@@ -133,6 +133,31 @@ export interface AvailableConnector {
   status: ConnectorStatus;
   /** Whether connectUrl can make a link for this principal (never for an `app` connector). */
   canConnect: boolean;
+  /** The connector's id: new whenever it is re-created, points somewhere else or changes its connect rules (an eve instanceKey). */
+  id: string;
+  ownerScope: ConnectorOwnerScope;
+  /** MCP: the server URL the token is for. */
+  url?: string;
+  /** OpenAPI: where the spec is. */
+  specUrl?: string;
+  /**
+   * OpenAPI: the API the token is for, the provider's catalog `proxy.base_url` (the same base URL
+   * token() returns). A caller sends the token here, never to a URL the spec names.
+   */
+  baseUrl?: string;
+  /** What the caller enforces: open-connect never runs a tool. */
+  toolFilter?: ToolFilter;
+  approval: ApprovalPolicy;
+  dmOnly: boolean;
+  /** The credential this principal (or, for an `app` connector, the app) holds for it, if any. Never a token. */
+  credential?: {
+    scopes: string[];
+    connectedAt: number;
+    /** When it was last refreshed; null if never. */
+    refreshedAt: number | null;
+    /** When the access token expires; null if it doesn't say. */
+    expiresAt: number | null;
+  };
 }
 
 /** What the caller (the eve bridge, a web UI) must enforce, since open-connect never runs a tool. */
@@ -201,6 +226,7 @@ const INPUT_KEYS = new Set([
   "ownerScope",
   "owner",
   "identity",
+  "exactScopes",
 ]);
 // RFC 6749 §3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
@@ -272,6 +298,42 @@ function list(value: unknown, field: string, max: number, check: (item: unknown,
 /** Whether a value is a remote tool name as the MCP spec shapes it (and a tool filter can name). */
 export function isToolName(value: unknown): value is string {
   return typeof value === "string" && TOOL_NAME.test(value);
+}
+
+/** eve 1.9.0 cuts an OpenAPI tool name at this length (`sanitizeToolName` in its openapi-operations). */
+export const OPENAPI_TOOL_NAME_MAX = 64;
+
+/**
+ * The name eve 1.9.0 gives an OpenAPI operation with this operationId (`sanitizeToolName`): each run
+ * of characters other than letters, digits, "_" and "-" becomes "_", leading and trailing "_" and
+ * "-" go, and it is cut at 64. Empty means eve names the operation by method and path instead. eve
+ * then adds "_2", "_3"… to a name an earlier operation in the spec already took.
+ */
+export function openApiToolName(operationId: string): string {
+  return operationId
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^[_-]+|[_-]+$/g, "")
+    .slice(0, OPENAPI_TOOL_NAME_MAX);
+}
+
+/** Refuses OpenAPI per-tool modes eve couldn't tell apart, or couldn't find, by its own tool names. */
+function checkOpenApiPerTool(perTool: Record<string, ApprovalMode>): void {
+  const seen = new Map<string, string>();
+  for (const name of Object.keys(perTool)) {
+    const renamed = openApiToolName(name);
+    if (renamed === "") {
+      throw bad(
+        `approval.perTool names "${name}", which eve can't use as an OpenAPI tool name: it keeps only letters, digits, "_" and "-".`,
+      );
+    }
+    const other = seen.get(renamed);
+    if (other !== undefined) {
+      throw bad(
+        `approval.perTool names "${other}" and "${name}", which eve calls the same OpenAPI tool ("${renamed}"). Keep one.`,
+      );
+    }
+    seen.set(renamed, name);
+  }
 }
 
 function toolName(value: unknown, at: string): string {
@@ -396,6 +458,7 @@ export function parseConnectorInput(value: unknown): {
           approvalMode(mode, `approval.perTool.${name}`),
         ]),
       );
+      if (protocol === "openapi") checkOpenApiPerTool(approval.perTool);
     }
   }
   if (v.dmOnly !== undefined && typeof v.dmOnly !== "boolean") throw bad("dmOnly must be true or false.");
@@ -420,28 +483,33 @@ export function parseConnectorInput(value: unknown): {
   }
   let identity: IdentityRule | undefined;
   if (v.identity !== undefined) {
-    if (!isRecord(v.identity)) throw bad("identity must be { emailDomains?, matchEmail? }.");
-    onlyKeys(v.identity, ["emailDomains", "matchEmail"], "identity");
+    if (!isRecord(v.identity)) throw bad("identity must be { emailDomains?, hostedDomains?, matchEmail? }.");
+    onlyKeys(v.identity, ["emailDomains", "hostedDomains", "matchEmail"], "identity");
     if (v.identity.matchEmail !== undefined && typeof v.identity.matchEmail !== "boolean") {
       throw bad("identity.matchEmail must be true or false.");
     }
-    identity = {
-      ...(v.identity.emailDomains !== undefined
-        ? {
-            emailDomains: list(
-              v.identity.emailDomains,
-              "identity.emailDomains",
-              CONNECTOR_LIMITS.domains,
-              (d, at) => {
-                if (typeof d !== "string" || !HOSTNAME.test(d))
-                  throw bad(`${at} must be a lower-case domain name.`);
-                return d;
-              },
-            ),
-          }
-        : {}),
-      ...(v.identity.matchEmail !== undefined ? { matchEmail: v.identity.matchEmail } : {}),
+    const domains = (key: "emailDomains" | "hostedDomains") => {
+      const value = (v.identity as Record<string, unknown>)[key];
+      if (value === undefined) return {};
+      const items = list(value, `identity.${key}`, CONNECTOR_LIMITS.domains, (d, at) => {
+        if (typeof d !== "string" || !HOSTNAME.test(d)) throw bad(`${at} must be a lower-case domain name.`);
+        return d;
+      });
+      if (items.length === 0)
+        throw bad(`identity.${key} must name at least one domain; leave it out instead.`);
+      return { [key]: items };
     };
+    identity = {
+      ...domains("emailDomains"),
+      ...domains("hostedDomains"),
+      ...(v.identity.matchEmail === true ? { matchEmail: true } : {}),
+    };
+    if (Object.keys(identity).length === 0) {
+      throw bad("identity sets no rule; leave it out, or set emailDomains, hostedDomains or matchEmail.");
+    }
+  }
+  if (v.exactScopes !== undefined && typeof v.exactScopes !== "boolean") {
+    throw bad("exactScopes must be true or false.");
   }
   const fields: ConnectorFields = {
     slug: v.slug,
@@ -466,6 +534,7 @@ export function parseConnectorInput(value: unknown): {
     ownerScope,
     ...(owner ? { owner } : {}),
     ...(identity ? { identity } : {}),
+    ...(v.exactScopes === true ? { exactScopes: true } : {}),
   };
   return { fields, clientSecret };
 }
@@ -491,6 +560,8 @@ export function synthesize(
       ...(def.clientId !== undefined ? { clientId: def.clientId } : {}),
       ...(def.authorizationServer !== undefined ? { authorizationServer: def.authorizationServer } : {}),
       ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(def.identity ? { identity: def.identity } : {}),
+      ...(def.exactScopes ? { exactScopes: true } : {}),
     },
     tool: {
       connection: def.slug,
@@ -571,7 +642,9 @@ export function largestConnectorInput(): Record<string, unknown> {
     owner: { type: "agent", id: quoted(L.principalId) },
     identity: {
       emailDomains: Array.from({ length: L.domains }, () => "x".repeat(L.domain)),
+      hostedDomains: Array.from({ length: L.domains }, () => "x".repeat(L.domain)),
       matchEmail: false,
     },
+    exactScopes: false,
   };
 }

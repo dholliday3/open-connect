@@ -3,6 +3,12 @@ import type { ResolvedProvider } from "../catalog.js";
 
 const GOOGLE_AUTHORIZE = "https://accounts.google.com/";
 
+/**
+ * Google's token endpoint, from its OpenID discovery document (accounts.google.com/.well-known/
+ * openid-configuration). An ID token is trusted unsigned only when it comes straight from here.
+ */
+export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
 /** A catalog provider that signs people in through Google's OAuth server (google, google-drive, google-calendar…). */
 export function isGoogleOAuth(provider: ResolvedProvider): boolean {
   if (provider.auth_mode !== "OAUTH2") return false;
@@ -22,8 +28,11 @@ export function isGoogleOAuth(provider: ResolvedProvider): boolean {
 export function googleAuthorizationParams(
   params: Record<string, string> | undefined,
   connectedAccount: string | undefined,
+  exactScopes = false,
 ): Record<string, string> {
   const out: Record<string, string> = { ...params, access_type: "offline", include_granted_scopes: "true" };
+  // exactScopes: ask for this connection's scopes only; the callback and refresh check what came back.
+  if (exactScopes) delete out.include_granted_scopes;
   if (connectedAccount === undefined) {
     out.prompt = "consent";
   } else {
@@ -43,15 +52,42 @@ export const GOOGLE_ACCOUNT_KEY = "googleSub";
 const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
 
 /**
- * The Google account (`sub`) a code exchange signed in, from the response's ID token. The token came
- * straight from Google's token endpoint over TLS, so per OpenID Connect Core 1.0 §3.1.3.7 (step 6) the
- * signature check may be skipped; iss, aud and exp are still checked (steps 2, 3 and 9).
+ * OpenID's email scope: per developers.google.com/identity/openid-connect/openid-connect, "If the
+ * email scope value is present, the ID token includes email and email_verified claims".
  */
-export function googleAccount(
+export const GOOGLE_EMAIL_SCOPE = "email";
+
+/**
+ * The identity scopes exactScopes lets through on top of a connection's own: OpenID's, and the
+ * userinfo URLs Google's scope list gives for email and profile.
+ */
+export const IDENTITY_SCOPES: ReadonlySet<string> = new Set([
+  "openid",
+  "email",
+  "profile",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+]);
+
+/** What a Google ID token says about the account. */
+export interface GoogleClaims {
+  sub: string;
+  email?: string;
+  /** Only a JSON boolean counts. */
+  emailVerified?: boolean;
+  hd?: string;
+}
+
+/**
+ * The claims of the ID token a code exchange returned. The token came straight from Google's token
+ * endpoint over TLS, so per OpenID Connect Core 1.0 §3.1.3.7 (step 6) the signature check may be
+ * skipped; iss, aud and exp are still checked (steps 2, 3 and 9).
+ */
+export function googleClaims(
   body: Record<string, unknown>,
   clientId: string | undefined,
   nowMs: number,
-): string | undefined {
+): GoogleClaims | undefined {
   const idToken = body.id_token;
   if (typeof idToken !== "string" || clientId === undefined) return undefined;
   let claims: Record<string, unknown>;
@@ -63,11 +99,26 @@ export function googleAccount(
   } catch {
     return undefined;
   }
-  const { iss, aud, exp, sub } = claims;
+  const { iss, aud, exp, sub, email, email_verified: verified, hd } = claims;
   if (typeof iss !== "string" || !GOOGLE_ISSUERS.has(iss)) return undefined;
   if (!(aud === clientId || (Array.isArray(aud) && aud.includes(clientId)))) return undefined;
   if (typeof exp !== "number" || exp * 1000 <= nowMs) return undefined;
-  return typeof sub === "string" && sub !== "" ? sub : undefined;
+  if (typeof sub !== "string" || sub === "") return undefined;
+  return {
+    sub,
+    ...(typeof email === "string" && email !== "" ? { email } : {}),
+    ...(typeof verified === "boolean" ? { emailVerified: verified } : {}),
+    ...(typeof hd === "string" && hd !== "" ? { hd } : {}),
+  };
+}
+
+/** The Google account (`sub`) a code exchange signed in, from the response's ID token. */
+export function googleAccount(
+  body: Record<string, unknown>,
+  clientId: string | undefined,
+  nowMs: number,
+): string | undefined {
+  return googleClaims(body, clientId, nowMs)?.sub;
 }
 
 /** developers.google.com/identity/protocols/oauth2/service-account: `exp` "has a maximum of 1 hour after the issued time". */

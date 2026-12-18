@@ -113,7 +113,7 @@ connections: {
 
 **Connect.** When the person presses Continue:
 1. **Server URL:** the catalog's `mcp_server_url`, or else `proxy.base_url` joined with `mcp_endpoint`. `overrides.mcp_server_url` replaces it.
-2. **Protected-resource metadata** (RFC 9728) for that URL. It must exist, its `resource` must cover the server URL, and it must name an authorization server.
+2. **Protected-resource metadata** (RFC 9728) for that URL: where an unauthenticated `initialize` POST's 401 names it (`WWW-Authenticate: Bearer resource_metadata="…"`, through the guarded fetch like every other URL), else at the well-known URLs. It must exist, its `resource` must cover the server URL, and it must name an authorization server.
 3. **Authorization-server metadata** (RFC 8414, or OpenID discovery). Its `issuer` must match the URL it was found at, it must list PKCE `S256` and the `code` response type, and every endpoint must pass the host rules below.
 4. **The client,** per connection and issuer:
    - a client ID metadata document, when the connection sets `clientMetadataUrl` and the server says it takes them;
