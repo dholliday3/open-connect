@@ -16,6 +16,7 @@ import { alice, key } from "./helpers.js";
 const READONLY = "https://www.googleapis.com/auth/drive.readonly";
 const FILE = "https://www.googleapis.com/auth/drive.file";
 const root: Principal = { type: "user", id: "root" };
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 
 let fake: FakeProvider | undefined;
 afterEach(async () => {
@@ -40,11 +41,11 @@ async function setup(
   const storage = memoryStorage();
   const clock = { now: Date.now() };
   const errors: Error[] = [];
-  const overrides = {
-    authorization_url: `${fake.url}/authorize`,
-    token_url: `${fake.url}/token`,
-    revoke_url: `${fake.url}/revoke`,
-  };
+  const overrides = { authorization_url: `${fake.url}/authorize`, revoke_url: `${fake.url}/revoke` };
+  // identity needs Google's real token URL, so the fake answers it through the injected fetch.
+  const tokenUrl = `${fake.url}/token`;
+  const toFake: typeof fetch = (input, init) =>
+    fetch(String(input) === GOOGLE_TOKEN_URL ? tokenUrl : input, init);
   const connect = openConnect({
     storage,
     encryptionKeys: { current: "k1", keys: { k1: key() } },
@@ -66,6 +67,7 @@ async function setup(
     grants: { drive: ["user:alice"], "open-connect:admin": ["user:root"] },
     now: () => new Date(clock.now),
     onError: (error) => errors.push(error),
+    fetch: toFake,
     ...extra,
   });
   return { connect, storage, clock, errors };
@@ -156,6 +158,78 @@ describe("identity and exactScopes refused where they can't be enforced", () => 
         openConnect({ ...base, connections: { k: { provider: "sybill", exactScopes: true } } }),
       ),
     ).toMatch(/OAuth and MCP providers only/);
+  });
+
+  it("refuses identity unless the token comes from Google's own token endpoint", () => {
+    expect(
+      configError(() =>
+        openConnect({
+          ...base,
+          connections: {
+            d: {
+              provider: "google-drive",
+              clientId: "x",
+              overrides: { token_url: "https://token.example.com/token" },
+              identity: { emailDomains: ["example.com"] },
+            },
+          },
+        }),
+      ),
+    ).toMatch(/oauth2\.googleapis\.com\/token/);
+  });
+
+  it("refuses matchEmail on a shared credential, in code and on a connector", async () => {
+    const emailOf = async () => "alice@example.com";
+    expect(
+      configError(() =>
+        openConnect({
+          ...base,
+          emailOf,
+          connections: { d: { provider: "google-drive", clientId: "x", identity: { matchEmail: true } } },
+          tools: { "d.read": { connection: "d", scopes: [READONLY], token: "app", capability: "drive" } },
+        }),
+      ),
+    ).toMatch(/matchEmail/);
+    const s = await setup({}, { emailOf });
+    const refused = await s.connect.admin
+      .saveConnector(
+        {
+          slug: "c",
+          name: "C",
+          protocol: "openapi",
+          specUrl: "https://api.example.com/openapi.json",
+          provider: "google-drive",
+          clientId: "x",
+          authMode: "app",
+          identity: { matchEmail: true },
+        },
+        root,
+      )
+      .then(
+        () => undefined,
+        (error: OpenConnectError) => error,
+      );
+    expect(refused?.code).toBe("bad_request");
+    expect(refused?.message).toMatch(/matchEmail/);
+  });
+
+  it("refuses exactScopes on an MCP connector with no scopes to compare against", async () => {
+    const s = await setup();
+    const mcp = (scopes: string[]) =>
+      s.connect.admin.saveConnector(
+        {
+          slug: "m",
+          name: "M",
+          protocol: "mcp",
+          url: "https://mcp.example.com/mcp",
+          authMode: "user",
+          scopes,
+          exactScopes: true,
+        },
+        root,
+      );
+    await expect(mcp([])).rejects.toMatchObject({ code: "bad_request", message: /exactScopes/ });
+    await expect(mcp(["read"])).resolves.toBeDefined();
   });
 
   it("refuses identity on a connector whose provider has no identity source, at save", async () => {

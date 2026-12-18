@@ -39,6 +39,7 @@ import {
   GOOGLE_ACCOUNT_KEY,
   GOOGLE_EMAIL_SCOPE,
   GOOGLE_OPENID_SCOPE,
+  GOOGLE_TOKEN_URL,
   type GoogleClaims,
   googleAuthorizationParams,
   googleClaims,
@@ -256,6 +257,8 @@ function connectRuleProblem(
   def: Pick<ConnectionDefinition, "identity" | "exactScopes">,
   provider: ResolvedProvider | undefined,
   hasEmailOf: boolean,
+  /** The credential is shared (`bot` or `app` tokens), not one person's. */
+  shared: boolean,
 ): string | undefined {
   if (def.exactScopes !== undefined && typeof def.exactScopes !== "boolean") {
     return "exactScopes must be true or false.";
@@ -288,6 +291,12 @@ function connectRuleProblem(
   }
   if (provider === undefined || !isGoogleOAuth(provider)) {
     return "identity can be checked only on Google OAuth providers, whose ID token says the account's verified email and Workspace domain. open-connect has no identity source for this provider, so it won't pretend to check one.";
+  }
+  if (provider.token_url !== GOOGLE_TOKEN_URL) {
+    return `identity reads the ID token in the token response, trusted because it comes straight from Google's token endpoint (${GOOGLE_TOKEN_URL}) over TLS. This connection's token URL is another, so its ID token proves nothing.`;
+  }
+  if (rule.matchEmail === true && shared) {
+    return "identity.matchEmail compares the account with the email of the person connecting, but this credential is shared (bot or app tokens), so no one person's email applies. Use emailDomains or hostedDomains.";
   }
   if (rule.matchEmail === true && !hasEmailOf) {
     return "identity.matchEmail needs the emailOf option, which says each principal's email.";
@@ -343,7 +352,10 @@ export function createEngine(options: OpenConnectOptions) {
       } catch {
         provider = undefined;
       }
-      const problem = connectRuleProblem(def, provider, typeof options.emailOf === "function");
+      const shared = Object.values(options.tools ?? {}).some(
+        (tool) => tool.connection === name && tool.token !== "user",
+      );
+      const problem = connectRuleProblem(def, provider, typeof options.emailOf === "function", shared);
       if (problem) throw new OpenConnectError("config_error", `Connection "${name}": ${problem}`);
     }
   }
@@ -487,7 +499,17 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
-    const rules = connectRuleProblem(fields, provider, typeof options.emailOf === "function");
+    if (fields.exactScopes === true && fields.protocol === "mcp" && fields.scopes.length === 0) {
+      throw fail(
+        "exactScopes compares what is granted with the connector's scopes, and this MCP connector names none (connect would ask for whatever the server lists). Set scopes, or leave exactScopes out.",
+      );
+    }
+    const rules = connectRuleProblem(
+      fields,
+      provider,
+      typeof options.emailOf === "function",
+      fields.authMode === "app",
+    );
     if (rules) throw fail(rules);
   }
 

@@ -3,6 +3,12 @@ import type { ResolvedProvider } from "../catalog.js";
 
 const GOOGLE_AUTHORIZE = "https://accounts.google.com/";
 
+/**
+ * Google's token endpoint, from its OpenID discovery document (accounts.google.com/.well-known/
+ * openid-configuration). An ID token is trusted unsigned only when it comes straight from here.
+ */
+export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
 /** A catalog provider that signs people in through Google's OAuth server (google, google-drive, google-calendar…). */
 export function isGoogleOAuth(provider: ResolvedProvider): boolean {
   if (provider.auth_mode !== "OAUTH2") return false;

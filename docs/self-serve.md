@@ -167,7 +167,11 @@ Every list is non-empty and lower case, and at least one rule must be set. Any e
 
 How it is checked: at the OAuth callback, after the code exchange and before anything is stored, open-connect reads `email`, `email_verified` and `hd` from the ID token in the token response, which it got straight from Google's token endpoint over TLS (OpenID Connect Core 3.1.3.7 lets a client skip the signature check then). When `identity` is set, connect asks for the `email` scope as well as `openid` (Google sends `email` and `email_verified` only with it); the consent screen shows it.
 
-**Only Google OAuth providers.** The pinned catalog names no userinfo endpoint for any provider and no OpenID sign-in for Slack or Microsoft, so open-connect has no identity source for anything else. Setting `identity` on another provider is refused (`config_error` at startup for code, `bad_request` at save for a connector) rather than silently skipped. So is `matchEmail` without `emailOf`.
+**Only Google OAuth providers.** The pinned catalog names no userinfo endpoint for any provider and no OpenID sign-in for Slack or Microsoft, so open-connect has no identity source for anything else. Setting `identity` on another provider is refused (`config_error` at startup for code, `bad_request` at save for a connector) rather than silently skipped. So are:
+
+- `identity` on a connection whose token URL isn't exactly Google's `https://oauth2.googleapis.com/token` (an `overrides.token_url`, or the two catalog Google entries that name another endpoint): the ID token is trusted only because it came straight from Google.
+- `matchEmail` without `emailOf`.
+- `matchEmail` on a shared credential: a connector with `authMode: "app"`, or a connection in code that a `bot` or `app` tool uses. No one person's email applies to it; use `emailDomains` or `hostedDomains`.
 
 On a mismatch, an unverified email, no ID token, or `emailOf` returning null: nothing is stored; the just-issued token is revoked where the catalog names a revoke URL (Google's entries don't, and open-connect doesn't add one: revoking a Google token can withdraw the whole grant other connections with the same client rely on); a `connect` event is audited as refused with code `identity_mismatch`; the person sees a plain failure page that says which rule failed but not the email. An `emailOf` that throws refuses with `unavailable`.
 
@@ -177,7 +181,7 @@ On a mismatch, an unverified email, no ID token, or `emailOf` returning null: no
 
 Google's catalog entries send `include_granted_scopes=true`, so a new token also carries every scope the person granted the same OAuth client before. Google: "the new access token will also cover any scopes to which the user previously granted the application access" and "the combined authorization includes all scopes that the user granted to the API project" (https://developers.google.com/identity/protocols/oauth2/web-server). That page doesn't say what a token carries when the parameter is left out.
 
-`exactScopes: true` (on a connector, or a connection in code) does two things:
+`exactScopes: true` (on a connector, or a connection in code) does two things. An MCP connector with it must name `scopes`: with none, connect asks for whatever the server lists, so there is nothing of the admin's to compare with, and the save is refused.
 
 - **Leaves `include_granted_scopes` out** of Google's authorization URL.
 - **Checks what was granted.** At the callback and at every refresh, the token response's `scope` (Google: "the scopes of access granted by the access_token"; the same page says apps must check which scopes were granted) must be a subset of what the connection asked for, plus `openid`, `email`, `profile` and the `userinfo.email` / `userinfo.profile` URLs that sign-in adds. Those two URLs are allowed on the assumption that they are aliases of `email` and `profile`; that is our reading, not something we confirmed in Google's docs. A response with no `scope` counts as the scopes asked for (RFC 6749 §5.1). At the callback an extra scope means nothing is stored, the token is revoked where the catalog names a revoke URL, and `connect` is audited refused with `unexpected_scopes`. At a refresh the credential is marked revoked, the refresh is audited refused with `unexpected_scopes`, and the call is refused with `reconsent_required` and a connect link.
