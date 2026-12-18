@@ -6,7 +6,7 @@ Each entry was written from the provider's own docs or discovery metadata, liste
 is missing. **PKCE** is on only where the provider documents it for a client that sends a secret.
 See [design.md](design.md#10-the-provider-catalogs).
 
-159 entries: 149 verified, 10 unverified; 14 with a revoke URL; 32 with an MCP server URL.
+160 entries: 150 verified, 10 unverified; 16 with a revoke URL; 32 with an MCP server URL.
 
 | Name | Provider | Auth | Verified | PKCE | Revoke | MCP | Note |
 |---|---|---|---|---|---|---|---|
@@ -30,7 +30,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `brex-api-key` | Brex (user token) | API_KEY | yes |  |  |  | Brex "currently only offers a production API server at https://api.brex.com"; there is no staging host. |
 | `buildkite` | Buildkite | API_KEY | yes |  |  |  | REST paths are under /v2. |
 | `calendly` | Calendly | OAUTH2 | no | yes |  |  | "Every OAuth app must use Proof Key for Code Exchange (PKCE) with the S256 method." Scopes are picked on the app. The API host is from the token reference's sample owner link (https://api.calendly.com/users/…), not stated in prose. No revoke endpoint on these pages. |
-| `canva` | Canva | OAUTH2 | yes | yes |  |  | Canva Connect requires PKCE. The API base is the token endpoint's /rest/v1 root. Revocation is a separate reference page not read here. API paths are under /rest/v1. |
+| `canva` | Canva | OAUTH2 | yes | yes | yes |  | Canva Connect requires PKCE. The API base is the token endpoint's /rest/v1 root. API paths are under /rest/v1. The revoke page lists token, not token_type_hint, which open-connect also sends (RFC 7009 §2.1 lets a server ignore it). |
 | `canva-mcp` | Canva MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `circleci` | CircleCI | API_KEY | yes |  |  |  | CircleCI Server: override proxy.base_url with your host. API paths are under /api/v2. |
 | `clickhouse` | ClickHouse Cloud | BASIC | yes |  |  |  | Cloud control-plane API; its endpoints are under /v1. Key ID and key secret go as HTTP Basic. |
@@ -122,7 +122,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `outlook` | Outlook | OAUTH2 | yes | yes |  |  | No revoke_url: Microsoft documents no RFC 7009 endpoint; refresh tokens are revoked by the sign-in service or an admin (learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens). |
 | `outreach` | Outreach | OAUTH2 | yes | off |  |  | The page shows scopes joined with +, the URL encoding of a space. API paths are under /api/v2. No revoke endpoint on this page. |
 | `pagerduty` | PagerDuty | OAUTH2 | yes | yes |  |  | Scoped OAuth apps must use PKCE. No revoke endpoint (revocation is in the app registration UI). |
-| `pipedrive` | Pipedrive | OAUTH2 | yes | off |  |  | No revoke_url on the page read. The API base URL is the token response's api_domain plus /api (paths under /v1 or /v2), filled per credential. |
+| `pipedrive` | Pipedrive | OAUTH2 | yes | off | yes |  | Revoking the refresh token marks the app uninstalled for that user. The API base URL is the token response's api_domain plus /api (paths under /v1 or /v2), filled per credential. |
 | `posthog` | PostHog | API_KEY | yes |  |  |  | Personal API key. The phx_ prefix is from the secret-scanning list on the API overview page. us.i and eu.i are the public POST-only ingestion hosts (capture, flags), which take a project token, not a personal key. Self-hosted: override proxy.base_url. |
 | `posthog-mcp` | PostHog MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `postmark` | Postmark | API_KEY | yes |  |  |  | A server token; account-level endpoints take X-Postmark-Account-Token instead. |
@@ -155,6 +155,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `supabase-mcp` | Supabase MCP (access token) | API_KEY | yes |  |  | yes | For OAuth sign-in to the same server, use supabase-mcp-oauth. |
 | `supabase-mcp-oauth` | Supabase MCP (OAuth) | MCP_OAUTH2 | yes |  |  | yes | projectRef, when given, limits the server to that project with ?project_ref=, as on supabase-mcp. |
 | `sybill` | Sybill | API_KEY | yes |  |  |  |  |
+| `tableau` | Tableau (PAT) | TWO_STEP | yes |  |  |  | estimatedTimeToExpiration is the personal access token's (DAYS:HH:MM), not the session's, so the session is capped at Tableau Cloud's 120 minutes. A server whose wgserver.session.idle_limit is lower: set overrides.token_max_age_ms. Sign out (POST …/auth/signout) authenticates with X-Tableau-Auth, not an RFC 7009 body, so there is no revoke_url. |
 | `trello` | Trello | API_KEY | yes |  |  |  | API paths are under /1. |
 | `twilio` | Twilio | BASIC | yes |  |  |  | Paths are versioned, such as /2010-04-01/Accounts.json. |
 | `typeform` | Typeform | OAUTH2 | no | off |  |  | The offline scope returns a refresh token. EU accounts call api.eu.typeform.com or api.typeform.eu; the new EU data center authorizes at api.typeform.eu. The data-center page names no token host, so the token URL follows the authorization host unconfirmed. |

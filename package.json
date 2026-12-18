@@ -17,7 +17,8 @@
     "e2e": "pnpm build && pnpm --filter @open-connect/example-next build && pnpm --filter @open-connect/e2e test",
     "smoke": "vitest run --config testing/smoke/vitest.config.ts",
     "providers-doc": "pnpm build && node scripts/providers-doc.ts",
-    "tool-sources": "pnpm build && node scripts/tool-sources.ts"
+    "tool-sources": "pnpm build && node scripts/tool-sources.ts",
+    "pack:all": "pnpm build && node scripts/pack-all.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

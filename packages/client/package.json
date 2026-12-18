@@ -1,8 +1,19 @@
 {
   "name": "@open-connect/client",
   "version": "0.1.0",
+  "description": "HTTP client for the open-connect service: token(), listTools(), connectUrl() and connections, over the service's /v1 API.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dholliday3/open-connect.git",
+    "directory": "packages/client"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "source": "./src/index.ts",
@@ -14,6 +25,9 @@
     "dist",
     "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
     "@open-connect/core": "workspace:*"
   }

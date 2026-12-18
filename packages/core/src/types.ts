@@ -260,6 +260,13 @@ export interface TokenRequest {
    * request; `url` must be on the provider's API base URL. Ignored by every other connection.
    */
   request?: { method: string; url: string; form?: Record<string, string> };
+  /**
+   * The token the provider just turned down (HTTP 401) on a call. When it is still the one open-connect
+   * holds for this credential, and open-connect can make a new one (a refresh token, a credentialed
+   * login, client credentials, a GitHub App installation token), it makes one before answering.
+   * Otherwise it is ignored: a token handed out since, or one only a new connect can replace.
+   */
+  rejectedToken?: string;
 }
 
 export interface TokenResult {

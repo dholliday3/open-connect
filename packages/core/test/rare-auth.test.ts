@@ -3,6 +3,7 @@ import { type FakeRare, publicKeyOf, startFakeRare } from "@open-connect/fake-pr
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { credentialedProblem } from "../src/credentialed.js";
+import { REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { signJwt } from "../src/jwt.js";
 import { oauth1Header } from "../src/oauth1.js";
@@ -192,6 +193,75 @@ describe("TWO_STEP: refusals", () => {
     await expectNoLeak(m, LOGIN.password, fake.quirks.errorBodyEcho);
   });
 
+  it("marks the credential revoked on a login refused with 400, so a stale password isn't sent again", async () => {
+    const m = make({ zoom: twoStep() });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    fake.loginStatus = 400;
+    const dead = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(dead.code).toBe("reconsent_required");
+    expect(dead.message).not.toContain(fake.quirks.errorBodyEcho);
+    const logins = fake.calls.filter((call) => call === "POST /login").length;
+    const again = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(again.code).toBe("reconsent_required");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins);
+    await expectNoLeak(m, LOGIN.password, fake.quirks.errorBodyEcho);
+  });
+
+  it.each([
+    ["a 400 that says it's passing", 400, "temporarily_unavailable"],
+    ["a 429", 429, undefined],
+    ["a 502", 502, undefined],
+  ])("keeps the credential on %s", async (_name, status, code) => {
+    const m = make({ zoom: twoStep() });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    fake.loginStatus = status;
+    fake.loginErrorCode = code;
+    const refused = await refusalOf(
+      m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" }),
+    );
+    expect(refused.code).toBe("provider_error");
+    expect(refused.providerStatus).toBe(status);
+    expect((await m.storage.getCredential("zoom", alice))?.status).toBe("active");
+  });
+
+  it("refuses a call without its request before logging in (headers signed per request)", async () => {
+    const m = make({
+      avanan: twoStep({ proxy: { base_url: fake.url, headers: { "x-av-path": "${endpoint}" } } }),
+    });
+    await m.connect.engine.saveCredentials({ connection: "avanan", principal: alice, credentials: LOGIN });
+    m.clock.now += 2 * 3600_000;
+    const logins = fake.calls.filter((call) => call === "POST /login").length;
+    const refused = await refusalOf(
+      m.connect.token({ connection: "avanan", principal: alice, tool: "avanan.read" }),
+    );
+    expect(refused.code).toBe("not_granted");
+    expect(refused.message).toMatch(/request/);
+    const offBase = await refusalOf(
+      m.connect.token({
+        connection: "avanan",
+        principal: alice,
+        tool: "avanan.read",
+        request: { method: "GET", url: "https://elsewhere.example.com/api/x" },
+      }),
+    );
+    expect(offBase.code).toBe("not_granted");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins);
+    const signed = await m.connect.token({
+      connection: "avanan",
+      principal: alice,
+      tool: "avanan.read",
+      request: { method: "GET", url: `${fake.url}/api/events?since=1` },
+    });
+    expect(signed.headers["x-av-path"]).toBe("/api/events?since=1");
+    expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(logins + 1);
+  });
+
   it("checks a URL built from an answer or a typed value against the internal-address rules", async () => {
     // The follow-up step's URL comes from the first answer, which names 127.0.0.1.
     const stepped = make({
@@ -302,6 +372,91 @@ describe("TWO_STEP: tokens reach the provider", () => {
     await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
     await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
     expect(fake.calls.filter((call) => call === "POST /login")).toHaveLength(2);
+  });
+
+  it("doesn't use a Tableau session past the catalog's cap, though the answer names the PAT's 30 days", async () => {
+    const m = make({
+      tableau: {
+        provider: "tableau",
+        connectionConfig: { hostname: "tableau.example.com", version: "3.30" },
+        overrides: { token_url: `${fake.url}/tableau/signin`, proxy: { base_url: fake.url } },
+      },
+    });
+    await m.connect.engine.saveCredentials({
+      connection: "tableau",
+      principal: alice,
+      credentials: { pat: "ada", secret: "correct horse", contentUrl: "" },
+    });
+    const first = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(first.headers["x-tableau-auth"]).toBe(first.token);
+    expect((await api(`${first.baseUrl}/api/me`, first.headers)).body).toEqual({ via: "tableau" });
+    expect(first.expiresAt).toBe(m.clock.now + 120 * 60_000);
+    // Renewed at half its life, as every expiring token is (design.md §4).
+    m.clock.now += 50 * 60_000;
+    const again = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(again.token).toBe(first.token);
+    m.clock.now += 20 * 60_000;
+    const later = await m.connect.token({ connection: "tableau", principal: alice, tool: "tableau.read" });
+    expect(later.token).not.toBe(first.token);
+    expect(fake.calls.filter((call) => call === "POST /tableau/signin")).toHaveLength(2);
+    await expectNoLeak(m, "correct horse", first.token, later.token);
+  });
+
+  it("caps a login token's age with overrides.token_max_age_ms", async () => {
+    const m = make({ zoom: twoStep({ token_max_age_ms: 10 * 60_000 }) });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    const first = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    m.clock.now += 11 * 60_000;
+    const later = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    expect(later.token).not.toBe(first.token);
+  });
+
+  it("logs in again when the caller reports the held token was turned down, and only then", async () => {
+    // No expiry in the answer, like veeva-vault, semble or jobdiva: only a 401 reported back renews it.
+    const m = make({
+      zoom: twoStep({ token_response: { token: "data.token" } }),
+    });
+    await m.connect.engine.saveCredentials({ connection: "zoom", principal: alice, credentials: LOGIN });
+    const first = await m.connect.token({ connection: "zoom", principal: alice, tool: "zoom.read" });
+    expect(first.expiresAt).toBeUndefined();
+    const logins = () => fake.calls.filter((call) => call === "POST /login").length;
+    // A token it doesn't hold (an older one, or made up) changes nothing.
+    const stale = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: "two-step_not-the-held-one",
+    });
+    expect(stale.token).toBe(first.token);
+    expect(logins()).toBe(1);
+    // A token made under a minute ago isn't stale: reporting it doesn't log in again.
+    const young = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(young.token).toBe(first.token);
+    expect(logins()).toBe(1);
+    m.clock.now += REJECTED_MIN_AGE_MS;
+    const renewed = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(renewed.token).not.toBe(first.token);
+    expect(logins()).toBe(2);
+    // Reporting the old one again (two callers racing) doesn't log in a third time.
+    const raced = await m.connect.token({
+      connection: "zoom",
+      principal: alice,
+      tool: "zoom.read",
+      rejectedToken: first.token,
+    });
+    expect(raced.token).toBe(renewed.token);
+    expect(logins()).toBe(2);
+    await expectNoLeak(m, LOGIN.password, first.token, renewed.token);
   });
 
   it("keeps a session cookie sealed and sends it as the catalog's cookie header (SAP Business One)", async () => {
@@ -605,6 +760,21 @@ describe("OAUTH1: three-legged sign-in, requests signed inside open-connect", ()
   it("needs the consumer secret", async () => {
     const m = make({ trello: { ...trello(), clientSecret: undefined } });
     await expect(begin(m)).rejects.toThrow(/clientSecret/);
+  });
+
+  it("refuses a request token whose answer doesn't confirm the callback (RFC 5849 §2.1), unless the entry says so", async () => {
+    fake.unconfirmedCallback = true;
+    const m = make({ trello: trello() });
+    const refused = await refusalOf(begin(m));
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(/oauth_callback_confirmed/);
+    const allowed = make({
+      trello: { ...trello(), overrides: { ...trello().overrides, oauth_callback_confirmed: false } },
+    });
+    const begun = await begin(allowed);
+    const callback = new URL(fake.approveOAuth1(begun.url));
+    await allowed.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+    expect((await allowed.storage.getCredential("trello", alice))?.status).toBe("active");
   });
 
   it("checks the state: another browser, a swapped token and a reused callback are refused", async () => {

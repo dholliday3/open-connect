@@ -1,8 +1,9 @@
 import { CLIENT_ID, CLIENT_SECRET, startFakeProvider } from "@open-connect/fake-provider";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keyring } from "../src/crypto.js";
-import { createEngine } from "../src/engine.js";
+import { createEngine, REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { PROVIDER_TIMEOUT_MS } from "../src/provider-http.js";
 import { memoryStorage } from "../src/storage.js";
 import { APP_PRINCIPAL } from "../src/types.js";
 import { alice, bob, fakeOverrides, type Harness, harness, key } from "./helpers.js";
@@ -99,6 +100,60 @@ describe("client credentials", () => {
   });
 });
 
+describe("a token the provider turned down", () => {
+  it("refreshes at most once a minute however often a caller reports the token it was just given", async () => {
+    h = await harness();
+    await h.connect();
+    h.clock.now += REJECTED_MIN_AGE_MS;
+    const first = await h.engine.access("linear", alice, undefined, {
+      rejected: (await h.engine.access("linear", alice)).token,
+    });
+    const before = h.fake.calls.refresh_token;
+    // A caller retrying a 401 in a loop: each reports the token it was just handed.
+    let held = first.token;
+    for (let i = 0; i < 5; i++) {
+      held = (await h.engine.access("linear", alice, undefined, { rejected: held })).token;
+      h.clock.now += 1000;
+    }
+    expect(held).toBe(first.token);
+    expect(h.fake.calls.refresh_token).toBe(before);
+    h.clock.now += REJECTED_MIN_AGE_MS;
+    expect((await h.engine.access("linear", alice, undefined, { rejected: held })).token).not.toBe(held);
+    expect(h.fake.calls.refresh_token).toBe(before + 1);
+  });
+
+  it("refreshes when the caller reports the held token, and ignores any other", async () => {
+    h = await harness();
+    await h.connect();
+    h.clock.now += REJECTED_MIN_AGE_MS;
+    const first = await h.engine.access("linear", alice);
+    const before = h.fake.calls.refresh_token;
+    expect((await h.engine.access("linear", alice, undefined, { rejected: "some-other-token" })).token).toBe(
+      first.token,
+    );
+    expect(h.fake.calls.refresh_token).toBe(before);
+    const renewed = await h.engine.access("linear", alice, undefined, { rejected: first.token });
+    expect(renewed.token).not.toBe(first.token);
+    expect(h.fake.calls.refresh_token).toBe(before + 1);
+  });
+
+  it("can't renew an API key: hands back the same one", async () => {
+    const e = createEngine({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: key() } },
+      baseUrl: "https://app.example.com/connect",
+      connections: { posthog: { provider: "posthog", connectionConfig: { subdomain: "us" } } },
+    });
+    await e.saveCredentials({
+      connection: "posthog",
+      principal: alice,
+      credentials: { apiKey: "phx_abc123" },
+    });
+    const result = await e.access("posthog", alice, undefined, { rejected: "phx_abc123" });
+    expect(result.token).toBe("phx_abc123");
+  });
+});
+
 describe("disconnect", () => {
   it("revokes at the provider, then deletes the credential", async () => {
     h = await harness();
@@ -146,6 +201,49 @@ describe("disconnect with the catalog's own revoke URL", () => {
 });
 
 describe("credential locks", () => {
+  it("gives up on a refresh the provider never answers, as provider_error, and frees the lock", async () => {
+    h = await harness();
+    await h.connect();
+    // The provider timeout, shortened for the test: the code asks for PROVIDER_TIMEOUT_MS.
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const asked: number[] = [];
+    const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      asked.push(ms);
+      return timeout(ms === PROVIDER_TIMEOUT_MS ? 30 : ms);
+    });
+    let hang = true;
+    const engine = createEngine({
+      ...h.engine.options,
+      fetch: (url, init) => {
+        if (!hang || !String(init?.body).includes("grant_type=refresh_token")) return fetch(url, init);
+        // Never answers; ends only when open-connect's own signal aborts.
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      },
+    });
+    try {
+      const { expiresAt } = await engine.access("linear", alice);
+      h.clock.now = expiresAt! + 1;
+      const refused = (await engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+      expect(refused).toBeInstanceOf(Refusal);
+      expect(refused.code).toBe("provider_error");
+      expect(asked).toContain(PROVIDER_TIMEOUT_MS);
+      const row = (await h.storage.getCredential("linear", alice))!;
+      expect(row.status).toBe("active");
+      const secret = engine.openSecret(row);
+      const seen = JSON.stringify([refused.message, refused.toJSON(), await h.storage.listAudit()]);
+      for (const value of [secret.accessToken, secret.refreshToken, h.fake.quirks.clientSecret])
+        expect(seen).not.toContain(value);
+      // The lock was released: the next call refreshes at once.
+      hang = false;
+      const renewed = await engine.access("linear", alice);
+      expect(renewed.token).not.toBe(secret.accessToken);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("doesn't let a refresh in flight bring back a disconnected credential", async () => {
     h = await harness();
     await h.connect();

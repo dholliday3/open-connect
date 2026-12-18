@@ -1,8 +1,19 @@
 {
   "name": "@open-connect/core",
   "version": "0.1.0",
+  "description": "Per-user and per-agent OAuth and API-key credentials for AI agent tools: connect, store sealed, refresh and hand out narrowed tokens.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dholliday3/open-connect.git",
+    "directory": "packages/core"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "source": "./src/index.ts",
@@ -14,6 +25,9 @@
     "dist",
     "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@nangohq/providers": "0.72.10",

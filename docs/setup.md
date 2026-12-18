@@ -15,11 +15,20 @@ git clone https://github.com/dholliday3/open-connect && cd open-connect
 pnpm install && pnpm build
 ```
 
-Then pack the ones you need into your app (`pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`):
+Then pack all five into `dist-pack/` (gitignored) and copy the ones you need into your app. `pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`:
 
 ```sh
-for p in core postgres; do (cd packages/$p && pnpm pack --pack-destination /path/to/your-app/vendor); done
+pnpm pack:all            # builds, then writes dist-pack/open-connect-{core,client,postgres,server,eve}-0.1.0.tgz
+cp dist-pack/*.tgz /path/to/your-app/vendor/
 ```
+
+With npm, install the tarballs you need in one command, so npm finds `@open-connect/core` 0.1.0 (which the others depend on) among them rather than on the registry:
+
+```sh
+npm install ./vendor/open-connect-core-0.1.0.tgz ./vendor/open-connect-postgres-0.1.0.tgz pg
+```
+
+With pnpm, point the dependencies and an override at the tarballs:
 
 ```jsonc
 // your app's package.json
@@ -32,7 +41,16 @@ for p in core postgres; do (cd packages/$p && pnpm pack --pack-destination /path
 "pnpm": { "overrides": { "@open-connect/core": "file:vendor/open-connect-core-0.1.0.tgz" } }
 ```
 
-Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it pack `postgres` too and add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `pnpm add @open-connect/core @open-connect/postgres pg`.
+Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it install `postgres` too (with pnpm, add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`). `eve` has `eve` as a peer dependency, and eve itself needs Node 24. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `npm install @open-connect/core @open-connect/postgres pg`.
+
+The five tarballs were checked by installing them with npm into an empty project and importing each package (an API-key token from `core`, an `unavailable` refusal from `client`, migrations into a throwaway schema with `postgres`, a caller token from `server`, the principal mapping from `eve`), and running both CLIs' `--help`.
+
+**Publishing** (the maintainer does this; nothing in the repository publishes). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
+
+1. Set the same `version` in all five `packages/*/package.json` (they depend on each other at exactly that version once packed).
+2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`).
+3. `npm login` to an account that can publish to the `@open-connect` scope, then publish in dependency order, `core` first: `for p in core postgres client eve server; do pnpm --filter @open-connect/$p publish --access public; done`. `pnpm publish` rewrites `workspace:*` as `pnpm pack` does.
+4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
 Node 22.18 or later (the workspace's `engines`); CI runs Node 24.
 
@@ -311,6 +329,7 @@ It returns `{ token, headers, expiresAt?, baseUrl?, metadata? }`:
 - `baseUrl` is the provider's API base with this connection's host filled in (self-hosted PostHog, Metabase).
 - `metadata` holds only allowlisted keys, today HubSpot's `portalId`.
 - GitHub App tools take `repositories` (required unless the tool sets `allRepositories: true`) and, optionally, narrower `permissions`.
+- If the provider answers a call with 401, pass the token back once as `rejectedToken` on the next `token()` call: when it is still the token open-connect holds and it can make another (a refresh token, a login, client credentials, a GitHub App installation token), it makes one first. Otherwise, or when that token was made less than a minute ago, it is ignored. Retry the provider call once with what comes back, not in a loop.
 
 Every call writes an audit event, allowed or refused: `connect.audit.list({ limit: 50 })`. `connect.listTools(principal)` returns the tools that would pass both checks now, without calling any provider, so you can show a model only those.
 
@@ -358,11 +377,11 @@ open-connect discovers the server's authorization server, registers a client (or
 await connect.github.linkInstallation({ connection: "github", principal: APP_PRINCIPAL, installation: { org: "acme" } });
 ```
 
-`installation` also takes `{ user }` or `{ installationId }`. Each `token()` then mints an installation token narrowed to the tool's permissions and the `repositories` the request names (at most 500).
+`installation` also takes `{ user }` or `{ installationId }`. Each `token()` then gets an installation token narrowed to the tool's permissions and the `repositories` the request names (at most 500), reused from memory for the same narrowing until half its hour is gone.
 
 **Google service account.** `{ provider: "google-service-account", privateKey, connectionConfig: { serviceAccountEmailAddress, delegatedAccessEmailAddress? }, impersonate }`. `user` tools act as the email `impersonate` returns for the principal; `app` and `bot` tools act as `delegatedAccessEmailAddress`, or as the service account. Nothing to connect.
 
-**Snowflake.** `{ provider: "snowflake-jwt", privateKey, connectionConfig: { subdomain, accountIdentifier, userName } }`, with tools on `token: "app"` or `"bot"` and no scopes. An account identifier with a period is refused: write `MYORG-MYACCOUNT`, or the locator alone.
+**Snowflake.** `{ provider: "snowflake-jwt", privateKey, connectionConfig: { subdomain, accountIdentifier, userName } }`, with tools on `token: "app"` or `"bot"` and no scopes. `accountIdentifier` and `subdomain` take the org-account form (`MYORG-MYACCOUNT`) or a legacy locator with the region and cloud Snowflake lists for it (`xy12345.us-east-2.aws`, `xy12345.us-east-1`); the JWT uses the locator without its region. `accountIdentifier` also takes SQL's `MYORG.MYACCOUNT`, sent as `MYORG-MYACCOUNT`.
 
 **API keys and basic auth** (PostHog, Metabase, ClickHouse, GrowthBook, Sybill). The connect link shows a form built from the catalog's fields. A `user` tool uses each person's own key; an `app` or `bot` tool uses the one connected for `app:app`. Tools on these connections declare no scopes. Self-hosted hosts go in `connectionConfig` or `overrides.proxy.base_url`; see design.md §5.
 
@@ -518,7 +537,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 - That a partial grant reports only the ticked scopes.
 - Service account: the JWT bearer grant, domain-wide delegation for `impersonate`, and Google's `unauthorized_client` for a scope an admin hasn't delegated.
 
-**Snowflake** (design.md §5): the SQL API accepting the JWT (`iss` with the key fingerprint, uppercase account and user) with `X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`.
+**Snowflake** (design.md §5): the SQL API accepting the JWT (`iss` with the key fingerprint, uppercase account and user) with `X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`, for an org-account identifier and for a legacy locator with its region and cloud (the JWT then carries the locator alone).
 
 **HubSpot** (design.md §5): `hub_id` in the token response, the introspection fallback at `POST {token_url}/introspect` (the catalog's token URL is `https://api.hubapi.com/oauth/2026-09/token`), and the `scopes` array.
 
@@ -530,7 +549,11 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 
 **Client credentials** (`OAUTH2_CC` entries): the `client_credentials` grant, with the union of the connection's tools' scopes as `scope`, stored as one credential under `app:app` and fetched again when it expires. Tested only against the fake provider with a catalog entry switched to `OAUTH2_CC`, never a real `OAUTH2_CC` entry.
 
-**Revocation at the provider**: never happens by default. `revoke()` and `DELETE /v1/connections/:connection` only delete the stored credential, unless the connection sets `overrides: { revoke_url }` ([step 8](#8-connect-a-person)). That path is tested against the fake provider's RFC 7009 endpoint only.
+**Revocation at the provider**: `revoke()` and `DELETE /v1/connections/:connection` revoke the token first only where the provider has a `revoke_url`: 16 entries of open-connect's own catalog set one (Asana, Box, Canva, Close, Discord, GitLab, HubSpot, Klaviyo, Linear, Monday, Notion, Pipedrive, Ramp, Salesforce and its sandbox, Zoom; [providers.md](providers.md)), each from the provider's docs, and any other connection only with `overrides: { revoke_url }` ([step 8](#8-connect-a-person)). That path is tested against the fake provider's RFC 7009 endpoint only, never a real one.
+
+**Tableau** (`tableau`): the PAT sign-in, `X-Tableau-Auth`, and that a session token renewed every hour (half the 120-minute cap) is never signed out under it. A Tableau Server with a shorter `wgserver.session.idle_limit` needs `overrides: { token_max_age_ms }`.
+
+**Credential logins that fail**: that a provider's refused login really answers 400, 401 or 403 (open-connect then stops logging in and asks for a reconnect), and which providers answer a temporary failure with one of those statuses without a temporary OAuth error code.
 
 **Private keys** (GitHub App, Snowflake, Google service account): read with Node's `createPrivateKey` and no passphrase, so the PEM must be unencrypted. An encrypted key (`BEGIN ENCRYPTED PRIVATE KEY`, which Snowflake's key-pair guide can produce) is a `config_error`: at startup for Snowflake and Google, and on first use for a GitHub App (`github.linkInstallation()` throws it, `token()` refuses `unavailable`). Decrypt it first, for example `openssl pkey -in rsa_key.p8 -out rsa_key.pem`. All three may carry literal `\n` in place of line breaks, as when pasted into an env var. Not checked against a key downloaded from GitHub, Snowflake or Google.
 

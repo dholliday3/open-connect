@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { type FakeGitHub, GITHUB_APP_ID, startFakeGitHub } from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
@@ -336,7 +337,7 @@ describe("GitHub App tokens", () => {
       repositories: ["web"],
     });
     expect(fake!.tokens.get(narrower.token)?.permissions).toEqual({ issues: "read", metadata: "read" });
-    // Not cached: every call asks GitHub for a token of its own.
+    // Another narrowing is another token.
     expect(fake!.calls.accessTokens).toBe(2);
   });
 
@@ -396,5 +397,72 @@ describe("GitHub App tokens", () => {
     expect(row).toMatchObject({ status: "active", metadata: { installation_id: "3003" } });
     const ok = await ask();
     expect(fake!.tokens.get(ok.token)?.installationId).toBe(3003);
+  });
+});
+
+describe("GitHub App token cache", () => {
+  const ask = (s: Setup, extra: Partial<TokenRequest> = {}) =>
+    s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"], ...extra });
+
+  it("doesn't serve a cached token once the link is revoked, gone or moved to another installation", async () => {
+    const s = await linked();
+    const first = await ask(s);
+    const row = (await s.storage.getCredential("github", APP_PRINCIPAL))!;
+    await s.storage.saveCredential({ ...row, status: "revoked" });
+    expect((await refusal(ask(s))).code).toBe("reconsent_required");
+    await s.storage.deleteCredential("github", APP_PRINCIPAL);
+    expect((await refusal(ask(s))).code).toBe("not_connected");
+    await s.oc.github.linkInstallation({
+      connection: "github",
+      principal: APP_PRINCIPAL,
+      installation: { installationId: 3003 },
+    });
+    const moved = await ask(s);
+    expect(moved.token).not.toBe(first.token);
+    expect(fake!.tokens.get(moved.token)?.installationId).toBe(3003);
+  });
+
+  it("drops a token the caller reports turned down, and asks GitHub again (a 404 then still revokes)", async () => {
+    const s = await linked();
+    const first = await ask(s);
+    const other = await ask(s, { rejectedToken: "ghs_not-the-cached-one" });
+    expect(other.token).toBe(first.token);
+    expect(fake!.calls.accessTokens).toBe(1);
+    // Under a minute old, it isn't stale: a caller retrying a 401 in a loop doesn't mint token after token.
+    for (let i = 0; i < 3; i++)
+      expect((await ask(s, { rejectedToken: first.token })).token).toBe(first.token);
+    expect(fake!.calls.accessTokens).toBe(1);
+    s.clock.now += REJECTED_MIN_AGE_MS;
+    const renewed = await ask(s, { rejectedToken: first.token });
+    expect(renewed.token).not.toBe(first.token);
+    expect(fake!.calls.accessTokens).toBe(2);
+    s.clock.now += REJECTED_MIN_AGE_MS;
+    fake!.installations.delete(1001);
+    expect((await refusal(ask(s, { rejectedToken: renewed.token }))).code).toBe("reconsent_required");
+  });
+
+  it("reuses a token for the same installation, permissions and repositories until half its hour is gone", async () => {
+    const s = await linked();
+    const [a, b] = await Promise.all([ask(s), ask(s)]);
+    expect(b.token).toBe(a.token);
+    expect(fake!.calls.accessTokens).toBe(1);
+    // Repository names compare without case, in any order.
+    const same = await s.token({ principal: alice, tool: "gh.issues.write", repositories: ["api", "WEB"] });
+    const again = await s.token({
+      principal: alice,
+      tool: "gh.issues.write",
+      repositories: ["acme/web", "api"],
+    });
+    expect(again.token).toBe(same.token);
+    expect(same.token).not.toBe(a.token);
+    const narrower = await ask(s, { permissions: { issues: "read" } });
+    expect(narrower.token).not.toBe(a.token);
+    expect(fake!.calls.accessTokens).toBe(3);
+    s.clock.now += 29 * 60_000;
+    expect((await ask(s)).token).toBe(a.token);
+    s.clock.now += 2 * 60_000;
+    const later = await ask(s);
+    expect(later.token).not.toBe(a.token);
+    expect(fake!.tokens.get(later.token)?.repositories).toEqual(["web"]);
   });
 });

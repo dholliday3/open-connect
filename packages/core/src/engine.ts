@@ -146,10 +146,20 @@ const LONE_SURROGATE = /\p{Cs}/u;
 // RFC 6749 §4.1.2 recommends an authorization code live at most 10 minutes; the state and the link that starts it live as long.
 export const FLOW_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * Our choice (design.md §4): a token made less than a minute ago that a caller reports turned down
+ * isn't stale, so another login wouldn't help; it's handed back as is. A caller retrying a 401 in a
+ * loop then costs at most one login, refresh or mint a minute per credential.
+ */
+export const REJECTED_MIN_AGE_MS = 60_000;
+
 // RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
+// Error codes that say a refused request may work later: RFC 6749 §4.1.2.1 (server_error,
+// temporarily_unavailable) and RFC 8628 §3.5 (slow_down).
+const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "slow_down"]);
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
@@ -1522,6 +1532,13 @@ export function createEngine(options: OpenConnectOptions) {
     if (!requestToken || requestSecret === undefined) {
       throw new Refusal("provider_error", `${provider.display_name} answered the request token without one.`);
     }
+    // RFC 5849 §2.1: the answer "MUST" carry oauth_callback_confirmed=true, so a provider that ignored our callback is caught here.
+    if (provider.oauth_callback_confirmed !== false && answer.oauth_callback_confirmed !== "true") {
+      throw new Refusal(
+        "provider_error",
+        `${provider.display_name} didn't confirm the callback with its request token (oauth_callback_confirmed). If the provider never sends it, set overrides.oauth_callback_confirmed to false.`,
+      );
+    }
     await storage.saveFlow({
       id: stateId,
       kind: "oauth_state",
@@ -2325,7 +2342,8 @@ export function createEngine(options: OpenConnectOptions) {
   /**
    * TWO_STEP, JWT, SIGNATURE, BILL: makes the token again from the stored fields, with the refresh
    * token where the catalog declares a refresh request. The provider turning the stored values down
-   * (401, 403, or invalid_grant/invalid_client) marks the credential revoked.
+   * (400, 401 or 403 without a passing error code, or invalid_grant/invalid_client) marks the
+   * credential revoked, so a stale password isn't sent again on every call.
    */
   async function rederive(
     connection: string,
@@ -2359,9 +2377,11 @@ export function createEngine(options: OpenConnectOptions) {
         throw error;
       }
       if (!(error instanceof ProviderCallError)) throw error;
+      // A 400 too: repeating a login the provider turned down can lock the account at providers that
+      // lock after failed logins, so only an answer that says it's passing is tried again.
       const dead =
-        error.status === 401 ||
-        error.status === 403 ||
+        ((error.status === 400 || error.status === 401 || error.status === 403) &&
+          !(error.errorCode !== undefined && TRANSIENT_ERRORS.has(error.errorCode))) ||
         (error.status < 500 &&
           error.errorCode !== undefined &&
           (REVOKED_REFRESH_ERRORS.has(error.errorCode) || error.errorCode === DEAD_CLIENT_ERROR));
@@ -2506,6 +2526,23 @@ export function createEngine(options: OpenConnectOptions) {
     return row.expiresAt - at <= buffer;
   }
 
+  /**
+   * Whether the caller reports this row's token as turned down by the provider, and open-connect can
+   * make another: a credentialed login or signature, client credentials, or a refresh token. A token
+   * saved less than REJECTED_MIN_AGE_MS ago isn't made again.
+   */
+  function turnedDown(provider: ResolvedProvider, row: CredentialRow, rejected: string | undefined): boolean {
+    if (rejected === undefined || rejected === "") return false;
+    if (now() - row.updatedAt < REJECTED_MIN_AGE_MS) return false;
+    const secret = openSecret(row);
+    if (secret.accessToken === undefined || !safeEqual(secret.accessToken, rejected)) return false;
+    return (
+      CREDENTIAL_MODES.has(provider.auth_mode) ||
+      provider.auth_mode === "OAUTH2_CC" ||
+      secret.refreshToken !== undefined
+    );
+  }
+
   function headersFor(
     provider: ResolvedProvider,
     secret: CredentialSecret,
@@ -2603,6 +2640,7 @@ export function createEngine(options: OpenConnectOptions) {
     provider: ResolvedProvider,
     request: unknown,
     baseUrl: string | undefined,
+    early = false,
   ): SignRequest {
     const refuse = (why: string) =>
       new Refusal(
@@ -2630,6 +2668,8 @@ export function createEngine(options: OpenConnectOptions) {
     ) {
       throw refuse("request.form must map names to text.");
     }
+    // Before a refresh, an API base learned per credential isn't known yet: the URL is checked after.
+    if (early && baseUrl === undefined) return { method: method.toUpperCase(), url: String(url) };
     if (!baseUrl) throw refuse("the provider has no API base URL to check the request against.");
     let target: URL;
     try {
@@ -3056,7 +3096,7 @@ export function createEngine(options: OpenConnectOptions) {
     connection: string,
     principal: Principal,
     beforeUse?: (row: CredentialRow) => void | Promise<void>,
-    { links = true, request }: { links?: boolean; request?: unknown } = {},
+    { links = true, request, rejected }: { links?: boolean; request?: unknown; rejected?: string } = {},
   ): Promise<AccessResult> {
     checkPrincipal(principal);
     const def = definition(connection);
@@ -3082,7 +3122,9 @@ export function createEngine(options: OpenConnectOptions) {
     if (row) await checkMcpServer(connection, owner, provider, row, links);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
-    if (!row || needsRefresh(provider, row, now())) {
+    // So does the signed request's: a call without one never spends a refresh or a login.
+    if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
+    if (!row || needsRefresh(provider, row, now()) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
         if (current?.status === "revoked") {
@@ -3106,7 +3148,9 @@ export function createEngine(options: OpenConnectOptions) {
         }
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
         if (beforeUse) await beforeUse(current);
-        if (!needsRefresh(provider, current, now())) return current;
+        // Checked again on the row as it is now: if another caller already replaced the token, it's used.
+        if (!needsRefresh(provider, current, now()) && !turnedDown(provider, current, rejected))
+          return current;
         return refresh(connection, owner, provider, current, links);
       });
     }

@@ -122,6 +122,11 @@ export interface ProviderSpec {
     refresh_token?: string;
   };
   token_expires_in_ms?: number;
+  /**
+   * TWO_STEP and BILL, open-connect's own field: the longest a token made by login is used, from
+   * the provider's docs, when its session ends sooner than the answer says (Tableau's idle timeout).
+   */
+  token_max_age_ms?: number;
   signature?: { protocol: string; hmac_secret_encoding?: "hex" | "utf8" };
   token?: JwtTemplate;
   proxy?: { base_url?: string; headers?: Record<string, string>; query?: Record<string, string> };
@@ -129,6 +134,11 @@ export interface ProviderSpec {
   request_url?: string;
   request_params?: Record<string, string>;
   signature_method?: string;
+  /**
+   * OAUTH1, open-connect's own field: false when the provider's request-token answer leaves out
+   * `oauth_callback_confirmed`, which RFC 5849 §2.1 requires. Unset, a request token without it is refused.
+   */
+  oauth_callback_confirmed?: boolean;
   /** TWO_STEP: the token request's parameters and headers when a refresh token is held. */
   refresh_token_params?: Record<string, unknown>;
   refresh_token_headers?: Record<string, string>;

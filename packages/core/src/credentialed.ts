@@ -754,6 +754,9 @@ function expiryOf(provider: ResolvedProvider, source: unknown, token: string, no
     const exp = jwtExpiry(token);
     if (exp !== undefined && (expiresAt === null || exp < expiresAt)) expiresAt = exp;
   }
+  const max = provider.token_max_age_ms;
+  if (typeof max === "number" && max > 0 && (expiresAt === null || expiresAt > now + max))
+    expiresAt = now + max;
   return expiresAt;
 }
 
