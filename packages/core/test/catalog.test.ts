@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { catalog } from "../src/index.js";
+import { parseTokenResponse } from "../src/provider-http.js";
 
 describe("catalog", () => {
   it("loads the first providers with the right auth mode and URLs", () => {
@@ -74,5 +75,14 @@ describe("catalog", () => {
     first.token_url = "https://changed.example";
     expect(catalog.get("notion").token_url).toBe("https://api.notion.com/v1/oauth/token");
     expect(() => catalog.get("constructor")).toThrow(/Unknown provider/);
+  });
+
+  it("reads the pinned Linear and Slack entries' token answers", () => {
+    const scopesOf = (provider: string, scope: unknown) =>
+      parseTokenResponse(catalog.get(provider), { access_token: "at", scope }, 0)?.scopes;
+    // linear.app/developers/oauth-2-0-authentication: commas in the authorize URL, "read write" in the answer, an array for apps before Dec 2023.
+    expect(scopesOf("linear", "read write")).toEqual(["read", "write"]);
+    expect(scopesOf("linear", ["read", "write"])).toEqual(["read", "write"]);
+    expect(scopesOf("slack", "chat:write,channels:read")).toEqual(["chat:write", "channels:read"]);
   });
 });

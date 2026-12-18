@@ -182,10 +182,19 @@ function expiryFrom(provider: ResolvedProvider, body: Record<string, unknown>, n
   return provider.token_expires_in_ms ? now + provider.token_expires_in_ms : null;
 }
 
+/**
+ * Reads a token answer's `scope`. RFC 6749 §3.3 makes it space-delimited, so split on whitespace first,
+ * then on the catalog separator, since some providers answer with theirs (Slack uses commas).
+ * Linear apps made before Dec 2023 get an array.
+ */
 export function splitScopes(value: unknown, separator: string | undefined): string[] | undefined {
-  if (typeof value !== "string") return undefined;
-  const parts = separator ? value.split(separator) : value.split(/[\s,]+/);
-  return parts.map((scope) => scope.trim()).filter((scope) => scope !== "");
+  const parts = Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+  if (typeof value !== "string" && !parts) return undefined;
+  return (parts ?? [value as string])
+    .flatMap((part) => part.split(/\s+/))
+    .flatMap((part) => (separator ? part.split(separator) : part.split(",")))
+    .map((scope) => scope.trim())
+    .filter((scope) => scope !== "");
 }
 
 /** Reads a token response with the catalog's token_response, alternate path and metadata fields. */

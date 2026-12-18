@@ -17,6 +17,10 @@ async function caller(token: string) {
 const quirks: [string, Partial<Quirks>][] = [
   ["defaults (space scopes, form body, client in body, PKCE)", {}],
   ["comma scope separator", { scopeSeparator: "," }],
+  [
+    "Linear: commas in the authorize URL, spaces in the answer",
+    { scopeSeparator: ",", responseScopeSeparator: " " },
+  ],
   ["JSON token body", { tokenBody: "json" }],
   ["basic auth on the token call", { clientAuth: "basic" }],
   ["alternate token path", { alternatePath: "authed_user" }],
