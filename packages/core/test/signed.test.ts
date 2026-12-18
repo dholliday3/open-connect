@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { type FakeProvider, snowflakeJwtProblem, startFakeProvider } from "@open-connect/fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { catalog } from "../src/catalog.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { openConnect } from "../src/open-connect.js";
 import { memoryStorage } from "../src/storage.js";
@@ -251,10 +252,14 @@ describe("Google service account with domain-wide delegation", () => {
 });
 
 describe("Snowflake key-pair JWT", () => {
-  const sfConnection = (privateKey: string, accountIdentifier = "myorg-myaccount"): ConnectionDefinition => ({
+  const sfConnection = (
+    privateKey: string,
+    accountIdentifier = "myorg-myaccount",
+    subdomain = "myorg-myaccount",
+  ): ConnectionDefinition => ({
     provider: "snowflake-jwt",
     privateKey,
-    connectionConfig: { subdomain: "myorg-myaccount", accountIdentifier, userName: "svc_agent" },
+    connectionConfig: { subdomain, accountIdentifier, userName: "svc_agent" },
   });
   const query: ToolDefinition = { connection: "snowflake", token: "app", capability: "sf:query" };
 
@@ -265,11 +270,58 @@ describe("Snowflake key-pair JWT", () => {
     ).toThrow(/use token "app" or "bot"/);
   });
 
-  it("refuses an account identifier with a period, which could be org.account or locator.region", () => {
+  it.each([
+    ["org.account", "myorg.myaccount"],
+    ["a region that needs its cloud segment", "xy12345.us-east-2"],
+    ["an unknown cloud", "xy12345.us-east-2.ibm"],
+    ["a locator with more segments", "xy12345.us-east-2.aws.extra"],
+  ])("refuses an account identifier with a period that isn't a locator with its region: %s", (_name, id) => {
     const { privateKey } = rsaPair();
-    expect(() =>
-      openConnect(options({ snowflake: sfConnection(privateKey, "xy12345.us-east-2") }, {})),
-    ).toThrow(/has a period/);
+    expect(() => openConnect(options({ snowflake: sfConnection(privateKey, id) }, {}))).toThrow(
+      /accountIdentifier/,
+    );
+  });
+
+  it.each([
+    ["a China region, which isn't on snowflakecomputing.com", "xy12345.cn-northwest-1.aws"],
+    ["another host", "evil.example.com/x"],
+    ["a locator followed by a host", "xy12345.us-east-2.aws.evil"],
+    ["a user part", "a@xy12345"],
+  ])("refuses an account host that isn't a Snowflake form: %s", (_name, subdomain) => {
+    for (const provider of ["snowflake-jwt", "snowflake"]) {
+      expect(() => catalog.get(provider, { connectionConfig: { subdomain } })).toThrow(
+        /connectionConfig\.subdomain doesn't match/,
+      );
+    }
+  });
+
+  it.each([
+    ["region and cloud", "xy12345.us-east-2.aws"],
+    ["a region that needs no cloud", "xy12345.us-east-1"],
+    ["a government region", "xy12345.fhplus.us-gov-west-1.aws"],
+    ["Azure", "xy12345.west-us-2.azure"],
+  ])("signs for a legacy account locator with %s: the locator alone, upper-cased", async (_name, locator) => {
+    const pair = rsaPair();
+    const connect = openConnect(
+      options(
+        { snowflake: sfConnection(pair.privateKey, locator.toUpperCase(), locator) },
+        { "snowflake.query": query },
+      ),
+    );
+    const result = await connect.token({
+      connection: "snowflake",
+      principal: alice,
+      tool: "snowflake.query",
+    });
+    expect(
+      snowflakeJwtProblem(result.token, {
+        account: "XY12345",
+        user: "SVC_AGENT",
+        publicKeyPem: pair.publicKey,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      }),
+    ).toBeNull();
+    expect(result.baseUrl).toBe(`https://${locator}.snowflakecomputing.com`);
   });
 
   it("refuses a key that isn't RSA", () => {

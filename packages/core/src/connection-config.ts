@@ -8,6 +8,7 @@ import {
 } from "./catalog.js";
 import { strings } from "./credentialed.js";
 import { hostOf } from "./net.js";
+import { SNOWFLAKE_ACCOUNT } from "./providers/snowflake.js";
 
 /**
  * Where a `${connectionConfig.key}` value lands in a catalog template. Each has its own rule, and a
@@ -84,11 +85,11 @@ const SIGNED_KEYS: Record<string, Record<string, { required: boolean; pattern: R
     delegatedAccessEmailAddress: { required: false, pattern: EMAIL, what: "an email address" },
   },
   "snowflake-jwt": {
-    // providers/snowflake.ts: the org-account form or a locator without its region; no period.
+    // providers/snowflake.ts: the org-account form, or a locator with its region and cloud segments.
     accountIdentifier: {
       required: true,
-      pattern: /^[A-Za-z0-9_-]+$/,
-      what: "an account identifier such as MYORG-MYACCOUNT (letters, digits, - and _)",
+      pattern: SNOWFLAKE_ACCOUNT,
+      what: "an account identifier such as MYORG-MYACCOUNT or the locator XY12345.US-EAST-2.AWS",
     },
     userName: { required: true, pattern: /^[\x21-\x7E]+$/, what: "a Snowflake user name with no spaces" },
   },

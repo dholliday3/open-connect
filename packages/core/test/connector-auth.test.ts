@@ -756,6 +756,43 @@ describe("signed connectors (TWO_STEP, JWT)", () => {
     );
     expect(period.message).toMatch(/accountIdentifier must be an account identifier/);
     expect(period.message).not.toContain("xy123");
+    const escape = await badRequest(
+      s.connect.admin.saveConnector(
+        connector({
+          ...base,
+          connectionConfig: { ...base.connectionConfig, subdomain: "xy12345.us-east-2.aws.evil" },
+        }),
+        root,
+      ),
+    );
+    expect(escape.message).toMatch(/subdomain/);
+  });
+
+  it("takes a Snowflake legacy locator with its region and cloud for the host and the JWT", async () => {
+    const pair = rsaPem();
+    const s = setup();
+    await s.connect.admin.saveConnector(
+      connector({
+        provider: "snowflake-jwt",
+        privateKey: pair.privateKey,
+        connectionConfig: {
+          subdomain: "xy12345.us-east-2.aws",
+          accountIdentifier: "xy12345.us-east-2.aws",
+          userName: "agent",
+        },
+      }),
+      root,
+    );
+    const token = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+    expect(
+      snowflakeJwtProblem(token.token, {
+        account: "XY12345",
+        user: "AGENT",
+        publicKeyPem: pair.publicKey,
+        nowSeconds: Math.floor(s.clock.now / 1000),
+      }),
+    ).toBeNull();
+    expect(token.baseUrl).toBe("https://xy12345.us-east-2.aws.snowflakecomputing.com");
   });
 });
 

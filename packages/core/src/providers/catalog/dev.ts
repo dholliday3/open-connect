@@ -1,3 +1,4 @@
+import { SNOWFLAKE_HOST_PATTERN } from "../snowflake.js";
 import type { OwnedCatalog } from "./types.js";
 
 /** Developer platforms, infrastructure and incident tools. */
@@ -117,8 +118,9 @@ export const DEV: OwnedCatalog = {
           type: "string",
           title: "Account host",
           description:
-            "The part of your account URL before .snowflakecomputing.com, such as myorg-myaccount.",
-          pattern: "^[A-Za-z0-9_-]+$",
+            "The part of your account URL before .snowflakecomputing.com: myorg-myaccount, or a locator with its region and cloud, such as xy12345.us-east-2.aws.",
+          pattern: SNOWFLAKE_HOST_PATTERN,
+          example: "xy12345.us-east-2.aws",
           optional: true,
         },
       },
@@ -126,6 +128,7 @@ export const DEV: OwnedCatalog = {
     source: [
       "https://docs.snowflake.com/en/user-guide/oauth-custom",
       "https://docs.snowflake.com/en/developer-guide/sql-api/authenticating",
+      "https://docs.snowflake.com/en/user-guide/admin-account-identifier",
     ],
     verified: true,
     note: "Snowflake OAuth for custom clients. The refresh_token scope asks for offline access. No revoke endpoint on these pages.",

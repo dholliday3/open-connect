@@ -1,3 +1,4 @@
+import { SNOWFLAKE_HOST_PATTERN } from "../snowflake.js";
 import type { OwnedCatalog } from "./types.js";
 
 /** Product analytics, data warehouses and feature flags. */
@@ -64,13 +65,15 @@ export const DATA: OwnedCatalog = {
           type: "string",
           title: "Account host",
           description:
-            "The part of your account URL before .snowflakecomputing.com, such as myorg-myaccount.",
-          pattern: "^[A-Za-z0-9_-]+$",
+            "The part of your account URL before .snowflakecomputing.com: myorg-myaccount, or a locator with its region and cloud, such as xy12345.us-east-2.aws.",
+          pattern: SNOWFLAKE_HOST_PATTERN,
+          example: "xy12345.us-east-2.aws",
         },
         accountIdentifier: {
           type: "string",
           title: "Account identifier",
-          description: "The org-account identifier, such as MYORG-MYACCOUNT.",
+          description:
+            "The org-account identifier, such as MYORG-MYACCOUNT, or the account locator with its region, such as XY12345.US-EAST-2.AWS.",
         },
         userName: { type: "string", title: "User", description: "The Snowflake user the key belongs to." },
       },
@@ -78,6 +81,7 @@ export const DATA: OwnedCatalog = {
     source: [
       "https://docs.snowflake.com/en/developer-guide/sql-api/authenticating",
       "https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests",
+      "https://docs.snowflake.com/en/user-guide/admin-account-identifier",
     ],
     verified: true,
     note: "open-connect signs the JWT in code (iss ACCOUNT.USER.SHA256:fingerprint, sub ACCOUNT.USER, at most one hour).",
