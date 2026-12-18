@@ -195,6 +195,28 @@ importers:
 
   testing/fake-provider: {}
 
+  testing/smoke:
+    dependencies:
+      '@hono/node-server':
+        specifier: 2.1.13
+        version: 2.1.13(hono@5.0.3)
+      '@open-connect/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@open-connect/postgres':
+        specifier: workspace:*
+        version: link:../../packages/postgres
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@open-connect/fake-provider':
+        specifier: workspace:*
+        version: link:../fake-provider
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+
   testing/storage-conformance:
     dependencies:
       '@open-connect/core':

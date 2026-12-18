@@ -14,7 +14,8 @@
     "format": "biome check --write .",
     "test": "vitest run",
     "check": "pnpm type-check && pnpm lint && pnpm test && pnpm build",
-    "e2e": "pnpm build && pnpm --filter @open-connect/example-next build && pnpm --filter @open-connect/e2e test"
+    "e2e": "pnpm build && pnpm --filter @open-connect/example-next build && pnpm --filter @open-connect/e2e test",
+    "smoke": "vitest run --config testing/smoke/vitest.config.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

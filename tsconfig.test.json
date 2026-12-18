@@ -7,6 +7,13 @@
     "declaration": false,
     "declarationMap": false
   },
-  "include": ["packages/*/test", "testing/*/src", "testing/*/test", "vitest.config.ts"],
+  "include": [
+    "packages/*/test",
+    "testing/*/src",
+    "testing/*/test",
+    "testing/smoke/suites",
+    "testing/smoke/vitest.config.ts",
+    "vitest.config.ts"
+  ],
   "exclude": ["packages/eve/test"]
 }

@@ -9,8 +9,10 @@ export { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "./mcp.ts
 
 /** The catalog quirks the fake provider can act out. */
 export interface Quirks {
-  /** How the provider joins scopes in `scope`. Default " ". */
+  /** How the provider joins scopes in the authorize URL's `scope`, and in token answers unless responseScopeSeparator is set. Default " ". */
   scopeSeparator: string;
+  /** How token answers join `scope`, when it differs from the authorize URL's, like Linear (commas in, spaces out). */
+  responseScopeSeparator?: string;
   /** How the token endpoint reads its body. Default "form". */
   tokenBody: "form" | "json";
   /** How the client authenticates at the token endpoint. Default "body". */
@@ -175,7 +177,9 @@ export async function startFakeProvider(
       access_token: access,
       token_type: "bearer",
       expires_in: q.expiresIn,
-      ...(q.omitScope || q.hubId !== undefined ? {} : { scope: scopes.join(q.scopeSeparator) }),
+      ...(q.omitScope || q.hubId !== undefined
+        ? {}
+        : { scope: scopes.join(q.responseScopeSeparator ?? q.scopeSeparator) }),
       ...(q.hubId !== undefined
         ? { scopes, ...(q.hubIdOnlyByIntrospection ? {} : { hub_id: q.hubId }) }
         : {}),
