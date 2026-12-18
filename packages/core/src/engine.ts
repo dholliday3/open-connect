@@ -50,7 +50,7 @@ import {
   slackScopeParam,
   slackToolScopes,
 } from "./slack-scopes.js";
-import type { AuditEvent, CredentialRow, FlowRow } from "./storage.js";
+import { type AuditEvent, type CredentialRow, DefinitionsMissingError, type FlowRow } from "./storage.js";
 import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
 import {
   APP_PRINCIPAL,
@@ -97,6 +97,9 @@ export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
 
 /** Our choice (OpenConnectOptions.maxUserConnectorsPerOwner): room for one person's services, not a flood. */
 export const DEFAULT_MAX_USER_CONNECTORS_PER_OWNER = 20;
+
+/** The revision the engine's copy holds while storage has no connector tables; no real revision is negative. */
+const NO_DEFINITIONS = -1;
 
 /** A stored connector as the engine sees it: in use, or ignored with the reason. */
 export interface LoadedConnector {
@@ -326,6 +329,8 @@ export function createEngine(options: OpenConnectOptions) {
   };
   let checkedAt = Number.NEGATIVE_INFINITY;
   let loading: Promise<void> | undefined;
+  // Reported once while the connector tables are missing, again if they go missing after a load.
+  let missingReported = false;
 
   function report(error: unknown): void {
     if (!(error instanceof Error)) return;
@@ -452,7 +457,19 @@ export function createEngine(options: OpenConnectOptions) {
     const run = (async () => {
       await previous?.catch(() => undefined);
       // The revision is read before the rows, so a write in between only causes one more reload.
-      const revision = await storage.definitionsRevision();
+      let revision: number;
+      try {
+        revision = await storage.definitionsRevision();
+      } catch (error) {
+        if (!(error instanceof DefinitionsMissingError)) throw error;
+        // No connector tables yet: no stored connectors, and the connections in code keep working.
+        if (!missingReported) report(error);
+        missingReported = true;
+        if (snapshot.revision !== NO_DEFINITIONS) snapshot = build(NO_DEFINITIONS, []);
+        checkedAt = now();
+        return;
+      }
+      missingReported = false;
       if (revision !== snapshot.revision) snapshot = build(revision, await storage.listDefinitions());
       checkedAt = now();
     })();

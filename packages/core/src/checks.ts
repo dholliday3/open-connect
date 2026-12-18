@@ -271,8 +271,10 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       action: "token",
       connection: String(request?.connection),
       tool: String(request?.tool),
-      // Only a well-formed name: anything else is refused, and the audit log keeps no free text.
-      ...(isToolName(request?.remoteTool) ? { remoteTool: request.remoteTool } : {}),
+      // Only a well-formed name for a connector, where it decides: the audit log keeps no free text.
+      ...(isToolName(request?.remoteTool) && !engine.isStatic(String(request?.connection))
+        ? { remoteTool: request.remoteTool }
+        : {}),
       ...(validPrincipal(request?.principal) ? { principal: request.principal } : {}),
       ...(typeof request?.caller === "string" ? { caller: request.caller } : {}),
     };

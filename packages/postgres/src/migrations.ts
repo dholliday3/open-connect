@@ -86,7 +86,7 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
   {
     version: 3,
     name: "connector_definitions",
-    // Self-serve connectors. Every write bumps the one revision row in the same statement, so a
+    // Self-serve connectors. Every write bumps the one revision row in the same transaction, so a
     // process sees a change by reading one integer (docs/self-serve.md).
     sql: `
       CREATE TABLE $schema.connector_definitions (

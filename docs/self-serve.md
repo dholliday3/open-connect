@@ -152,9 +152,9 @@ The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (
 
 ## Storage
 
-`Storage` gains `listDefinitions`, `getDefinition`, `saveDefinition(row, { expectedRevision? })`, `deleteDefinition`, `definitionsRevision` and `swapDefinitionSecret`. A custom `Storage` must implement them; `@open-connect/storage-conformance` tests them. In Postgres, `connector_definitions` holds the slug, the id, the connector as jsonb, the sealed client secret and its key id, and the times; `connector_revision` holds one row. Each write is one statement that also bumps the revision, so it is atomic behind a transaction-mode pooler, and the revision row's lock orders concurrent writes. `migrate` closes both tables like the others. `rotate-key` re-seals client secrets too.
+`Storage` gains `listDefinitions`, `getDefinition`, `saveDefinition(row, { expectedRevision?, expectedVersion?, ownerLimit? })` (returns `{ revision }` or `{ refused: "conflict" | "owner_limit" }`), `deleteDefinition(slug, { expectedVersion? })`, `definitionsRevision` and `swapDefinitionSecret`; a storage without the connector tables throws `DefinitionsMissingError` from them. A custom `Storage` must implement them; `@open-connect/storage-conformance` tests them. In Postgres, `connector_definitions` holds the slug, the id, the version, the connector as jsonb, the sealed client secret and its key id, and the times; `connector_revision` holds one row. Each write is one short transaction that first locks the revision row, so writes run one at a time and each check (revision, version, owner count) sees every write before it; a transaction-mode pooler keeps a transaction on one connection. `migrate` closes both tables like the others. `rotate-key` re-seals client secrets too.
 
-**Upgrading:** run `migrate` before starting the new version. Without migration 3 every entry point fails to read the revision, and `token()` refuses with `unavailable`.
+**Upgrading:** run `migrate` before starting the new version. Until migration 3 has run, the engine uses no stored connector and reports that once through `onError`; connections in code keep working, and the admin API refuses with `unavailable`. Once `migrate` runs, the next check finds the tables, with no restart. `rotate-key` fails until then.
 
 ## What isn't tested
 

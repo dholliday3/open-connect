@@ -148,6 +148,19 @@ export function checkSlug(slug: string): void {
 }
 
 /** The error for taking a credential lock inside another. Exported for storage adapters. */
+/**
+ * Storage has no self-serve connector tables: the migration that adds them hasn't run. The engine
+ * then serves no stored connectors and keeps the connections in code working.
+ */
+export class DefinitionsMissingError extends OpenConnectError {
+  constructor() {
+    super(
+      "config_error",
+      "The self-serve connector tables are missing, so no stored connector is used. Run migrate; connections in code keep working meanwhile.",
+    );
+  }
+}
+
 export function nestedLockError(): OpenConnectError {
   return new OpenConnectError(
     "config_error",

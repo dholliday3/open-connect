@@ -14,7 +14,7 @@ import {
 import { connectorAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import { checkSlug } from "./storage.js";
+import { checkSlug, DefinitionsMissingError } from "./storage.js";
 import { type Principal, principalKey } from "./types.js";
 
 type Checks = ReturnType<typeof createChecks>;
@@ -148,6 +148,13 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     return deleted;
   }
 
+  /** Admin calls before migrate has added the connector tables: unavailable, not a config error. */
+  function missingAsUnavailable(error: unknown): unknown {
+    return error instanceof DefinitionsMissingError
+      ? new Refusal("unavailable", "Connectors can't be stored or read until an operator runs migrate.")
+      : error;
+  }
+
   async function audited<T>(
     event: { action: string; connection: string; actor: Principal; caller?: string },
     run: () => Promise<T>,
@@ -159,7 +166,9 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       ...(event.caller !== undefined ? { caller: event.caller } : {}),
     };
     try {
-      const result = await run();
+      const result = await run().catch((error: unknown) => {
+        throw missingAsUnavailable(error);
+      });
       await engine.audit({ ...base, decision: "allowed" });
       return result;
     } catch (error) {
@@ -178,17 +187,25 @@ export function createSelfServe(engine: Engine, checks: Checks) {
 
   /** Every stored connector, with whether the engine uses it. Reads never include a client secret. */
   async function listConnectors(): Promise<{ revision: number; connectors: ConnectorInfo[] }> {
-    await engine.ensureDefinitions(true);
-    const revision = await storage.definitionsRevision();
-    const rows = await storage.listDefinitions();
-    return { revision, connectors: rows.map(infoOf) };
+    try {
+      await engine.ensureDefinitions(true);
+      const revision = await storage.definitionsRevision();
+      const rows = await storage.listDefinitions();
+      return { revision, connectors: rows.map(infoOf) };
+    } catch (error) {
+      throw missingAsUnavailable(error);
+    }
   }
 
   async function getConnector(slug: string): Promise<ConnectorInfo | null> {
     checkSlug(slug);
-    await engine.ensureDefinitions();
-    const row = await storage.getDefinition(slug);
-    return row ? infoOf(row) : null;
+    try {
+      await engine.ensureDefinitions();
+      const row = await storage.getDefinition(slug);
+      return row ? infoOf(row) : null;
+    } catch (error) {
+      throw missingAsUnavailable(error);
+    }
   }
 
   /**

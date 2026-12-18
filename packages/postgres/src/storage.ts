@@ -5,6 +5,7 @@ import {
   type ConnectorDefinition,
   type CredentialRow,
   checkSlug,
+  DefinitionsMissingError,
   type FlowKind,
   type FlowRow,
   nestedLockError,
@@ -45,6 +46,8 @@ export interface PostgresStorageOptions {
 const POLL_FIRST_MS = 25;
 const POLL_MAX_MS = 1_000;
 
+/** Postgres' SQLSTATE for a table that doesn't exist. */
+const UNDEFINED_TABLE = "42P01";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /*
@@ -207,12 +210,27 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     return (await pool.query(text, values)).rows as R[];
   }
 
+  /** A statement on the connector tables: a missing table means migration 3 hasn't run. */
+  async function onDefinitions<R>(run: () => Promise<R>): Promise<R> {
+    try {
+      return await run();
+    } catch (error) {
+      throw (error as { code?: unknown }).code === UNDEFINED_TABLE ? new DefinitionsMissingError() : error;
+    }
+  }
+
   /**
    * A connector write: one short transaction that first locks the revision row, so connector
    * writes run one at a time and each statement after the lock sees every write before it. fn
    * returns whether to commit; the result is what it found.
    */
   async function connectorWrite<R>(
+    fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
+  ): Promise<R> {
+    return onDefinitions(() => connectorTransaction(fn));
+  }
+
+  async function connectorTransaction<R>(
     fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
   ): Promise<R> {
     const client = await pool.connect();
@@ -511,10 +529,12 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     },
 
     async appendAudit(event) {
+      // remote_tool is named only when set, so audits work before migration 3 adds the column.
+      const remote = event.remoteTool !== undefined;
       await query(
         `INSERT INTO ${schema}.audit_events
-           (at, action, decision, connection, principal_type, principal_id, tool, code, caller, remote_tool)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+           (at, action, decision, connection, principal_type, principal_id, tool, code, caller${remote ? ", remote_tool" : ""})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9${remote ? ", $10" : ""})`,
         [
           time(event.at),
           event.action,
@@ -525,7 +545,7 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
           event.tool ?? null,
           event.code ?? null,
           event.caller ?? null,
-          event.remoteTool ?? null,
+          ...(remote ? [event.remoteTool] : []),
         ],
       );
     },
@@ -544,8 +564,9 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         caller: string | null;
         remote_tool: string | null;
       }>(
-        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller, remote_tool
-         FROM ${schema}.audit_events ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
+        `SELECT ${msText("at")} AS at, action, decision, connection, principal_type, principal_id, tool, code, caller,
+                to_jsonb(e) ->> 'remote_tool' AS remote_tool
+         FROM ${schema}.audit_events e ORDER BY at DESC, id DESC ${limited ? "LIMIT $1" : ""}`,
         limited ? [options.limit] : [],
       );
       return rows.map((r) => ({
@@ -614,16 +635,20 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     },
 
     async listDefinitions() {
-      const rows = await query<DefinitionRecord>(
-        `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions ORDER BY slug COLLATE "C"`,
+      const rows = await onDefinitions(() =>
+        query<DefinitionRecord>(
+          `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions ORDER BY slug COLLATE "C"`,
+        ),
       );
       return rows.map(toDefinition);
     },
 
     async getDefinition(slug) {
-      const [row] = await query<DefinitionRecord>(
-        `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions WHERE slug = $1`,
-        [slug],
+      const [row] = await onDefinitions(() =>
+        query<DefinitionRecord>(
+          `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions WHERE slug = $1`,
+          [slug],
+        ),
       );
       return row ? toDefinition(row) : null;
     },
@@ -694,8 +719,10 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
     },
 
     async definitionsRevision() {
-      const [row] = await query<{ revision: string }>(
-        `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row`,
+      const [row] = await onDefinitions(() =>
+        query<{ revision: string }>(
+          `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row`,
+        ),
       );
       if (!row)
         throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");

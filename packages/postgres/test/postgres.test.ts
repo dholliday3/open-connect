@@ -80,6 +80,7 @@ describe.skipIf(!url)("postgres", () => {
     p: pg.Pool,
     keys: OpenConnectOptions["encryptionKeys"],
     clock: { now: number },
+    extra: Partial<OpenConnectOptions> = {},
   ) {
     const provider = fake!;
     return openConnect({
@@ -106,6 +107,7 @@ describe.skipIf(!url)("postgres", () => {
       },
       grants: { read: ["user:alice"] },
       now: () => new Date(clock.now),
+      ...extra,
     });
   }
 
@@ -135,6 +137,62 @@ describe.skipIf(!url)("postgres", () => {
     expect(fake.calls.refresh_token).toBe(1);
     expect(b.token).toBe(a.token);
     expect(c.token).toBe(a.token);
+  });
+
+  it("keeps connections in code working before the connector migration has run, and refuses connector writes", async () => {
+    fake = await startFakeProvider();
+    const schema = await freshSchema();
+    const p = pool(2);
+    // The database as an older release left it: no migration 3.
+    await p.query(
+      `DROP TABLE "${schema}".connector_definitions, "${schema}".connector_revision;
+       ALTER TABLE "${schema}".audit_events DROP COLUMN remote_tool;
+       DELETE FROM "${schema}".schema_migrations WHERE version = 3`,
+    );
+    const errors: Error[] = [];
+    const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
+    const connect = await app(schema, p, { current: "k1", keys: { k1: key() } }, clock, {
+      grants: { read: ["user:alice"], "open-connect:admin": ["user:root"] },
+      onError: (error) => errors.push(error),
+      definitionsRefreshMs: 0,
+    });
+    await consent(connect);
+    const request = { connection: "linear", principal: alice, tool: "linear.search", remoteTool: "search" };
+    expect((await connect.token(request)).token).toBeDefined();
+    expect((await connect.token(request)).token).toBeDefined();
+    expect(await connect.listTools(alice)).toEqual(["linear.search"]);
+    expect(await connect.listAvailableConnectors(alice)).toEqual([]);
+    expect(await connect.connectorPolicy("notes")).toBeNull();
+    expect((await connect.audit.list({ limit: 1 }))[0]).toMatchObject({
+      action: "token",
+      decision: "allowed",
+    });
+    expect(errors.map((error) => error.message)).toEqual([expect.stringMatching(/run migrate/i)]);
+    const root: Principal = { type: "user", id: "root" };
+    const notes = {
+      slug: "notes",
+      name: "Notes",
+      protocol: "mcp",
+      url: "https://mcp.example.com/mcp",
+      authMode: "user",
+    };
+    for (const call of [
+      () => connect.admin.saveConnector(notes, root),
+      () => connect.admin.listConnectors(),
+      () => connect.admin.getConnector("notes"),
+      () => connect.admin.deleteConnector("notes", root),
+    ]) {
+      const error = await call().then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(Refusal);
+      expect(error).toMatchObject({ code: "unavailable" });
+    }
+    // Once migrated, connectors work, with no restart.
+    await migrate(pool(2), { schema });
+    await connect.admin.saveConnector(notes, root);
+    expect((await connect.admin.listConnectors()).connectors.map((c) => c.slug)).toEqual(["notes"]);
   });
 
   it("finishes with a one-connection pool, because a lock holds no connection while its work runs", async () => {

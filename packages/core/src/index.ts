@@ -45,7 +45,7 @@ export type {
   SaveDefinitionResult,
   Storage,
 } from "./storage.js";
-export { checkSlug, memoryStorage, nestedLockError } from "./storage.js";
+export { checkSlug, DefinitionsMissingError, memoryStorage, nestedLockError } from "./storage.js";
 export type {
   ConnectionDefinition,
   EncryptionKeys,
