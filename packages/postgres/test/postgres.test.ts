@@ -10,12 +10,37 @@ import { storageConformance } from "@open-connect/storage-conformance";
 import pg from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { main } from "../src/cli.js";
-import { migrate, postgresStorage } from "../src/index.js";
+import { MIGRATIONS, migrate, postgresStorage } from "../src/index.js";
 
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
 const alice: Principal = { type: "user", id: "alice" };
 const bob: Principal = { type: "user", id: "bob" };
 const key = () => randomBytes(32).toString("base64");
+const ALL = MIGRATIONS.map((m) => m.version);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const credential = (principal: Principal, ciphertext: string) => ({
+  id: `id-${ciphertext}`,
+  connection: "linear",
+  principal,
+  provider: "linear",
+  status: "active" as const,
+  scopes: [],
+  metadata: {},
+  secret: { ciphertext, keyId: "k1" },
+  expiresAt: null,
+  createdAt: 0,
+  updatedAt: 0,
+  refreshedAt: null,
+});
+
+/** A promise and the function that resolves it. */
+function gate(): { promise: Promise<void>; open: () => void } {
+  let open: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
 
 const pools: pg.Pool[] = [];
 function pool(max = 10): pg.Pool {
@@ -110,7 +135,7 @@ describe.skipIf(!url)("postgres", () => {
     expect(c.token).toBe(a.token);
   });
 
-  it("finishes with a one-connection pool, because locked work reuses the lock's connection", async () => {
+  it("finishes with a one-connection pool, because a lock holds no connection while its work runs", async () => {
     fake = await startFakeProvider({ expiresIn: 60 });
     const schema = await freshSchema();
     const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
@@ -123,7 +148,14 @@ describe.skipIf(!url)("postgres", () => {
     expect(fake.calls.refresh_token).toBe(1);
   });
 
-  const TABLES = ["credentials", "flows", "audit_events", "client_registrations", "schema_migrations"];
+  const TABLES = [
+    "credentials",
+    "flows",
+    "audit_events",
+    "client_registrations",
+    "credential_leases",
+    "schema_migrations",
+  ];
 
   /** Runs fn with a fresh login role that can connect and read the public schema, then drops it. */
   async function withReader(
@@ -194,7 +226,7 @@ describe.skipIf(!url)("postgres", () => {
       );
       await admin.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT USAGE ON SEQUENCES TO ${role}`);
 
-      expect(await migrate(pool(2), { schema })).toEqual([1]);
+      expect(await migrate(pool(2), { schema })).toEqual(ALL);
       await expectClosed(reader, schema);
       const usage = await admin.query<{ ok: boolean }>("SELECT has_schema_privilege($1, $2, 'USAGE') AS ok", [
         role,
@@ -227,7 +259,7 @@ describe.skipIf(!url)("postgres", () => {
       await admin.query(`GRANT CREATE ON DATABASE "${db}" TO ${role}`);
       const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
       try {
-        expect(await migrate(own, { schema })).toEqual([1]);
+        expect(await migrate(own, { schema })).toEqual(ALL);
         expect(await migrate(own, { schema })).toEqual([]);
       } finally {
         await own.end();
@@ -246,7 +278,7 @@ describe.skipIf(!url)("postgres", () => {
       await admin.query(`CREATE SCHEMA "${schema}" AUTHORIZATION ${role}`);
       const own = new pg.Pool({ connectionString: roleUrl, max: 2 });
       try {
-        expect(await migrate(own, { schema })).toEqual([1]);
+        expect(await migrate(own, { schema })).toEqual(ALL);
         expect(await migrate(own, { schema })).toEqual([]);
       } finally {
         await own.end();
@@ -309,56 +341,131 @@ describe.skipIf(!url)("postgres", () => {
     });
   });
 
-  it("doesn't leak a lock when taking it times out on the client", async () => {
+  let adminPool: pg.Pool | undefined;
+  const admin = () => {
+    adminPool ??= pool(1);
+    return adminPool;
+  };
+
+  /** Expires every lease in the schema now, as if its holder had stalled past its lease. */
+  async function expireLeases(schema: string) {
+    await admin().query(`UPDATE "${schema}".credential_leases SET lease_until = now() - interval '1 second'`);
+  }
+
+  it("refuses a credential write after its lease lapsed, and keeps the newer holder's write", async () => {
     const schema = await freshSchema();
-    const holder = pool(1);
-    const storage = postgresStorage(holder, { schema });
-    let release: () => void = () => {};
-    const blocker = new Promise<void>((resolve) => {
-      release = resolve;
+    // Two storages on separate pools stand in for two processes.
+    const stalled = postgresStorage(pool(), { schema });
+    const other = postgresStorage(pool(), { schema });
+    await stalled.saveCredential(credential(alice, "v1"));
+    await stalled.withCredentialLock("linear", alice, async () => {
+      await expireLeases(schema);
+      await other.withCredentialLock("linear", alice, () => other.saveCredential(credential(alice, "v2")));
+      await expect(stalled.saveCredential(credential(alice, "stale"))).rejects.toThrow(/lapsed/);
+      await expect(stalled.deleteCredential("linear", alice)).rejects.toThrow(/lapsed/);
     });
-    let entered: () => void = () => {};
-    const inside = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const held = storage.withCredentialLock("linear", alice, async () => {
-      entered();
-      await blocker;
-    });
-    await inside;
-    // pg's query_timeout gives up on the client side; the server keeps waiting for the lock and
-    // would take it as soon as it is free, on a connection the pool still holds.
-    const impatient = new pg.Pool({ connectionString: url, max: 1, query_timeout: 200 });
-    pools.push(impatient);
-    await expect(
-      postgresStorage(impatient, { schema }).withCredentialLock("linear", alice, async () => "x"),
-    ).rejects.toThrow();
-    release();
-    await held;
-    // If the timed-out connection had gone back to the pool, it would now hold the lock and this
-    // would wait forever.
-    const next = postgresStorage(pool(1), { schema }).withCredentialLock("linear", alice, async () => "next");
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("lock leaked")), 3_000));
-    expect(await Promise.race([next, timeout])).toBe("next");
+    expect((await other.getCredential("linear", alice))?.secret.ciphertext).toBe("v2");
   });
 
-  it("sends work that outlives the lock to the pool, not to the released connection", async () => {
+  it("releases only its own lease, never one another process took over", async () => {
     const schema = await freshSchema();
-    const p = pool(2);
-    const storage = postgresStorage(p, { schema });
-    let acquired = 0;
-    p.on("acquire", () => {
-      acquired += 1;
+    const first = postgresStorage(pool(), { schema });
+    const second = postgresStorage(pool(), { schema });
+    const third = postgresStorage(pool(), { schema });
+    const secondIn = gate();
+    const secondDone = gate();
+    let held: Promise<void> = Promise.resolve();
+    await first.withCredentialLock("linear", alice, async () => {
+      await expireLeases(schema);
+      held = second.withCredentialLock("linear", alice, async () => {
+        secondIn.open();
+        await secondDone.promise;
+      });
+      await secondIn.promise;
     });
+    // First has released. If that had deleted second's lease, third would get in now.
+    let thirdIn = false;
+    const waiting = third.withCredentialLock("linear", alice, async () => {
+      thirdIn = true;
+    });
+    await sleep(300);
+    expect(thirdIn).toBe(false);
+    secondDone.open();
+    await Promise.all([held, waiting]);
+    expect(thirdIn).toBe(true);
+  });
+
+  it("makes a second process wait while the first holds a live lease", async () => {
+    const schema = await freshSchema();
+    const one = postgresStorage(pool(), { schema });
+    const two = postgresStorage(pool(), { schema });
+    const order: string[] = [];
+    const inside = gate();
+    const done = gate();
+    const first = one.withCredentialLock("linear", alice, async () => {
+      inside.open();
+      await done.promise;
+      order.push("one");
+    });
+    await inside.promise;
+    const second = two.withCredentialLock("linear", alice, async () => {
+      order.push("two");
+    });
+    await sleep(300);
+    expect(order).toEqual([]);
+    done.open();
+    await Promise.all([first, second]);
+    expect(order).toEqual(["one", "two"]);
+  });
+
+  it("takes over a lease left by a holder that died, once it expires", async () => {
+    const schema = await freshSchema();
+    await admin().query(
+      `INSERT INTO "${schema}".credential_leases VALUES ('linear', 'user', 'alice', 'dead', now() + interval '500 milliseconds')`,
+    );
+    const storage = postgresStorage(pool(), { schema });
+    const started = Date.now();
+    expect(await storage.withCredentialLock("linear", alice, async () => "in")).toBe("in");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+  });
+
+  it("keeps renewing the lease while slow work runs past the lease time", async () => {
+    const schema = await freshSchema();
+    const leaseMs = 300;
+    const slow = postgresStorage(pool(), { schema, leaseMs });
+    const other = postgresStorage(pool(), { schema, leaseMs });
+    const order: string[] = [];
+    const inside = gate();
+    const first = slow.withCredentialLock("linear", alice, async () => {
+      inside.open();
+      await sleep(4 * leaseMs);
+      order.push("slow");
+      // Still the holder, so its write goes through.
+      await slow.saveCredential(credential(alice, "slow"));
+    });
+    await inside.promise;
+    await other.withCredentialLock("linear", alice, async () => {
+      order.push("other");
+    });
+    await first;
+    expect(order).toEqual(["slow", "other"]);
+  });
+
+  it("refuses a leaseMs that isn't a whole number of milliseconds", () => {
+    for (const leaseMs of [0, 1.5, Number.NaN, -1]) {
+      expect(() => postgresStorage(pool(1), { leaseMs })).toThrow(/leaseMs/);
+    }
+  });
+
+  it("doesn't guard writes that outlive the lock, which no longer holds a lease", async () => {
+    const schema = await freshSchema();
+    const storage = postgresStorage(pool(), { schema });
     let late: Promise<unknown> = Promise.resolve();
     await storage.withCredentialLock("linear", alice, async () => {
-      late = new Promise((resolve) => setTimeout(resolve, 50)).then(() =>
-        storage.getCredential("linear", bob),
-      );
+      late = sleep(50).then(() => storage.saveCredential(credential(alice, "late")));
     });
-    const before = acquired;
     await late;
-    expect(acquired).toBe(before + 1);
+    expect((await storage.getCredential("linear", alice))?.secret.ciphertext).toBe("late");
   });
 
   it("doesn't let callers waiting on one credential take every pool connection", async () => {
@@ -409,7 +516,7 @@ describe.skipIf(!url)("postgres", () => {
     try {
       expect(await migrate(pool(2), { schema })).toEqual([]);
       expect(await storage.getCredential("linear", alice)).toEqual(row);
-      // Five locks in a row reuse one connection: a misread unlock would close each one.
+      // Five locks in a row reuse one connection: a misread lease reply would fail or close one.
       const p = pool(1);
       let connects = 0;
       p.on("connect", () => {
@@ -429,7 +536,7 @@ describe.skipIf(!url)("postgres", () => {
     const schema = `oc_test_${randomBytes(6).toString("hex")}`;
     schemas.push(schema);
     const results = await Promise.all([migrate(pool(2), { schema }), migrate(pool(2), { schema })]);
-    expect(results.flat()).toEqual([1]);
+    expect(results.flat()).toEqual(ALL);
     expect(await migrate(pool(2), { schema })).toEqual([]);
   });
 

@@ -155,7 +155,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 1. The grant check.
 2. Load the credential for `(connection, principal)`. If there isn't one: refusal `not_connected`, with a connect URL.
 3. The scope check.
-4. If the access token expires within the catalog's `token_expiration_buffer` (or, when the catalog sets none, within half the token's lifetime), refresh it under a Postgres advisory lock keyed on the credential. A second caller waits for the lock and then reads the refreshed token.
+4. If the access token expires within the catalog's `token_expiration_buffer` (or, when the catalog sets none, within half the token's lifetime), refresh it under the credential's lock (a lease row in Postgres). A second caller waits for the lock and then reads the refreshed token.
 5. Narrow the token if the provider allows it.
 6. Write an audit event and return `{ token, expiresAt, headers? }`.
 
@@ -440,7 +440,7 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 
 **Client.** `createClient({ url, token, timeoutMs? })` has the library's `token()`, `listTools()`, `connectUrl()` and `connections.list()` / `.revoke()`. It throws the library's `Refusal`, rebuilt from the JSON, and `OpenConnectError("bad_request")` for a 400. A network failure, a 401, an unknown code or a body it can't read is `unavailable`. It never retries.
 - It never follows a redirect (`redirect: "error"`): the service never sends one, and following it would send the service token elsewhere. A redirect is `unavailable`.
-- Each call takes `{ signal }`, an `AbortSignal`; `timeoutMs` bounds every call. A cancelled or timed-out call is `unavailable`. There is no default timeout: `token()` can wait on another caller's refresh of the same credential (the advisory lock) and then on the provider, which has its own 30-second timeout, so the right bound depends on the caller.
+- Each call takes `{ signal }`, an `AbortSignal`; `timeoutMs` bounds every call. A cancelled or timed-out call is `unavailable`. There is no default timeout: `token()` can wait on another caller's refresh of the same credential (its lock) and then on the provider, which has its own 30-second timeout, so the right bound depends on the caller.
 
 **Running it.** One config file (JSON, or a JS or TS module whose default export is the config) plus the environment:
 
@@ -466,6 +466,7 @@ All tables live in one Postgres schema (default `open_connect`), created by open
 | `flows` | id (a hash of the secret), kind (connect session, OAuth state or form session), connection, principal, expires at, data (JSON; the PKCE verifier inside is sealed) |
 | `client_registrations` | MCP dynamic client registrations per connection and issuer: client id, and the client information the server returned, sealed (key id stored) |
 | `audit_events` | time, action, decision, connection, principal, tool, refusal code, caller |
+| `credential_leases` | the credential lock: connection, principal, a random holder id, and when the lease runs out by the database clock |
 | `schema_migrations` | version, name, applied at |
 
 Connection and credential are one row: a principal has one credential per connection, and a reconnect replaces it whole.
@@ -474,7 +475,15 @@ Connection and credential are one row: a principal has one credential per connec
 
 **Database role.** Run `open-connect migrate` as a role used only by open-connect. That role owns the schema and its tables. Each migrate revokes every grant in the schema to any other role, `PUBLIC` included, so default privileges, an earlier `GRANT` or a schema that already existed can't leave it open, and it fails if a grant can't be revoked or another role owns something there. Three kinds of role can still read the rows, and Postgres offers no way to stop them: superusers, members of the owning role, and members of `pg_read_all_data`. They see ciphertext only. If the app and open-connect share one role, the schema is only as closed as that role. To set the role up, the database owner grants it `CREATE` on the database and `migrate` creates the schema; a superuser can instead create the schema with `AUTHORIZATION` the role. A non-superuser can't do the second on Postgres 16 and later (`must be able to SET ROLE`). `migrate` creates the schema only when it is missing, so after the first run the role no longer needs `CREATE` on the database.
 
-**Connections and poolers.** Credential locks are Postgres session advisory locks, so each pool client needs its own server session: a direct connection or a pooler in session mode. A transaction-mode pooler (PgBouncer in transaction mode, and many hosted "pooled" URLs) can send the lock and the unlock to different server connections. open-connect checks that every unlock succeeds and closes the connection when one doesn't, but it can't make transaction mode safe. Locks don't nest: taking a credential lock inside another throws, because two callers nesting in opposite orders would wait on each other forever.
+**Connections and poolers.** Every query stands alone, so the pool can be a direct connection or any pooler, transaction mode included (PgBouncer in transaction mode, Supabase's and Neon's pooled URLs, serverless). A credential lock is a lease: a row in `credential_leases` naming a random holder and an expiry, `now()` plus `leaseMs` by the database clock, so clock skew between app instances doesn't matter.
+
+- **Taking it** is one insert that wins only if no row exists or the row has expired. A caller that loses polls again: after 25 ms, doubling to at most 1 second, plus up to half again as jitter. These are our choices, not measurements: a waiter sees a release at most about 1.5 seconds late. In one process, callers for the same credential queue first, so only one of them polls.
+- **Holding it:** while the locked work runs, the holder renews the lease every third of `leaseMs`. A missed renewal isn't fatal; the next one may land. A renewal that finds the lease expired or gone stops renewing.
+- **Writing under it:** inside the lock, saving or deleting that credential is one statement that runs only while this holder still has an unexpired lease (it locks the lease row `FOR SHARE`, so a takeover waits for the write to commit). If the lease has lapsed, the write throws and changes nothing, so a process that stalled past its lease can never overwrite a credential another process refreshed meanwhile. `token()` turns that into `unavailable`, to try again.
+- **Letting go** deletes the row only if this holder still owns it. If that fails, or the process dies, the lease runs out by itself.
+- **`leaseMs`** defaults to 60 seconds, twice the 30-second provider timeout: the lease outlives one whole provider call even if every renewal during it fails, and a holder that dies blocks its credential for at most that long.
+
+Locks don't nest: taking a credential lock inside another throws, because two callers nesting in opposite orders would wait on each other forever. `migrate` runs in one transaction under a transaction-scoped advisory lock (`pg_advisory_xact_lock`), so it is pooler-safe too, and a failed migrate changes nothing.
 
 Grants and tools live in config, so they are reviewed like code.
 
@@ -489,7 +498,7 @@ Grants and tools live in config, so they are reviewed like code.
 | One person using another's credential | Credentials are keyed by principal. Every lookup includes it, and there's a refusal test for it |
 | A tool doing more than it should | The scope check, plus narrowing where the provider allows it |
 | A replayed or forged OAuth state | The state is random and used once, with an expiry and PKCE |
-| Refresh races corrupting tokens | An advisory lock per credential |
+| Refresh races corrupting tokens | A lease per credential, and writes under it that fail once the lease has lapsed |
 | A stolen service token | It is scoped to named connections, revocable, and audited |
 
 - **Keys:** AES-256-GCM. Each row stores its key id. To rotate: add the new key and make it `current` in every process, run `open-connect rotate-key` (it re-encrypts every credential and registration, and exits 1 while any row still uses an old key, for example one a process with the old config wrote meanwhile), run it again until it reports none, then drop the old key once 10 minutes (the OAuth state lifetime) have passed since the switch.
