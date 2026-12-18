@@ -156,6 +156,8 @@ describe.skipIf(!url)("postgres", () => {
     "audit_events",
     "client_registrations",
     "credential_leases",
+    "connector_definitions",
+    "connector_revision",
     "schema_migrations",
   ];
 

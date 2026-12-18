@@ -145,7 +145,7 @@ export const CONNECTOR_LIMITS = {
   scopesJoined: 8000,
   /** The MCP spec (2025-11-25, Tools): tool names SHOULD be 1 to 128 characters. */
   toolName: 128,
-  /** Our choice: more than any MCP server we know lists. */
+  /** Our choice: a bound on the list, not a measurement of any server. */
   toolNames: 1000,
   /** Our choice. */
   groups: 100,

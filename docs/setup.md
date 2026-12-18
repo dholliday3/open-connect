@@ -79,9 +79,11 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 | `--database-url <url>` | `$OPEN_CONNECT_DATABASE_URL`, then `$DATABASE_URL`. Prefer the variable: other users on the machine can see command lines |
 | `--schema <name>` | `open_connect` |
 
-It prints `Applied migrations 1, 2 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
+It prints `Applied migrations 1, 2, 3 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@open-connect/postgres` does the same; the examples call it at startup.
+
+**Upgrading to a version with migration 3.** Migration 3 adds the `connector_definitions` and `connector_revision` tables for [self-serve connectors](self-serve.md). Run `migrate` before starting the new version: a process that can't read the revision counter refuses every token request `unavailable` until the tables exist, rather than serving without its connectors.
 
 **Upgrading from a version without migration 2.** Earlier versions locked credentials with Postgres advisory locks; this one uses lease rows. During a rolling deploy, old and new processes don't exclude each other, so two of them can refresh the same credential at once. Stop the old processes before starting new ones, or accept a brief risk of a double refresh, which a provider that rotates refresh tokens may answer by revoking one of them (the user reconnects).
 
@@ -157,6 +159,8 @@ Consent asks for the union of the enabled tools' scopes on that connection (plus
 - `allowBearerLinks: true` serves the routes without it. A link then connects whoever opens it within 10 minutes to the principal it names. Send it only in a private message.
 
 **Checked at startup:** tool and grant shapes, connection names, that every tool's connection exists, that each connection's auth mode has a flow here (no `JWT` or `TWO_STEP` entry but `google-service-account` and `snowflake-jwt`, no `APP` entry but `github-app`), and provider rules (a GitHub App tool needs `permissions` and can't be `user`; a Snowflake tool can't be `user` or declare scopes; a Google service-account tool must declare scopes). A bad config throws `OpenConnectError` with code `config_error` from `openConnect()`.
+
+**Connectors added at runtime.** Everything above is code, and changes with a deploy. An admin can also add MCP and catalog connectors while the app runs; they are stored in Postgres, and code-defined connections win over them. Three options govern them: `allowHosts` (hosts a connector URL may use over plain http or on an internal address, default none), `allowUserConnectors` (personal connectors, default off) and `definitionsRefreshMs` (how often each process checks for changes, default 5 seconds). Admins are the holders of the `open-connect:admin` capability in `grants` above. See [self-serve.md](self-serve.md).
 
 ## 6. Mount the connect routes
 
@@ -349,7 +353,7 @@ await connect.github.linkInstallation({ connection: "github", principal: APP_PRI
 
 1. Make a new key: `open-connect generate-key`.
 2. Set it as current in every process, keeping the old one: `encryptionKeys: { current: "k2", keys: { k1: oldKey, k2: newKey } }`. Deploy.
-3. Re-encrypt every credential and MCP registration:
+3. Re-encrypt every credential, MCP registration and connector client secret:
 
    ```sh
    OPEN_CONNECT_DATABASE_URL=… \
@@ -378,6 +382,8 @@ Give the token to the caller as a secret. In its entry under `callers`, put `"to
 
 - `"refusalLinks": true` puts a live connect link in the caller's `not_connected`, `reconsent_required` and `missing_scope` refusals. Refusals often go on to a model or a shared channel, and anyone there who opens the link first binds their own account to the person it names. Leave it off and mint links with `POST /v1/connect-url` for the signed-in person instead.
 - `"manageShared": true` lets the caller make links for, and revoke, `app:app`, the shared credential every `bot` and `app` tool uses. Whoever opens such a link binds their account as that shared credential, so give it only to an admin tool.
+
+Two more flags, also off by default, cover [self-serve connectors](self-serve.md): `"connectors": true` lets the caller use connectors stored in Postgres and list the ones a principal may use, and `"manageConnectors": true` lets it call the admin routes (the principal it names must still hold `open-connect:admin` from the config's grants).
 
 **Environment.**
 
