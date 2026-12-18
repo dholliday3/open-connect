@@ -125,14 +125,17 @@ export function createMcp(deps: {
    * settings, a database row) must never get dev mode, since a stored loopback URL would turn the guard off.
    */
   loopbackDevMode: boolean;
+  /** Hosts the operator lets through outside dev mode (the engine's allowHosts). */
+  allowance?: HostAllowance;
 }) {
   const { keyring, storage, callbackUrl } = deps;
+  const allowance = deps.allowance ?? NO_ALLOWANCE;
 
   // Without an injected fetch, calls go through the pinned fetch, so the address checked is the address
   // connected to. An injected fetch (tests, custom transports) gets the same rules with a lookup before each hop.
   const strictFetch = deps.fetch
-    ? checkedFetch(deps.fetch, NO_ALLOWANCE, true, MCP_MAX_BYTES)
-    : pinnedFetch(NO_ALLOWANCE, MCP_MAX_BYTES);
+    ? checkedFetch(deps.fetch, allowance, true, MCP_MAX_BYTES)
+    : pinnedFetch(allowance, MCP_MAX_BYTES);
   const devFetch = deps.fetch
     ? checkedFetch(deps.fetch, DEV_ALLOWANCE, false, MCP_MAX_BYTES)
     : pinnedFetch(DEV_ALLOWANCE, MCP_MAX_BYTES);
@@ -148,7 +151,7 @@ export function createMcp(deps: {
   }
 
   function allowanceFor(provider: ResolvedProvider): HostAllowance {
-    return devMode(provider) ? DEV_ALLOWANCE : NO_ALLOWANCE;
+    return devMode(provider) ? DEV_ALLOWANCE : allowance;
   }
 
   /**
@@ -324,10 +327,19 @@ export function createMcp(deps: {
     provider: ResolvedProvider,
     server: McpServer,
   ): Promise<McpClient> {
+    // A client registered ahead of time: the connection names it, so nothing is registered.
+    if (def.clientId !== undefined) {
+      return {
+        clientId: def.clientId,
+        authMethod: def.clientSecret ? chooseAuthMethod(server.metadata) : "none",
+        registered: false,
+        ...(def.clientSecret ? { clientSecret: def.clientSecret } : {}),
+      };
+    }
     if (provider.client_registration === "static") {
       throw new OpenConnectError(
         "config_error",
-        `Provider "${provider.name}" needs an OAuth client registered ahead of time, which open-connect doesn't support for MCP connections yet.`,
+        `Provider "${provider.name}" needs an OAuth client registered ahead of time: set clientId (and clientSecret, if it has one) on the connection.`,
       );
     }
     if (def.clientMetadataUrl && server.metadata.client_id_metadata_document_supported === true) {

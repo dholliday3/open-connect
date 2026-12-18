@@ -131,9 +131,24 @@ export interface OpenConnectOptions {
   now?: () => Date;
   /**
    * Called with configuration and storage errors that `token()` turned into an `unavailable`
-   * refusal, so operators can see why. These errors never carry a secret.
+   * refusal, so operators can see why, and with each self-serve connector the engine ignores.
+   * These errors never carry a secret.
    */
   onError?: (error: Error) => void;
+  /**
+   * Hosts that self-serve connectors (and MCP connections in code) may reach although they are
+   * internal or plain http: exact host names, IP addresses, or CIDR ranges inside the internal ranges,
+   * as `createGuardedFetch` takes them. Empty by default. For tests and self-hosted internal servers.
+   */
+  allowHosts?: string[];
+  /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */
+  allowUserConnectors?: boolean;
+  /**
+   * How long the engine trusts its copy of the self-serve connectors before it reads the revision
+   * counter again (one small query), in milliseconds. 0 reads it on every call. Default 5000, our
+   * choice: an admin's change reaches other processes within about five seconds.
+   */
+  definitionsRefreshMs?: number;
 }
 
 export interface TokenRequest {
@@ -148,6 +163,11 @@ export interface TokenRequest {
   caller?: string;
   /** Put a connect link in not_connected, reconsent_required and missing_scope refusals. Default true. */
   refusalLinks?: boolean;
+  /**
+   * Self-serve connectors: the remote tool (an MCP tool name or an OpenAPI operation) the token is for.
+   * Required when the connector has a tool filter, and refused `not_granted` when the filter blocks it.
+   */
+  remoteTool?: string;
 }
 
 export interface TokenResult {

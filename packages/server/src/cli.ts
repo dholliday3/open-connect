@@ -174,7 +174,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
     }
     const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });
     process.stdout.write(
-      `Re-encrypted ${result.credentials} credentials and ${result.registrations} registrations with key "${keys!.current}".\n`,
+      `Re-encrypted ${result.credentials} credentials, ${result.registrations} registrations and ${result.definitions} connector client secrets with key "${keys!.current}".\n`,
     );
     if (result.remaining > 0) {
       process.stderr.write(

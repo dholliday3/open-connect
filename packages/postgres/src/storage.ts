@@ -2,7 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   type AuditEvent,
+  type ConnectorDefinition,
   type CredentialRow,
+  checkSlug,
   type FlowKind,
   type FlowRow,
   nestedLockError,
@@ -109,6 +111,35 @@ function toRegistration(r: RegistrationRecord): RegistrationRow {
     clientId: r.client_id,
     secret: r.ciphertext !== null && r.key_id !== null ? { ciphertext: r.ciphertext, keyId: r.key_id } : null,
     createdAt: Number(r.created_at),
+  };
+}
+
+const DEFINITION_COLUMNS = `slug, id, data::text AS data, ciphertext, key_id,
+  ${msText("created_at")} AS created_at, ${msText("updated_at")} AS updated_at`;
+
+interface DefinitionRecord {
+  slug: string;
+  id: string;
+  data: string;
+  ciphertext: string | null;
+  key_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Columns hold what is looked up or sealed; the rest of the connector is one JSON value. */
+function toDefinition(r: DefinitionRecord): ConnectorDefinition {
+  return {
+    ...(JSON.parse(r.data) as Omit<
+      ConnectorDefinition,
+      "slug" | "id" | "clientSecret" | "createdAt" | "updatedAt"
+    >),
+    slug: r.slug,
+    id: r.id,
+    clientSecret:
+      r.ciphertext !== null && r.key_id !== null ? { ciphertext: r.ciphertext, keyId: r.key_id } : null,
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
   };
 }
 
@@ -534,6 +565,96 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
         `UPDATE ${schema}.client_registrations SET ciphertext = $5, key_id = $6
          WHERE connection = $1 AND issuer = $2 AND ciphertext = $3 AND key_id = $4 RETURNING issuer`,
         [connection, issuer, from.ciphertext, from.keyId, to.ciphertext, to.keyId],
+      );
+      return rows.length > 0;
+    },
+
+    async listDefinitions() {
+      const rows = await query<DefinitionRecord>(
+        `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions ORDER BY slug COLLATE "C"`,
+      );
+      return rows.map(toDefinition);
+    },
+
+    async getDefinition(slug) {
+      const [row] = await query<DefinitionRecord>(
+        `SELECT ${DEFINITION_COLUMNS} FROM ${schema}.connector_definitions WHERE slug = $1`,
+        [slug],
+      );
+      return row ? toDefinition(row) : null;
+    },
+
+    // Each write is one statement that also bumps the revision row, so it is atomic without a
+    // transaction (and so safe behind a transaction-mode pooler). The revision row's lock orders
+    // concurrent writes; an expectedRevision is checked again after waiting for that lock.
+    async saveDefinition(row, options = {}) {
+      checkSlug(row.slug);
+      const { slug, id, clientSecret, createdAt, updatedAt, ...data } = row;
+      const [saved] = await query<{ revision: string }>(
+        `WITH bumped AS (
+           UPDATE ${schema}.connector_revision SET revision = revision + 1
+            WHERE only_row AND ($1::bigint IS NULL OR revision = $1::bigint)
+           RETURNING revision
+         ), saved AS (
+           INSERT INTO ${schema}.connector_definitions (slug, id, data, ciphertext, key_id, created_at, updated_at)
+           SELECT $2, $3, $4::jsonb, $5, $6, $7, $8 FROM bumped
+           ON CONFLICT (slug) DO UPDATE SET
+             id = EXCLUDED.id, data = EXCLUDED.data, ciphertext = EXCLUDED.ciphertext,
+             key_id = EXCLUDED.key_id, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at
+           RETURNING slug
+         )
+         SELECT revision::text AS revision FROM bumped`,
+        [
+          options.expectedRevision ?? null,
+          slug,
+          id,
+          JSON.stringify(data),
+          clientSecret?.ciphertext ?? null,
+          clientSecret?.keyId ?? null,
+          time(createdAt),
+          time(updatedAt),
+        ],
+      );
+      return saved ? Number(saved.revision) : null;
+    },
+
+    async deleteDefinition(slug) {
+      const rows = await query(
+        `WITH gone AS (
+           DELETE FROM ${schema}.connector_definitions WHERE slug = $1 RETURNING slug
+         ), bumped AS (
+           UPDATE ${schema}.connector_revision SET revision = revision + 1
+            WHERE only_row AND EXISTS (SELECT 1 FROM gone)
+           RETURNING revision
+         )
+         SELECT slug FROM gone`,
+        [slug],
+      );
+      return rows.length > 0;
+    },
+
+    async definitionsRevision() {
+      const [row] = await query<{ revision: string }>(
+        `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row`,
+      );
+      if (!row)
+        throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");
+      return Number(row.revision);
+    },
+
+    async swapDefinitionSecret(slug, from, to) {
+      const rows = await query(
+        `WITH swapped AS (
+           UPDATE ${schema}.connector_definitions SET ciphertext = $4, key_id = $5
+            WHERE slug = $1 AND ciphertext = $2 AND key_id = $3
+           RETURNING slug
+         ), bumped AS (
+           UPDATE ${schema}.connector_revision SET revision = revision + 1
+            WHERE only_row AND EXISTS (SELECT 1 FROM swapped)
+           RETURNING revision
+         )
+         SELECT slug FROM swapped`,
+        [slug, from.ciphertext, from.keyId, to.ciphertext, to.keyId],
       );
       return rows.length > 0;
     },

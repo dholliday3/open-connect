@@ -1,5 +1,12 @@
 import { type AuthMode, catalog, type FieldSchema, type ResolvedProvider } from "./catalog.js";
 import {
+  type ConnectorDefinition,
+  type ConnectorFields,
+  connectorCapability,
+  synthesize,
+} from "./connectors.js";
+import {
+  connectorAad,
   credentialAad,
   Keyring,
   pkceChallenge,
@@ -9,7 +16,8 @@ import {
   sha256,
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import { createMcp, MCP_MODES, type McpBinding, mcpBinding, mcpServerMatches } from "./mcp.js";
+import { createMcp, MCP_MODES, type McpBinding, mcpBinding, mcpServerMatches, mcpServerUrl } from "./mcp.js";
+import { hostAllowance, unsafeUrl } from "./net.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -39,10 +47,12 @@ import { fillRecord, fillTemplate, type TemplateVars } from "./template.js";
 import {
   APP_PRINCIPAL,
   type ConnectionDefinition,
+  type Grants,
   type OpenConnectOptions,
   type Principal,
   principalKey,
   type TokenOwner,
+  type ToolDefinition,
 } from "./types.js";
 
 /** The secret part of a credential. Stored only as ciphertext. */
@@ -71,6 +81,26 @@ const DEAD_CLIENT_ERROR = "invalid_client";
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2"]);
 /** Auth modes whose connect flow is a form the person fills in. */
 export const FORM_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC"]);
+/** The catalog auth modes an openapi connector may reuse: the ones a person connects with a link. */
+const OPENAPI_CONNECTOR_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "API_KEY", "BASIC"]);
+
+/** Our choice (OpenConnectOptions.definitionsRefreshMs): an admin's change reaches other processes within about five seconds. */
+export const DEFAULT_DEFINITIONS_REFRESH_MS = 5000;
+
+/** A stored connector as the engine sees it: in use, or ignored with the reason. */
+export interface LoadedConnector {
+  def: ConnectorDefinition;
+  problem?: string;
+}
+
+/** Static config merged with the self-serve connectors read at `revision`. */
+interface DefinitionsState {
+  revision: number | undefined;
+  connections: Record<string, ConnectionDefinition>;
+  tools: Record<string, ToolDefinition>;
+  grants: Grants;
+  connectors: Map<string, LoadedConnector>;
+}
 
 export interface ConnectSessionInput {
   connection: string;
@@ -223,15 +253,216 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
   }
-  // Every MCP server URL comes from options.connections, config written in code, so dev mode may apply.
-  const mcp = createMcp({ fetch: options.fetch, keyring, storage, now, callbackUrl, loopbackDevMode: true });
+  const refreshMs = options.definitionsRefreshMs ?? DEFAULT_DEFINITIONS_REFRESH_MS;
+  if (!Number.isSafeInteger(refreshMs) || refreshMs < 0) {
+    throw new OpenConnectError(
+      "config_error",
+      "definitionsRefreshMs must be a whole number of milliseconds, 0 or more.",
+    );
+  }
+  const allowance = hostAllowance(options.allowHosts ?? []);
+  const staticTools = options.tools ?? {};
+  const staticGrants = options.grants ?? {};
+  // Dev mode is decided per connection: MCP server URLs written in code may use it, connectors' never.
+  const codeMcp = createMcp({
+    fetch: options.fetch,
+    keyring,
+    storage,
+    now,
+    callbackUrl,
+    loopbackDevMode: true,
+    allowance,
+  });
+  const connectorMcp = createMcp({
+    fetch: options.fetch,
+    keyring,
+    storage,
+    now,
+    callbackUrl,
+    loopbackDevMode: false,
+    allowance,
+  });
+  const isStatic = (connection: string) => Object.hasOwn(options.connections, connection);
+  const mcpFor = (connection: string) => (isStatic(connection) ? codeMcp : connectorMcp);
+
+  let snapshot: DefinitionsState = {
+    revision: undefined,
+    connections: options.connections,
+    tools: staticTools,
+    grants: staticGrants,
+    connectors: new Map(),
+  };
+  let checkedAt = Number.NEGATIVE_INFINITY;
+  let loading: Promise<void> | undefined;
+
+  function report(error: unknown): void {
+    if (!(error instanceof Error)) return;
+    try {
+      options.onError?.(error);
+    } catch {
+      // A failing error hook must not change the answer.
+    }
+  }
+
+  /**
+   * Checks a connector against what only the engine knows: the catalog, the URL rules and the
+   * options. Throws a bad_request naming the field, never its value.
+   */
+  function checkConnector(fields: ConnectorFields, hasSecret: boolean): void {
+    const fail = (why: string) => new OpenConnectError("bad_request", `Connector "${fields.slug}": ${why}`);
+    if (isStatic(fields.slug) || Object.hasOwn(staticTools, fields.slug)) {
+      throw fail("a connection or tool in code has this name, and code wins. Pick another slug.");
+    }
+    if (fields.ownerScope === "user" && options.allowUserConnectors !== true) {
+      throw fail("personal connectors are off. An operator turns them on with allowUserConnectors.");
+    }
+    const providerName = fields.provider ?? "mcp-generic";
+    const mode = catalog.authMode(providerName);
+    if (mode === undefined) throw fail("provider isn't in the catalog.");
+    if (fields.protocol === "mcp" ? !MCP_MODES.has(mode) : !OPENAPI_CONNECTOR_MODES.has(mode)) {
+      throw fail(
+        fields.protocol === "mcp"
+          ? "provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC)."
+          : "provider must use OAUTH2, API_KEY or BASIC; other auth modes need a connection in code.",
+      );
+    }
+    let provider: ResolvedProvider;
+    try {
+      provider = catalog.get(providerName, {
+        overrides: synthesize(fields, undefined).connection.overrides ?? {},
+      });
+    } catch {
+      throw fail(
+        "provider needs connection settings (connectionConfig) that a connector can't set. Add it in code.",
+      );
+    }
+    if (isSlack(provider))
+      throw fail("Slack needs a connection in code, for its app manifest and workspace.");
+    if (mode === "OAUTH2" && fields.clientId === undefined)
+      throw fail("this provider needs clientId and clientSecret.");
+    if (FORM_MODES.has(mode) && (fields.clientId !== undefined || hasSecret)) {
+      throw fail(
+        "API-key and basic-auth providers take no OAuth client; leave clientId and clientSecret out.",
+      );
+    }
+    if (FORM_MODES.has(mode) && fields.scopes.length > 0) {
+      throw fail("API-key and basic-auth credentials carry no scopes; leave scopes empty.");
+    }
+    if (hasSecret && fields.clientId === undefined) throw fail("clientSecret needs clientId.");
+    const urls: [string, string | undefined][] = [
+      ["url", fields.url],
+      ["specUrl", fields.specUrl],
+      ["the provider's MCP server URL", MCP_MODES.has(mode) ? mcpServerUrl(provider) : undefined],
+    ];
+    for (const [field, value] of urls) {
+      const why = value === undefined ? undefined : unsafeUrl(value, allowance);
+      if (why) {
+        throw fail(
+          `${field} ${why}. Connectors reach only https URLs on public addresses; an operator can list exceptions in allowHosts.`,
+        );
+      }
+    }
+  }
+
+  function loadConnector(def: ConnectorDefinition) {
+    const secret = def.clientSecret ? keyring.open(def.clientSecret, connectorAad(def.slug)) : undefined;
+    checkConnector(def, secret !== undefined);
+    return synthesize(def, secret);
+  }
+
+  function build(revision: number, rows: ConnectorDefinition[]): DefinitionsState {
+    const connections: Record<string, ConnectionDefinition> = { ...options.connections };
+    const tools: Record<string, ToolDefinition> = { ...staticTools };
+    const grants: Grants = {};
+    for (const [capability, holders] of Object.entries(staticGrants)) grants[capability] = [...holders];
+    const connectors = new Map<string, LoadedConnector>();
+    for (const def of rows) {
+      try {
+        const { connection, tool, holders } = loadConnector(def);
+        connections[def.slug] = connection;
+        tools[def.slug] = tool;
+        const capability = connectorCapability(def.slug);
+        grants[capability] = [
+          ...(Object.hasOwn(grants, capability) ? (grants[capability] ?? []) : []),
+          ...holders,
+        ];
+        connectors.set(def.slug, { def });
+      } catch (error) {
+        const problem =
+          error instanceof OpenConnectError
+            ? error.message
+            : "It couldn't be loaded; the operator's log says why.";
+        connectors.set(def.slug, { def, problem });
+        report(
+          new OpenConnectError("config_error", `Self-serve connector "${def.slug}" is ignored. ${problem}`),
+        );
+        if (!(error instanceof OpenConnectError)) report(error);
+      }
+    }
+    return { revision, connections, tools, grants, connectors };
+  }
+
+  /**
+   * Brings the self-serve connectors up to date: at most once per definitionsRefreshMs (or now, with
+   * `force`) it reads the revision counter, and reads the connectors again only when it moved.
+   * Every entry point calls it; the rest of the engine reads the copy it leaves.
+   */
+  async function ensureDefinitions(force = false): Promise<void> {
+    if (!force && snapshot.revision !== undefined && now() - checkedAt < refreshMs) return;
+    if (loading) {
+      await loading;
+      if (!force) return;
+    }
+    const run = (async () => {
+      // The revision is read before the rows, so a write in between only causes one more reload.
+      const revision = await storage.definitionsRevision();
+      if (revision !== snapshot.revision) snapshot = build(revision, await storage.listDefinitions());
+      checkedAt = now();
+    })();
+    loading = run;
+    try {
+      await run;
+    } finally {
+      if (loading === run) loading = undefined;
+    }
+  }
+
+  /** The connector's id, for a self-serve connection; undefined for one in code. */
+  function connectorIdOf(connection: string): string | undefined {
+    if (isStatic(connection)) return undefined;
+    const loaded = snapshot.connectors.get(connection);
+    return loaded && loaded.problem === undefined ? loaded.def.id : undefined;
+  }
+
+  /** A credential belongs to the connection as it is now: a re-created or repointed connector's old rows don't. */
+  function rowBelongs(connection: string, row: CredentialRow): boolean {
+    const id = row.metadata.connectorId;
+    return (typeof id === "string" ? id : undefined) === connectorIdOf(connection);
+  }
+
+  function checkFlowConnector(flow: FlowRow): void {
+    const id = typeof flow.data.connectorId === "string" ? flow.data.connectorId : undefined;
+    if (id !== connectorIdOf(flow.connection)) {
+      throw new OpenConnectError(
+        "flow_error",
+        "This connector was changed or removed since the link was made. Ask the app for a new link.",
+      );
+    }
+  }
+
+  function connectorData(connection: string): { connectorId?: string } {
+    const id = connectorIdOf(connection);
+    return id !== undefined ? { connectorId: id } : {};
+  }
   const signed = createSigned({ fetch: fetchImpl, now, definition, providerFor });
   for (const [name, def] of Object.entries(options.connections)) {
     if (isSignedProvider(def.provider)) signed.prepare(name, def);
   }
 
   function definition(connection: string): ConnectionDefinition {
-    const def = Object.hasOwn(options.connections, connection) ? options.connections[connection] : undefined;
+    const def = Object.hasOwn(snapshot.connections, connection)
+      ? snapshot.connections[connection]
+      : undefined;
     if (!def) throw new OpenConnectError("config_error", `There is no connection named "${connection}".`);
     return def;
   }
@@ -295,10 +526,10 @@ export function createEngine(options: OpenConnectOptions) {
       slackUser ? [] : [...(provider.default_scopes ?? []), ...(definition(connection).scopes ?? [])],
     );
     if (isSlack(provider) && principal !== undefined) {
-      for (const scope of slackToolScopes(options.tools, connection, slackUser ? "user" : "bot"))
+      for (const scope of slackToolScopes(snapshot.tools, connection, slackUser ? "user" : "bot"))
         all.add(scope);
     } else {
-      for (const tool of Object.values(options.tools ?? {})) {
+      for (const tool of Object.values(snapshot.tools)) {
         if (tool.connection === connection) for (const scope of tool.scopes ?? []) all.add(scope);
       }
     }
@@ -327,6 +558,7 @@ export function createEngine(options: OpenConnectOptions) {
 
   async function connectUrl(input: ConnectSessionInput): Promise<string> {
     checkPrincipal(input.principal);
+    await ensureDefinitions();
     const provider = providerFor(input.connection);
     if (!hasConnectFlow(input.connection, provider)) {
       throw new OpenConnectError(
@@ -351,6 +583,7 @@ export function createEngine(options: OpenConnectOptions) {
       data: {
         ...(returnTo ? { returnTo } : {}),
         ...(input.scopes ? { scopes: input.scopes } : {}),
+        ...connectorData(input.connection),
       },
     });
     return `${base}/${encodeURIComponent(input.connection)}?session=${token}`;
@@ -431,6 +664,7 @@ export function createEngine(options: OpenConnectOptions) {
     signedIn?: { principal: Principal | null },
     connection?: string,
   ): Promise<BeginConnectResult> {
+    await ensureDefinitions();
     const session = await storage.takeFlow(sha256(sessionToken), "connect_session");
     if (!session || flowExpired(session, now())) {
       throw new OpenConnectError(
@@ -456,6 +690,7 @@ export function createEngine(options: OpenConnectOptions) {
         "This connect link was made for someone else. Sign in as that person, or ask the app for a new link.",
       );
     }
+    checkFlowConnector(session);
     const provider = providerFor(session.connection);
     const def = definition(session.connection);
     const returnTo = typeof session.data.returnTo === "string" ? session.data.returnTo : undefined;
@@ -467,7 +702,7 @@ export function createEngine(options: OpenConnectOptions) {
         connection: session.connection,
         principal: session.principal,
         expiresAt: now() + FLOW_TTL_MS,
-        data: returnTo ? { returnTo } : {},
+        data: { ...(returnTo ? { returnTo } : {}), ...connectorData(session.connection) },
       });
       return { kind: "form", formToken, connection: session.connection, fields: formFields(provider) };
     }
@@ -488,6 +723,7 @@ export function createEngine(options: OpenConnectOptions) {
     let incremental = false;
     if (MCP_MODES.has(provider.auth_mode)) {
       try {
+        const mcp = mcpFor(session.connection);
         const server = await mcp.discover(provider);
         // With no scope from the tools or the config, ask for what the server lists (MCP scope selection).
         if (scopes.length === 0 && requested === undefined) scopes = server.scopesSupported ?? [];
@@ -551,6 +787,7 @@ export function createEngine(options: OpenConnectOptions) {
         ...(verifier ? { verifier: keyring.seal(verifier, `state\u0000${stateId}`) } : {}),
         ...mcpData,
         ...(incremental ? { incremental: true } : {}),
+        ...connectorData(session.connection),
       },
     });
     return {
@@ -601,7 +838,7 @@ export function createEngine(options: OpenConnectOptions) {
       status: "active",
       // A code exchange records what was asked for; a refresh passes the row's own scopes.
       scopes: tokens.scopes ?? requestedScopes,
-      metadata: { ...metadata, ...extra.metadata },
+      metadata: { ...metadata, ...extra.metadata, ...connectorData(connection) },
       secret: sealSecret(connection, principal, {
         accessToken: tokens.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
@@ -666,10 +903,11 @@ export function createEngine(options: OpenConnectOptions) {
     browserNonce: string | undefined,
     signedIn?: { principal: Principal | null },
   ): Promise<FinishConnectResult> {
-    const state = query.get("state");
-    if (!state)
+    const stateParam = query.get("state");
+    if (!stateParam)
       throw new OpenConnectError("flow_error", "The callback has no state. Start the connect flow again.");
-    const flow = await storage.takeFlow(sha256(state), "oauth_state");
+    await ensureDefinitions();
+    const flow = await storage.takeFlow(sha256(stateParam), "oauth_state");
     if (!flow) {
       throw new OpenConnectError(
         "flow_error",
@@ -743,6 +981,7 @@ export function createEngine(options: OpenConnectOptions) {
       const code = query.get("code");
       if (!code)
         throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
+      checkFlowConnector(flow);
       const def = definition(flow.connection);
       const provider = providerFor(flow.connection);
       const sealedVerifier = sealedValue(flow.data.verifier);
@@ -761,7 +1000,7 @@ export function createEngine(options: OpenConnectOptions) {
               "This sign-in lost its details. Start the connect flow again.",
             );
           }
-          body = await mcp.exchange(provider, binding, clientSecret, code, verifier);
+          body = await mcpFor(flow.connection).exchange(provider, binding, clientSecret, code, verifier);
         } else {
           if (!provider.token_url) {
             throw new OpenConnectError("config_error", `Provider "${provider.name}" has no token_url.`);
@@ -958,6 +1197,7 @@ export function createEngine(options: OpenConnectOptions) {
     credentials: Record<string, string>;
   }): Promise<void> {
     checkPrincipal(input.principal);
+    await ensureDefinitions();
     const provider = providerFor(input.connection);
     if (!FORM_MODES.has(provider.auth_mode)) {
       throw new OpenConnectError(
@@ -976,7 +1216,7 @@ export function createEngine(options: OpenConnectOptions) {
         provider: provider.name,
         status: "active",
         scopes: [],
-        metadata: {},
+        metadata: connectorData(input.connection),
         secret: sealSecret(input.connection, input.principal, secret),
         expiresAt: null,
         createdAt: previous?.createdAt ?? at,
@@ -994,6 +1234,7 @@ export function createEngine(options: OpenConnectOptions) {
 
   /** Stores the credentials a connect form posted, using its single-use form session. */
   async function submitForm(formToken: string, values: Record<string, string>): Promise<FinishConnectResult> {
+    await ensureDefinitions();
     const flow = await storage.takeFlow(sha256(formToken), "form_session");
     if (!flow || flowExpired(flow, now())) {
       throw new OpenConnectError(
@@ -1001,6 +1242,7 @@ export function createEngine(options: OpenConnectOptions) {
         "This form has expired or was already sent. Start the connect flow again.",
       );
     }
+    checkFlowConnector(flow);
     try {
       await saveCredentials({ connection: flow.connection, principal: flow.principal, credentials: values });
     } catch (error) {
@@ -1108,6 +1350,21 @@ export function createEngine(options: OpenConnectOptions) {
     );
   }
 
+  /** A credential stored for an earlier connector of the same name, or for a connector that a connection in code replaced. */
+  function replacedRefusal(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    links: boolean,
+  ): Promise<Refusal> {
+    return reconsentRefusal(
+      connection,
+      principal,
+      `The ${provider.display_name} connection was made for an earlier version of this connector.`,
+      links,
+    );
+  }
+
   /** An MCP credential is used only with the server URL it was made for; the config may since name another. */
   async function checkMcpServer(
     connection: string,
@@ -1165,7 +1422,7 @@ export function createEngine(options: OpenConnectOptions) {
     let body: Record<string, unknown>;
     try {
       body = binding
-        ? await mcp.refresh(provider, binding, secret.clientSecret, secret.refreshToken)
+        ? await mcpFor(connection).refresh(provider, binding, secret.clientSecret, secret.refreshToken)
         : await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
     } catch (error) {
       if (isRefusal(error)) {
@@ -1296,6 +1553,7 @@ export function createEngine(options: OpenConnectOptions) {
         links,
       );
     }
+    if (row && !rowBelongs(connection, row)) throw await replacedRefusal(connection, owner, provider, links);
     if (row) await checkMcpServer(connection, owner, provider, row, links);
     // The check runs before any refresh, so a refusal never spends one.
     if (row && beforeUse) await beforeUse(row);
@@ -1309,6 +1567,9 @@ export function createEngine(options: OpenConnectOptions) {
             `The ${provider.display_name} connection was revoked.`,
             links,
           );
+        }
+        if (current && !rowBelongs(connection, current)) {
+          throw await replacedRefusal(connection, owner, provider, links);
         }
         if (!current) {
           // Disconnected while we waited for the lock: only client credentials can mint a new one.
@@ -1363,6 +1624,7 @@ export function createEngine(options: OpenConnectOptions) {
     principal: Principal,
   ): Promise<{ deleted: boolean; revokedAtProvider: boolean }> {
     checkPrincipal(principal);
+    await ensureDefinitions();
     const def = definition(connection);
     const provider = providerFor(connection);
     const result = await storage.withCredentialLock(connection, principal, async () => {
@@ -1419,6 +1681,20 @@ export function createEngine(options: OpenConnectOptions) {
     disconnect,
     openSecret,
     sealSecret,
+    report,
+    ensureDefinitions,
+    checkConnector,
+    connectorIdOf,
+    rowBelongs,
+    isStatic,
+    /** Connections in code and active connectors, as of the last ensureDefinitions. */
+    connectionNames: () => Object.keys(snapshot.connections),
+    hasConnection: (connection: string) => Object.hasOwn(snapshot.connections, connection),
+    tools: () => snapshot.tools,
+    grants: () => snapshot.grants,
+    staticGrants,
+    /** Every stored connector, active or ignored, as of the last ensureDefinitions. */
+    connectors: () => snapshot.connectors,
   };
 }
 

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { CONNECTOR_SLUG, type ConnectorDefinition } from "./connectors.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
 import { type Principal, principalKey } from "./types.js";
@@ -95,6 +96,28 @@ export interface Storage {
    * is never overwritten.
    */
   swapRegistrationSecret(connection: string, issuer: string, from: Sealed, to: Sealed): Promise<boolean>;
+  /** Self-serve connectors, by slug. */
+  listDefinitions(): Promise<ConnectorDefinition[]>;
+  getDefinition(slug: string): Promise<ConnectorDefinition | null>;
+  /**
+   * Inserts or replaces the connector and bumps the revision, in one atomic step. With
+   * `expectedRevision`, writes only while the revision is still that, and returns null otherwise.
+   * Returns the new revision. Refuses a slug that isn't one (CONNECTOR_SLUG).
+   */
+  saveDefinition(row: ConnectorDefinition, options?: { expectedRevision?: number }): Promise<number | null>;
+  /** Deletes the connector and bumps the revision, atomically. Returns whether it deleted. */
+  deleteDefinition(slug: string): Promise<boolean>;
+  /** A counter every connector write bumps, so a process can tell cheaply that its copy is stale. */
+  definitionsRevision(): Promise<number>;
+  /** Like swapRegistrationSecret, for a connector's client secret; bumps the revision when it swaps. */
+  swapDefinitionSecret(slug: string, from: Sealed, to: Sealed): Promise<boolean>;
+}
+
+/** Refuses a connector slug a storage won't keep. Exported for storage adapters. */
+export function checkSlug(slug: string): void {
+  if (typeof slug !== "string" || !CONNECTOR_SLUG.test(slug)) {
+    throw new OpenConnectError("bad_request", "A connector slug must match ^[a-z0-9][a-z0-9-]{0,62}$.");
+  }
 }
 
 /** The error for taking a credential lock inside another. Exported for storage adapters. */
@@ -115,6 +138,8 @@ export function memoryStorage(): Storage {
   const flows = new Map<string, FlowRow>();
   const audit: AuditEvent[] = [];
   const registrations = new Map<string, RegistrationRow>();
+  const definitions = new Map<string, ConnectorDefinition>();
+  let revision = 0;
   const locks = new Map<string, Promise<unknown>>();
   // Set while the current async call chain holds a lock, to refuse a nested one.
   const held = new AsyncLocalStorage<{ active: boolean }>();
@@ -203,6 +228,41 @@ export function memoryStorage(): Storage {
         return false;
       }
       row.secret = { ...to };
+      return true;
+    },
+    async listDefinitions() {
+      return [...definitions.values()].sort((a, b) => (a.slug < b.slug ? -1 : 1)).map(clone);
+    },
+    async getDefinition(slug) {
+      const row = definitions.get(slug);
+      return row ? clone(row) : null;
+    },
+    async saveDefinition(row, options = {}) {
+      checkSlug(row.slug);
+      if (options.expectedRevision !== undefined && options.expectedRevision !== revision) return null;
+      definitions.set(row.slug, clone(row));
+      revision += 1;
+      return revision;
+    },
+    async deleteDefinition(slug) {
+      if (!definitions.delete(slug)) return false;
+      revision += 1;
+      return true;
+    },
+    async definitionsRevision() {
+      return revision;
+    },
+    async swapDefinitionSecret(slug, from, to) {
+      const row = definitions.get(slug);
+      if (
+        !row?.clientSecret ||
+        row.clientSecret.ciphertext !== from.ciphertext ||
+        row.clientSecret.keyId !== from.keyId
+      ) {
+        return false;
+      }
+      row.clientSecret = { ...to };
+      revision += 1;
       return true;
     },
   };

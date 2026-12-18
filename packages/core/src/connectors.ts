@@ -1,0 +1,529 @@
+import type { Sealed } from "./crypto.js";
+import { OpenConnectError } from "./errors.js";
+import type { ConnectionDefinition, Principal, ToolDefinition } from "./types.js";
+import { principalKey } from "./types.js";
+
+/** A self-serve connector's name: a path segment of the connect routes, and its tool's name. */
+export const CONNECTOR_SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/** The capability that lets a principal add, change and delete org connectors. Only static grants give it. */
+export const ADMIN_CAPABILITY = "open-connect:admin";
+
+/** The capability a connector's tool requires. */
+export function connectorCapability(slug: string): string {
+  return `connector:${slug}`;
+}
+
+export type ConnectorProtocol = "mcp" | "openapi";
+/** Whose credential the connector's tool uses: each person's own, or the app's one shared credential. */
+export type ConnectorAuthMode = "user" | "app";
+/** When the caller must ask a person before running a remote tool. open-connect only stores it. */
+export type ApprovalMode = "always" | "once" | "never";
+export type ConnectorOwnerScope = "org" | "user";
+
+export interface ToolFilter {
+  /** Only these remote tools. */
+  allow?: string[];
+  /** Never these remote tools. */
+  block?: string[];
+}
+
+export interface ApprovalPolicy {
+  default: ApprovalMode;
+  perTool?: Record<string, ApprovalMode>;
+}
+
+/** Stored for the next step (an identity check at connect time); nothing checks it yet. */
+export interface IdentityRule {
+  emailDomains?: string[];
+  matchEmail?: boolean;
+}
+
+/** Every field an admin sets on a connector, after defaults. */
+export interface ConnectorFields {
+  slug: string;
+  name: string;
+  description?: string;
+  protocol: ConnectorProtocol;
+  /** MCP: the server URL. */
+  url?: string;
+  /** OpenAPI: where the spec is. open-connect checks it but never fetches it. */
+  specUrl?: string;
+  /** A catalog provider whose auth the connector reuses (an MCP entry, or an OAuth or API-key provider). */
+  provider?: string;
+  authMode: ConnectorAuthMode;
+  clientId?: string;
+  scopes: string[];
+  toolFilter?: ToolFilter;
+  approval: ApprovalPolicy;
+  dmOnly: boolean;
+  allowedGroups: string[];
+  ownerScope: ConnectorOwnerScope;
+  /** The one principal a personal (`ownerScope: "user"`) connector is for. */
+  owner?: Principal;
+  identity?: IdentityRule;
+}
+
+/** A connector as storage keeps it. The client secret is ciphertext. */
+export interface ConnectorDefinition extends ConnectorFields {
+  /**
+   * A random id, new whenever the connector is created or points somewhere else. Credentials and
+   * connect flows record it, so a re-created slug never inherits an old connector's tokens.
+   */
+  id: string;
+  clientSecret: Sealed | null;
+  createdBy: Principal;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A connector as every read returns it: never the client secret. */
+export interface ConnectorInfo extends ConnectorFields {
+  id: string;
+  hasClientSecret: boolean;
+  createdBy: Principal;
+  createdAt: number;
+  updatedAt: number;
+  /** False when the engine ignores it; `problem` says why. */
+  active: boolean;
+  problem?: string;
+}
+
+/** What an admin sends to create or change a connector. */
+export interface ConnectorInput
+  extends Omit<ConnectorFields, "scopes" | "approval" | "dmOnly" | "allowedGroups" | "ownerScope"> {
+  scopes?: string[];
+  approval?: ApprovalPolicy;
+  /** Default: true when `authMode` is `user`. */
+  dmOnly?: boolean;
+  allowedGroups?: string[];
+  /** Default `org`. */
+  ownerScope?: ConnectorOwnerScope;
+  /** A new secret; `null` removes the stored one; leaving it out keeps it. */
+  clientSecret?: string | null;
+}
+
+export type ConnectorStatus = "connected" | "not_connected" | "reconsent_required";
+
+/** A connector one principal may use, as listAvailableConnectors returns it. */
+export interface AvailableConnector {
+  slug: string;
+  name: string;
+  description?: string;
+  protocol: ConnectorProtocol;
+  authMode: ConnectorAuthMode;
+  /** For `app` connectors, the shared credential's status. */
+  status: ConnectorStatus;
+  /** Whether connectUrl can make a link for this principal (never for an `app` connector). */
+  canConnect: boolean;
+}
+
+/** What the caller (the eve bridge, a web UI) must enforce, since open-connect never runs a tool. */
+export interface ConnectorPolicy {
+  approval: ApprovalMode;
+  dmOnly: boolean;
+  /** Whether the tool filter lets this remote tool through; true when no remote tool was named and there is no filter. */
+  allowed: boolean;
+}
+
+/**
+ * Limits on what a connector may hold. They bound the service's request bodies (design §7), so each
+ * says where it comes from; "our choice" marks a number no spec gives.
+ */
+export const CONNECTOR_LIMITS = {
+  /** Our choice: a label for a list. */
+  name: 100,
+  /** Our choice: a sentence or two for a picker. */
+  description: 1000,
+  /** RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets. */
+  url: 8000,
+  /** Our choice, above the pinned catalog's longest provider name (48 characters). */
+  provider: 64,
+  /** Node's http.maxHeaderSize default (16 KiB): client credentials go to the provider in a header. */
+  clientCredential: 16 * 1024,
+  /** Scopes go into the authorize URL, so together they fit the RFC 9110 §4.1 bound. */
+  scopesJoined: 8000,
+  /** The MCP spec (2025-11-25, Tools): tool names SHOULD be 1 to 128 characters. */
+  toolName: 128,
+  /** Our choice: more than any MCP server we know lists. */
+  toolNames: 1000,
+  /** Our choice. */
+  groups: 100,
+  /** Our choice. */
+  groupName: 255,
+  /** RFC 1035 §2.3.4: 255 octets on the wire, 253 characters as text. */
+  domain: 253,
+  /** Our choice. */
+  domains: 100,
+  /** OpenID Connect Core 1.0 §2: a `sub` is at most 255 ASCII characters. */
+  principalId: 255,
+} as const;
+
+const RESERVED = new Set(["callback", "form", "connections"]);
+const PROTOCOLS = new Set<unknown>(["mcp", "openapi"]);
+const AUTH_MODES = new Set<unknown>(["user", "app"]);
+const APPROVALS = new Set<unknown>(["always", "once", "never"]);
+const OWNER_SCOPES = new Set<unknown>(["org", "user"]);
+const INPUT_KEYS = new Set([
+  "slug",
+  "name",
+  "description",
+  "protocol",
+  "url",
+  "specUrl",
+  "provider",
+  "authMode",
+  "clientId",
+  "clientSecret",
+  "scopes",
+  "toolFilter",
+  "approval",
+  "dmOnly",
+  "allowedGroups",
+  "ownerScope",
+  "owner",
+  "identity",
+]);
+// RFC 6749 §3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
+const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+// The MCP spec (2025-11-25, Tools): letters, digits, "_", "-" and "." only.
+const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.-]{1,${CONNECTOR_LIMITS.toolName}}$`);
+const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
+const CONTROL = /[\u0000-\u001F\u007F]/;
+
+function bad(message: string): OpenConnectError {
+  return new OpenConnectError("bad_request", message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown, field: string, max: number, optional = false): string | undefined {
+  if (value === undefined && optional) return undefined;
+  if (typeof value !== "string" || value === "" || value.length > max || CONTROL.test(value)) {
+    throw bad(`${field} must be text of 1 to ${max} characters, with no control characters.`);
+  }
+  return value;
+}
+
+function ascii(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string" || value.length > max || !PRINTABLE_ASCII.test(value)) {
+    throw bad(`${field} must be 1 to ${max} printable ASCII characters.`);
+  }
+  return value;
+}
+
+function url(value: unknown, field: string): string {
+  const raw = ascii(value, field, CONNECTOR_LIMITS.url);
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw bad(`${field} isn't a valid URL.`);
+  }
+  if (parsed.href.length > CONNECTOR_LIMITS.url)
+    throw bad(`${field} is longer than ${CONNECTOR_LIMITS.url}.`);
+  return parsed.href;
+}
+
+function list(value: unknown, field: string, max: number, check: (item: unknown, at: string) => string) {
+  if (!Array.isArray(value) || value.length > max) throw bad(`${field} must be a list of at most ${max}.`);
+  const items = value.map((item, i) => check(item, `${field}[${i}]`));
+  if (new Set(items).size !== items.length) throw bad(`${field} lists a value twice.`);
+  return items;
+}
+
+function toolName(value: unknown, at: string): string {
+  if (typeof value !== "string" || !TOOL_NAME.test(value)) {
+    throw bad(
+      `${at} must be a tool name of 1 to ${CONNECTOR_LIMITS.toolName} letters, digits, "_", "-" or ".".`,
+    );
+  }
+  return value;
+}
+
+function approvalMode(value: unknown, at: string): ApprovalMode {
+  if (!APPROVALS.has(value)) throw bad(`${at} must be "always", "once" or "never".`);
+  return value as ApprovalMode;
+}
+
+function onlyKeys(value: Record<string, unknown>, keys: string[], field: string): void {
+  if (Object.keys(value).some((key) => !keys.includes(key))) {
+    throw bad(`${field} has a field other than ${keys.join(", ")}.`);
+  }
+}
+
+function principalOf(value: unknown, field: string): Principal {
+  if (!isRecord(value)) throw bad(`${field} must be a principal: { type, id }.`);
+  onlyKeys(value, ["type", "id"], field);
+  const { type, id } = value;
+  if (type !== "user" && type !== "agent" && type !== "app") {
+    throw bad(`${field}.type must be user, agent or app.`);
+  }
+  return { type, id: ascii(id, `${field}.id`, CONNECTOR_LIMITS.principalId) };
+}
+
+/**
+ * Checks the shape of an admin's connector and fills in its defaults. What depends on the engine
+ * (the catalog, the URL rules, names taken in code) is checked by the engine. Messages never repeat
+ * a value the admin sent, since a value can be a secret.
+ */
+export function parseConnectorInput(value: unknown): {
+  fields: ConnectorFields;
+  clientSecret: string | null | undefined;
+} {
+  if (!isRecord(value)) throw bad("A connector must be an object.");
+  if (Object.keys(value).some((key) => !INPUT_KEYS.has(key))) {
+    throw bad(`A connector has an unknown field. The fields are ${[...INPUT_KEYS].join(", ")}.`);
+  }
+  const v = value;
+  if (typeof v.slug !== "string" || !CONNECTOR_SLUG.test(v.slug) || RESERVED.has(v.slug)) {
+    throw bad(
+      `slug must be 1 to 63 lower-case letters, digits or "-", starting with a letter or digit, and not one of ${[...RESERVED].join(", ")}.`,
+    );
+  }
+  if (!PROTOCOLS.has(v.protocol)) throw bad('protocol must be "mcp" or "openapi".');
+  if (!AUTH_MODES.has(v.authMode)) throw bad('authMode must be "user" or "app".');
+  const protocol = v.protocol as ConnectorProtocol;
+  const authMode = v.authMode as ConnectorAuthMode;
+  if (protocol === "mcp" && v.specUrl !== undefined) throw bad("specUrl is for openapi connectors.");
+  if (protocol === "openapi" && v.url !== undefined) throw bad("url is for mcp connectors; use specUrl.");
+  if (protocol === "openapi" && v.specUrl === undefined) throw bad("An openapi connector needs specUrl.");
+  if (protocol === "openapi" && v.provider === undefined) {
+    throw bad("An openapi connector needs provider: the catalog provider whose sign-in it uses.");
+  }
+  if (protocol === "mcp" && v.url === undefined && v.provider === undefined) {
+    throw bad("An mcp connector needs url, or provider naming a catalog MCP entry.");
+  }
+  if (
+    v.provider !== undefined &&
+    (typeof v.provider !== "string" ||
+      v.provider.length > CONNECTOR_LIMITS.provider ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(v.provider))
+  ) {
+    throw bad(`provider must be a catalog provider name of at most ${CONNECTOR_LIMITS.provider} characters.`);
+  }
+  const clientId =
+    v.clientId === undefined ? undefined : ascii(v.clientId, "clientId", CONNECTOR_LIMITS.clientCredential);
+  const clientSecret =
+    v.clientSecret === undefined || v.clientSecret === null
+      ? v.clientSecret
+      : ascii(v.clientSecret, "clientSecret", CONNECTOR_LIMITS.clientCredential);
+  const scopes =
+    v.scopes === undefined
+      ? []
+      : list(v.scopes, "scopes", CONNECTOR_LIMITS.scopesJoined, (item, at) => {
+          if (typeof item !== "string" || !SCOPE_TOKEN.test(item)) {
+            throw bad(`${at} must be a scope: printable ASCII with no space, '"' or "\\" (RFC 6749 §3.3).`);
+          }
+          return item;
+        });
+  if (scopes.join(" ").length > CONNECTOR_LIMITS.scopesJoined) {
+    throw bad(`scopes together must fit in ${CONNECTOR_LIMITS.scopesJoined} characters.`);
+  }
+  let toolFilter: ToolFilter | undefined;
+  if (v.toolFilter !== undefined) {
+    if (!isRecord(v.toolFilter)) throw bad("toolFilter must be { allow?, block? }.");
+    onlyKeys(v.toolFilter, ["allow", "block"], "toolFilter");
+    toolFilter = {
+      ...(v.toolFilter.allow !== undefined
+        ? { allow: list(v.toolFilter.allow, "toolFilter.allow", CONNECTOR_LIMITS.toolNames, toolName) }
+        : {}),
+      ...(v.toolFilter.block !== undefined
+        ? { block: list(v.toolFilter.block, "toolFilter.block", CONNECTOR_LIMITS.toolNames, toolName) }
+        : {}),
+    };
+  }
+  let approval: ApprovalPolicy = { default: "always" };
+  if (v.approval !== undefined) {
+    if (!isRecord(v.approval)) throw bad("approval must be { default, perTool? }.");
+    onlyKeys(v.approval, ["default", "perTool"], "approval");
+    approval = { default: approvalMode(v.approval.default, "approval.default") };
+    if (v.approval.perTool !== undefined) {
+      const perTool = v.approval.perTool;
+      if (!isRecord(perTool) || Object.keys(perTool).length > CONNECTOR_LIMITS.toolNames) {
+        throw bad(`approval.perTool must map at most ${CONNECTOR_LIMITS.toolNames} tool names to a mode.`);
+      }
+      approval.perTool = Object.fromEntries(
+        Object.entries(perTool).map(([name, mode]) => [
+          toolName(name, "approval.perTool"),
+          approvalMode(mode, `approval.perTool.${name}`),
+        ]),
+      );
+    }
+  }
+  if (v.dmOnly !== undefined && typeof v.dmOnly !== "boolean") throw bad("dmOnly must be true or false.");
+  const allowedGroups =
+    v.allowedGroups === undefined
+      ? []
+      : list(v.allowedGroups, "allowedGroups", CONNECTOR_LIMITS.groups, (item, at) =>
+          ascii(item, at, CONNECTOR_LIMITS.groupName),
+        );
+  if (v.ownerScope !== undefined && !OWNER_SCOPES.has(v.ownerScope))
+    throw bad('ownerScope must be "org" or "user".');
+  const ownerScope = (v.ownerScope ?? "org") as ConnectorOwnerScope;
+  let owner: Principal | undefined;
+  if (ownerScope === "user") {
+    owner = principalOf(v.owner, "owner");
+    if (owner.type !== "user") throw bad("A personal connector's owner must be a user.");
+    if (allowedGroups.length > 0)
+      throw bad("A personal connector is for its owner only; leave allowedGroups empty.");
+    if (authMode !== "user") throw bad('A personal connector uses authMode "user".');
+  } else if (v.owner !== undefined) {
+    throw bad('owner is for ownerScope "user" only.');
+  }
+  let identity: IdentityRule | undefined;
+  if (v.identity !== undefined) {
+    if (!isRecord(v.identity)) throw bad("identity must be { emailDomains?, matchEmail? }.");
+    onlyKeys(v.identity, ["emailDomains", "matchEmail"], "identity");
+    if (v.identity.matchEmail !== undefined && typeof v.identity.matchEmail !== "boolean") {
+      throw bad("identity.matchEmail must be true or false.");
+    }
+    identity = {
+      ...(v.identity.emailDomains !== undefined
+        ? {
+            emailDomains: list(
+              v.identity.emailDomains,
+              "identity.emailDomains",
+              CONNECTOR_LIMITS.domains,
+              (d, at) => {
+                if (typeof d !== "string" || !HOSTNAME.test(d))
+                  throw bad(`${at} must be a lower-case domain name.`);
+                return d;
+              },
+            ),
+          }
+        : {}),
+      ...(v.identity.matchEmail !== undefined ? { matchEmail: v.identity.matchEmail } : {}),
+    };
+  }
+  const fields: ConnectorFields = {
+    slug: v.slug,
+    name: text(v.name, "name", CONNECTOR_LIMITS.name)!,
+    ...(v.description !== undefined
+      ? { description: text(v.description, "description", CONNECTOR_LIMITS.description)! }
+      : {}),
+    protocol,
+    ...(v.url !== undefined ? { url: url(v.url, "url") } : {}),
+    ...(v.specUrl !== undefined ? { specUrl: url(v.specUrl, "specUrl") } : {}),
+    ...(v.provider !== undefined ? { provider: v.provider as string } : {}),
+    authMode,
+    ...(clientId !== undefined ? { clientId } : {}),
+    scopes,
+    ...(toolFilter ? { toolFilter } : {}),
+    approval,
+    dmOnly: (v.dmOnly as boolean | undefined) ?? authMode === "user",
+    allowedGroups,
+    ownerScope,
+    ...(owner ? { owner } : {}),
+    ...(identity ? { identity } : {}),
+  };
+  return { fields, clientSecret };
+}
+
+/** The connection, tool and grant holders a connector stands for. */
+export function synthesize(
+  def: ConnectorFields,
+  clientSecret: string | undefined,
+): { connection: ConnectionDefinition; tool: ToolDefinition; holders: string[] } {
+  const provider = def.provider ?? "mcp-generic";
+  const overrides =
+    def.protocol === "mcp" && def.url
+      ? {
+          mcp_server_url: def.url,
+          // mcp-generic builds its base URL from connectionConfig, which connectors never set.
+          ...(provider === "mcp-generic" ? { proxy: { base_url: def.url } } : {}),
+        }
+      : undefined;
+  return {
+    connection: {
+      provider,
+      ...(overrides ? { overrides } : {}),
+      ...(def.clientId !== undefined ? { clientId: def.clientId } : {}),
+      ...(clientSecret !== undefined ? { clientSecret } : {}),
+    },
+    tool: {
+      connection: def.slug,
+      scopes: def.scopes,
+      token: def.authMode === "user" ? "user" : "app",
+      capability: connectorCapability(def.slug),
+    },
+    holders:
+      def.ownerScope === "user" && def.owner
+        ? [principalKey(def.owner)]
+        : def.allowedGroups.map((group) => `group:${group}`),
+  };
+}
+
+/** Whether the connector's tool filter lets a remote tool through. */
+export function remoteToolAllowed(filter: ToolFilter | undefined, remoteTool: string | undefined): boolean {
+  if (!filter || (filter.allow === undefined && filter.block === undefined)) return true;
+  if (remoteTool === undefined) return false;
+  if (filter.allow !== undefined && !filter.allow.includes(remoteTool)) return false;
+  return !(filter.block ?? []).includes(remoteTool);
+}
+
+/** The policy the caller enforces for one remote tool. */
+export function policyFor(def: ConnectorFields, remoteTool: string | undefined): ConnectorPolicy {
+  const perTool = def.approval.perTool;
+  return {
+    approval:
+      remoteTool !== undefined && perTool && Object.hasOwn(perTool, remoteTool)
+        ? perTool[remoteTool]!
+        : def.approval.default,
+    dmOnly: def.dmOnly,
+    allowed: remoteToolAllowed(def.toolFilter, remoteTool),
+  };
+}
+
+/** A read of a connector: everything but the secret. */
+export function connectorInfo(def: ConnectorDefinition, problem: string | undefined): ConnectorInfo {
+  const { clientSecret, ...rest } = def;
+  return {
+    ...structuredClone(rest),
+    hasClientSecret: clientSecret !== null,
+    active: problem === undefined,
+    ...(problem !== undefined ? { problem } : {}),
+  };
+}
+
+/**
+ * The largest JSON a legitimate connector input can be, in bytes, for the service's body limit.
+ * Free text counts 3 bytes per character (UTF-8 of a UTF-16 unit); ASCII fields count '"', which
+ * JSON escapes to 2 bytes.
+ */
+export function largestConnectorInput(): Record<string, unknown> {
+  const L = CONNECTOR_LIMITS;
+  const quoted = (n: number) => '"'.repeat(n);
+  const names = (n: number) => Array.from({ length: n }, (_, i) => `${i}`.padEnd(L.toolName, "x"));
+  return {
+    slug: "x".repeat(63),
+    name: "€".repeat(L.name),
+    description: "€".repeat(L.description),
+    protocol: "openapi",
+    url: quoted(L.url),
+    specUrl: quoted(L.url),
+    provider: "x".repeat(L.provider),
+    authMode: "user",
+    clientId: quoted(L.clientCredential),
+    clientSecret: quoted(L.clientCredential),
+    // One-character scopes are the most array overhead the joined bound allows.
+    scopes: Array.from({ length: Math.ceil(L.scopesJoined / 2) }, () => "x"),
+    toolFilter: { allow: names(L.toolNames), block: names(L.toolNames) },
+    approval: {
+      default: "always",
+      perTool: Object.fromEntries(names(L.toolNames).map((name) => [name, "always"])),
+    },
+    dmOnly: false,
+    allowedGroups: Array.from({ length: L.groups }, () => quoted(L.groupName)),
+    ownerScope: "user",
+    owner: { type: "agent", id: quoted(L.principalId) },
+    identity: {
+      emailDomains: Array.from({ length: L.domains }, () => "x".repeat(L.domain)),
+      matchEmail: false,
+    },
+  };
+}

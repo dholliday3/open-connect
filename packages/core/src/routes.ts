@@ -1,3 +1,4 @@
+import type { AvailableConnector } from "./connectors.js";
 import type { createEngine } from "./engine.js";
 import { FLOW_TARGET, FLOW_TTL_MS, type FlowTarget, type FormField, stateCookieKey } from "./engine.js";
 import { isRefusal, OpenConnectError } from "./errors.js";
@@ -49,7 +50,14 @@ function withParams(url: string, params: Record<string, string>): string {
  * `connect_error=<code>&connection=<connection>` when the provider or the exchange failed. Without
  * a `returnTo` it shows a short page.
  */
-export function createHandler(engine: Engine) {
+/**
+ * `available` lists the self-serve connectors a principal may use, so the settings list shows only
+ * those: listing every connector would show people others' personal connectors.
+ */
+export function createHandler(
+  engine: Engine,
+  available: (principal: Principal) => Promise<AvailableConnector[]> = async () => [],
+) {
   const { options } = engine;
   if (!options.authenticate && options.allowBearerLinks !== true) {
     throw new OpenConnectError(
@@ -332,13 +340,17 @@ export function createHandler(engine: Engine) {
         const rows = new Map(
           (await engine.storage.listCredentials({ principal })).map((row) => [row.connection, row]),
         );
-        // Every configured connection, so a settings page can offer Connect for the missing ones.
+        // Every connection in code and every connector this principal may use, so a settings page
+        // can offer Connect for the missing ones.
+        const connectors = (await available(principal)).map((connector) => connector.slug);
         return json(200, {
-          connections: Object.keys(options.connections).map((connection) => {
-            const row = rows.get(connection);
+          connections: [...Object.keys(options.connections), ...connectors].map((connection) => {
+            const stored = rows.get(connection);
+            // A row an earlier connector of this name left behind isn't this connection's.
+            const row = stored && engine.rowBelongs(connection, stored) ? stored : undefined;
             return {
               connection,
-              provider: options.connections[connection]!.provider,
+              provider: engine.definition(connection).provider,
               connected: row?.status === "active",
               ...(row
                 ? {
@@ -355,7 +367,8 @@ export function createHandler(engine: Engine) {
       }
       if (request.method === "DELETE" && rest.length === 1) {
         const connection = rest[0]!;
-        if (!Object.hasOwn(options.connections, connection)) {
+        await engine.ensureDefinitions();
+        if (!engine.hasConnection(connection)) {
           return json(404, { error: "not_found", message: `There is no connection named "${connection}".` });
         }
         return json(200, await engine.disconnect(connection, principal));
@@ -385,9 +398,17 @@ export function createHandler(engine: Engine) {
     if (first === "callback" && rest.length === 0 && request.method === "GET") return callback(request, url);
     if (first === "form" && rest.length === 0 && request.method === "POST") return submit(request);
     if (first === "connections") return connections(request, rest);
-    if (first && rest.length === 0 && Object.hasOwn(options.connections, first)) {
-      if (request.method === "GET") return continuePage(url, first);
-      if (request.method === "POST") return startConnect(request, first);
+    if (first && rest.length === 0 && (request.method === "GET" || request.method === "POST")) {
+      try {
+        await engine.ensureDefinitions();
+      } catch (error) {
+        report(error);
+        return json(503, { error: "unavailable", message: "Couldn't reach storage. Try again." });
+      }
+      if (engine.hasConnection(first)) {
+        if (request.method === "GET") return continuePage(url, first);
+        return startConnect(request, first);
+      }
     }
     return json(404, { error: "not_found", message: "Not a connect route." });
   };

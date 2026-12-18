@@ -44,7 +44,9 @@ function gate(): { promise: Promise<void>; open: () => void } {
 
 const pools: pg.Pool[] = [];
 function pool(max = 10): pg.Pool {
-  const p = new pg.Pool({ connectionString: url, max });
+  // Every test opens its own pools and they end only in afterAll, so idle clients close quickly
+  // to stay under Postgres's max_connections (100 by default) across the whole file.
+  const p = new pg.Pool({ connectionString: url, max, idleTimeoutMillis: 500 });
   pools.push(p);
   return p;
 }

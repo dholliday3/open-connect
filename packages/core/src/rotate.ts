@@ -1,4 +1,4 @@
-import { credentialAad, Keyring, registrationAad } from "./crypto.js";
+import { connectorAad, credentialAad, Keyring, registrationAad } from "./crypto.js";
 import type { Storage } from "./storage.js";
 import type { EncryptionKeys } from "./types.js";
 
@@ -7,6 +7,8 @@ export interface RotateResult {
   credentials: number;
   /** MCP client registrations re-encrypted with the current key in this run. */
   registrations: number;
+  /** Self-serve connectors' client secrets re-encrypted with the current key in this run. */
+  definitions: number;
   /** Rows that couldn't be re-encrypted, for example because their key isn't in `encryptionKeys`. */
   failed: number;
   /**
@@ -17,7 +19,7 @@ export interface RotateResult {
 }
 
 /**
- * Re-encrypts every stored credential and registration with `encryptionKeys.current`.
+ * Re-encrypts every stored credential, registration and connector client secret with `encryptionKeys.current`.
  *
  * Order: set the new key as `current` in every process first, then rotate, and drop the old key
  * from config only when `remaining` is 0 and FLOW_TTL_MS (10 minutes) has passed since the switch.
@@ -30,7 +32,13 @@ export async function rotateKeys(options: {
 }): Promise<RotateResult> {
   const { storage } = options;
   const keyring = new Keyring(options.encryptionKeys);
-  const result: RotateResult = { credentials: 0, registrations: 0, failed: 0, remaining: 0 };
+  const result: RotateResult = {
+    credentials: 0,
+    registrations: 0,
+    definitions: 0,
+    failed: 0,
+    remaining: 0,
+  };
 
   for (const listed of await storage.listCredentials({})) {
     if (listed.secret.keyId === keyring.currentId) continue;
@@ -63,12 +71,29 @@ export async function rotateKeys(options: {
     }
   }
 
+  for (const listed of await storage.listDefinitions()) {
+    if (!listed.clientSecret || listed.clientSecret.keyId === keyring.currentId) continue;
+    try {
+      // Same as registrations: swapped only if the connector still holds the secret that was listed.
+      const aad = connectorAad(listed.slug);
+      const resealed = keyring.seal(keyring.open(listed.clientSecret, aad), aad);
+      if (await storage.swapDefinitionSecret(listed.slug, listed.clientSecret, resealed)) {
+        result.definitions += 1;
+      }
+    } catch {
+      result.failed += 1;
+    }
+  }
+
   // Count what is still on an old key now, after the pass, so rows written meanwhile show up.
   for (const row of await storage.listCredentials({})) {
     if (row.secret.keyId !== keyring.currentId) result.remaining += 1;
   }
   for (const row of await storage.listRegistrations()) {
     if (row.secret && row.secret.keyId !== keyring.currentId) result.remaining += 1;
+  }
+  for (const row of await storage.listDefinitions()) {
+    if (row.clientSecret && row.clientSecret.keyId !== keyring.currentId) result.remaining += 1;
   }
   return result;
 }
