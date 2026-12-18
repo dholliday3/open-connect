@@ -141,7 +141,10 @@ describe("connectors through the service and the client", () => {
   });
 
   it("saves, reads, lists and deletes a connector, never returning its secret", async () => {
-    const saved = await web.connectors.save(notes({ clientId: "pre", clientSecret: SECRET }), root);
+    const saved = await web.connectors.save(
+      notes({ clientId: "pre", clientSecret: SECRET, authorizationServer: mcp.url }),
+      root,
+    );
     expect(saved.connector).toMatchObject({ slug: "notes", hasClientSecret: true, active: true });
     const got = await web.connectors.get("notes", root);
     const listed = await web.connectors.list(root);

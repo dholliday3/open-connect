@@ -761,6 +761,7 @@ describe.skipIf(!url)("postgres", () => {
           authMode: "user",
           clientId: "pre-registered",
           clientSecret: SECRET,
+          authorizationServer: mcp.url,
           allowedGroups: ["support"],
         },
         { type: "user", id: "root" },

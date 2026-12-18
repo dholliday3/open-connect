@@ -141,6 +141,7 @@ export const connect = openConnect({
 | `impersonate` | Google service account: principal → Workspace email |
 | `slackAppId`, `slackTeamId`, `slackManifest` | Slack ([step 11](#11-provider-specific-setup)) |
 | `clientMetadataUrl` | an MCP server that takes client ID metadata documents |
+| `authorizationServer` | MCP with `clientId` and `clientSecret`: the issuer the client is registered with; the secret is never sent to another |
 
 **tools.** Name → `{ connection, scopes?, token, capability }`, plus `permissions` and `allRepositories` on a GitHub App. `token` says whose credential the tool uses:
 - `"user"`: the caller's own. Each person connects their own account.

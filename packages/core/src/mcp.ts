@@ -41,6 +41,11 @@ export interface McpBinding {
   clientId: string;
   /** How the client authenticates at the token endpoint. */
   authMethod: string;
+  /**
+   * The client was registered ahead of time (the connection names it). Its secret is never copied
+   * into a flow or a credential: each exchange and refresh reads the connection's current one.
+   */
+  preRegistered?: boolean;
 }
 
 /** The OAuth client open-connect uses with one authorization server. */
@@ -50,6 +55,8 @@ export interface McpClient {
   authMethod: string;
   /** A dynamic registration (one that open-connect stored), not a client ID metadata document. */
   registered: boolean;
+  /** Registered ahead of time: the connection names the client id (and secret, if it has one). */
+  preRegistered?: boolean;
 }
 
 export interface McpServer {
@@ -91,7 +98,7 @@ export function mcpBinding(metadata: Record<string, unknown>): McpBinding | unde
   return fields.every((field) => typeof b[field] === "string") ? (b as unknown as McpBinding) : undefined;
 }
 
-function sameUrl(a: string, b: string): boolean {
+export function sameUrl(a: string, b: string): boolean {
   try {
     return new URL(a).href.replace(/\/$/, "") === new URL(b).href.replace(/\/$/, "");
   } catch {
@@ -327,13 +334,20 @@ export function createMcp(deps: {
     provider: ResolvedProvider,
     server: McpServer,
   ): Promise<McpClient> {
-    // A client registered ahead of time: the connection names it, so nothing is registered.
+    // A client registered ahead of time: the connection names it, so nothing is registered. Its
+    // secret stays in the connection: exchange and refresh are handed the current one.
     if (def.clientId !== undefined) {
+      if (def.authorizationServer !== undefined && !sameUrl(def.authorizationServer, server.issuer)) {
+        throw refuse(
+          provider,
+          "names an authorization server other than the one this connection's client is registered with, so open-connect won't sign in there. Check the MCP server URL, or authorizationServer.",
+        );
+      }
       return {
         clientId: def.clientId,
         authMethod: def.clientSecret ? chooseAuthMethod(server.metadata) : "none",
         registered: false,
-        ...(def.clientSecret ? { clientSecret: def.clientSecret } : {}),
+        preRegistered: true,
       };
     }
     if (provider.client_registration === "static") {
@@ -400,6 +414,20 @@ export function createMcp(deps: {
     return fromRegistration(info);
   }
 
+  /**
+   * The auth method for a token call. A client registered ahead of time uses the secret its
+   * connection holds now: none when it was removed, one the server takes when it was added.
+   */
+  function authMethodFor(
+    binding: McpBinding,
+    metadata: AuthorizationServerMetadata,
+    clientSecret: string | undefined,
+  ): string {
+    if (binding.preRegistered !== true) return binding.authMethod;
+    if (!clientSecret) return "none";
+    return binding.authMethod === "none" ? chooseAuthMethod(metadata) : binding.authMethod;
+  }
+
   function clientInformation(clientId: string, authMethod: string, clientSecret?: string) {
     const info: OAuthClientInformationFull = {
       client_id: clientId,
@@ -449,7 +477,11 @@ export function createMcp(deps: {
     return call(provider, (fetchFn) =>
       exchangeAuthorization(binding.issuer, {
         metadata,
-        clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),
+        clientInformation: clientInformation(
+          binding.clientId,
+          authMethodFor(binding, metadata, clientSecret),
+          clientSecret,
+        ),
         authorizationCode: code,
         codeVerifier: verifier,
         redirectUri: callbackUrl,
@@ -470,7 +502,11 @@ export function createMcp(deps: {
     return call(provider, (fetchFn) =>
       refreshAuthorization(binding.issuer, {
         metadata,
-        clientInformation: clientInformation(binding.clientId, binding.authMethod, clientSecret),
+        clientInformation: clientInformation(
+          binding.clientId,
+          authMethodFor(binding, metadata, clientSecret),
+          clientSecret,
+        ),
         refreshToken,
         resource: binding.resource,
         fetchFn,

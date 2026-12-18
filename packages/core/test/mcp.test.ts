@@ -385,6 +385,45 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect(await call(server, second.token)).toBe(200);
   });
 
+  it("reads a pre-registered client secret from the connection at refresh, and drops one an older credential kept", async () => {
+    const server = await mcpServer();
+    server.clients.set("pre", {
+      authMethod: "client_secret_basic",
+      secret: "NEW-secret",
+      redirectUris: [`${BASE}/callback`],
+    });
+    const storage = memoryStorage();
+    const keys = { current: "k1", keys: { k1: key() } };
+    const pinned = (authorizationServer: string) =>
+      linear(server, { clientId: "pre", clientSecret: "NEW-secret", authorizationServer });
+    const s = setup({ linear: pinned(server.url) }, { storage, keys });
+    await connect(s, server);
+    // A credential as an older version stored it: the secret copied in, the binding unmarked.
+    const made = (await storage.getCredential("linear", alice))!;
+    const { preRegistered: _marked, ...binding } = made.metadata.mcp as Record<string, unknown>;
+    await storage.saveCredential({
+      ...made,
+      metadata: { ...made.metadata, mcp: binding },
+      secret: s.engine.sealSecret("linear", alice, {
+        ...s.engine.openSecret(made),
+        clientSecret: "OLD-secret",
+      }),
+    });
+    s.clock.now = made.expiresAt! - 1000;
+    const refreshed = await s.engine.access("linear", alice);
+    expect(server.calls.refresh_token).toBe(1);
+    expect(s.engine.openSecret(refreshed.row).clientSecret).toBeUndefined();
+
+    // The operator pins another issuer: the secret isn't sent to the one the credential was made with.
+    const moved = setup({ linear: pinned("https://auth.linear.example.com") }, { storage, keys });
+    moved.clock.now = refreshed.expiresAt! - 1000;
+    const refused = (await moved.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(/another authorization server/);
+    expect(refused.message).not.toContain("NEW-secret");
+    expect(server.calls.refresh_token).toBe(1);
+  });
+
   it("without an injected fetch, discovers and registers through the pinned fetch, not global fetch", async () => {
     const server = await mcpServer();
     // Global fetch would resolve the name again after any check, so it must not carry these calls.

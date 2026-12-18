@@ -42,6 +42,12 @@ export interface ConnectionDefinition {
   provider: string;
   clientId?: string;
   clientSecret?: string;
+  /**
+   * MCP with a client registered ahead of time: the authorization server (its issuer URL) the client
+   * is registered with. With it, a connect is refused, and the secret never sent, when the MCP
+   * server's metadata names another. Self-serve connectors with a secret must set it.
+   */
+  authorizationServer?: string;
   /** Scopes always asked for at consent, on top of the enabled tools' scopes. */
   scopes?: string[];
   /** Values for the catalog's `${connectionConfig.*}` templates. */

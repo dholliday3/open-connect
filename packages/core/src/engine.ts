@@ -16,7 +16,15 @@ import {
   sha256,
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
-import { createMcp, MCP_MODES, type McpBinding, mcpBinding, mcpServerMatches, mcpServerUrl } from "./mcp.js";
+import {
+  createMcp,
+  MCP_MODES,
+  type McpBinding,
+  mcpBinding,
+  mcpServerMatches,
+  mcpServerUrl,
+  sameUrl,
+} from "./mcp.js";
 import { hostAllowance, NO_ALLOWANCE, unsafeUrl } from "./net.js";
 import {
   type ClientSecrets,
@@ -343,6 +351,7 @@ export function createEngine(options: OpenConnectOptions) {
     // The admin's own URLs first, so the reason names them rather than a catalog pattern they fail.
     unsafe("url", fields.url);
     unsafe("specUrl", fields.specUrl);
+    unsafe("authorizationServer", fields.authorizationServer);
     const providerName = fields.provider ?? "mcp-generic";
     const mode = catalog.authMode(providerName);
     if (mode === undefined) throw fail("provider isn't in the catalog.");
@@ -376,6 +385,11 @@ export function createEngine(options: OpenConnectOptions) {
       throw fail("API-key and basic-auth credentials carry no scopes; leave scopes empty.");
     }
     if (hasSecret && fields.clientId === undefined) throw fail("clientSecret needs clientId.");
+    if (fields.protocol === "mcp" && hasSecret && fields.authorizationServer === undefined) {
+      throw fail(
+        "an MCP client secret needs authorizationServer: the issuer the client is registered with, so the secret never goes to another the MCP server names.",
+      );
+    }
     if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
   }
 
@@ -747,11 +761,13 @@ export function createEngine(options: OpenConnectOptions) {
           issuer: server.issuer,
           clientId: client.clientId,
           authMethod: client.authMethod,
+          ...(client.preRegistered ? { preRegistered: true } : {}),
         };
         mcpData = {
           mcp: binding,
           ...(server.issParameter ? { issRequired: true } : {}),
-          ...(client.clientSecret
+          // Only a dynamic registration's secret: one registered ahead of time stays in the connection.
+          ...(client.clientSecret && !client.preRegistered
             ? { clientSecret: keyring.seal(client.clientSecret, `state-client\u0000${stateId}`) }
             : {}),
         };
@@ -998,11 +1014,14 @@ export function createEngine(options: OpenConnectOptions) {
       const provider = providerFor(flow.connection);
       const sealedVerifier = sealedValue(flow.data.verifier);
       const verifier = sealedVerifier ? keyring.open(sealedVerifier, `state\u0000${flow.id}`) : undefined;
-      const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(flow.data) : undefined;
+      const flowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(flow.data) : undefined;
       const sealedClient = sealedValue(flow.data.clientSecret);
-      const clientSecret = sealedClient
+      const flowSecret = sealedClient
         ? keyring.open(sealedClient, `state-client\u0000${flow.id}`)
         : undefined;
+      const { binding, clientSecret } = flowMcp
+        ? mcpClient(flow.connection, flowMcp, flowSecret)
+        : { binding: undefined, clientSecret: undefined };
       let body: Record<string, unknown>;
       try {
         if (MCP_MODES.has(provider.auth_mode)) {
@@ -1155,7 +1174,7 @@ export function createEngine(options: OpenConnectOptions) {
           scopes,
           active,
           keepRefresh,
-          binding ? { clientSecret, metadata } : { metadata },
+          binding && !binding.preRegistered ? { clientSecret, metadata } : { metadata },
         );
       });
     } catch (error) {
@@ -1377,6 +1396,34 @@ export function createEngine(options: OpenConnectOptions) {
     );
   }
 
+  /**
+   * The client secret for an MCP token call. A dynamic registration's travels with the flow and the
+   * credential. One registered ahead of time is read from the connection as it is now, so rotating
+   * or removing it reaches every credential, and it goes only to the issuer the connection pins.
+   * Rows made before the binding recorded `preRegistered` are recognised by their client id.
+   */
+  function mcpClient(
+    connection: string,
+    binding: McpBinding,
+    stored: string | undefined,
+  ): { binding: McpBinding; clientSecret: string | undefined } {
+    const def = definition(connection);
+    const pre =
+      binding.preRegistered === true || (def.clientId !== undefined && binding.clientId === def.clientId);
+    if (!pre) return { binding, clientSecret: stored };
+    const current = { ...binding, preRegistered: true };
+    if (def.clientId !== binding.clientId || def.clientSecret === undefined) {
+      return { binding: current, clientSecret: undefined };
+    }
+    if (def.authorizationServer !== undefined && !sameUrl(def.authorizationServer, binding.issuer)) {
+      throw new Refusal(
+        "provider_error",
+        `This ${providerFor(connection).display_name} credential was made with another authorization server than the one the connection's client is registered with, so its client secret isn't sent there. Connect again.`,
+      );
+    }
+    return { binding: current, clientSecret: def.clientSecret };
+  }
+
   /** An MCP credential is used only with the server URL it was made for; the config may since name another. */
   async function checkMcpServer(
     connection: string,
@@ -1407,7 +1454,10 @@ export function createEngine(options: OpenConnectOptions) {
     await checkMcpServer(connection, principal, provider, row, links);
     const def = definition(connection);
     const secret = openSecret(row);
-    const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
+    const rowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
+    const { binding, clientSecret } = rowMcp
+      ? mcpClient(connection, rowMcp, secret.clientSecret)
+      : { binding: undefined, clientSecret: undefined };
     const url = MCP_MODES.has(provider.auth_mode)
       ? binding?.issuer
       : (provider.refresh_url ?? provider.token_url);
@@ -1434,7 +1484,7 @@ export function createEngine(options: OpenConnectOptions) {
     let body: Record<string, unknown>;
     try {
       body = binding
-        ? await mcpFor(connection).refresh(provider, binding, secret.clientSecret, secret.refreshToken)
+        ? await mcpFor(connection).refresh(provider, binding, clientSecret, secret.refreshToken)
         : await postTokenEndpoint(fetchImpl, provider, url, params, client(def), tokenVars(def));
     } catch (error) {
       if (isRefusal(error)) {
@@ -1485,7 +1535,8 @@ export function createEngine(options: OpenConnectOptions) {
       row.scopes,
       row,
       secret.refreshToken,
-      { clientSecret: secret.clientSecret },
+      // A secret registered ahead of time is never kept, and one an older row kept is dropped here.
+      binding && !binding.preRegistered ? { clientSecret } : {},
     );
     await audit({ action: "refresh", decision: "allowed", connection, principal });
     return saved;

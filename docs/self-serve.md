@@ -23,7 +23,8 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `specUrl` | `openapi`: where the spec is. Checked against the URL rules below; open-connect never fetches it |
 | `provider` | a catalog provider whose sign-in the connector reuses. `mcp`: a catalog MCP entry (default `mcp-generic`). `openapi`: required, and its auth mode must be `OAUTH2`, `API_KEY` or `BASIC` |
 | `authMode` | `user` (each person's own credential) or `app` (one shared credential, `app:app`) |
-| `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration. The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret` |
+| `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration. The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret`. It is never copied into a connect flow or a credential: every code exchange and refresh reads the connector's current secret, so rotating or removing it takes effect for every credential at once |
+| `authorizationServer` | `mcp` with a `clientSecret`: required. The issuer URL the client is registered with. A connect is refused when the MCP server's metadata names another, so the secret only ever goes to this issuer |
 | `scopes` | provider scopes the tool needs; asked for at consent |
 | `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). Names match exactly and case-sensitively, so prefer `allow`: a `block` list misses a tool the server adds later or names differently (`Delete` beside `delete`) |
 | `approval` | `{ default: "always" \| "once" \| "never", perTool? }`, default `{ default: "always" }`. Stored only; the caller enforces it |
@@ -57,7 +58,7 @@ Each write (save, delete, a key rotation's re-seal) bumps one revision counter (
 - **Personal connectors are off** unless the engine sets `allowUserConnectors: true`. When on, a person may create, change and delete their own (owner must be themselves, `authMode` must be `user`, `allowedGroups` must be empty) without being an admin.
 - **Admins.** Every other write needs the actor to hold `open-connect:admin` through a grant in code.
 - **Every write is audited** (`connector_save`, `connector_delete`) with the actor and the service caller, allowed or refused with its code. The client secret is never in an audit event, an error message, a read or a log line; tests check this.
-- **Credentials don't outlive their connector.** Each connector has a random `id`, new whenever it is created or its target changes (protocol, provider, url, authMode, clientId, owner). Credentials and connect links record it, and one recorded for another id is refused (`reconsent_required` for a credential, `flow_error` for a link). Deleting a connector also deletes every principal's credential for it (revoking at the provider first where the catalog names a revoke URL) and its MCP client registrations. Repointing one deletes them too, without revoking: by then the connector names the new target, not the one the tokens came from.
+- **Credentials don't outlive their connector.** Each connector has a random `id`, new whenever it is created or its target changes (protocol, provider, url, authMode, clientId, authorizationServer, owner). Credentials and connect links record it, and one recorded for another id is refused (`reconsent_required` for a credential, `flow_error` for a link). Deleting a connector also deletes every principal's credential for it (revoking at the provider first where the catalog names a revoke URL) and its MCP client registrations. Repointing one deletes them too, without revoking: by then the connector names the new target, not the one the tokens came from.
 
 ## What open-connect enforces, and what the caller must
 
@@ -141,7 +142,7 @@ Caller config:
 - `connectors: true` lets the caller use every connector the way it uses its `connections`: tokens, links, the tool list, the connection list and revokes. `connections` may then be empty.
 - `manageConnectors: true` lets the caller call the admin routes. The service has no session for the person, so it trusts the caller to name the actor truthfully; the actor still needs `open-connect:admin` from the config (or owns the personal connector). Give it only to a caller that authenticates its users, like your web UI's backend.
 - A refused call is `403 not_granted` and audited with the caller.
-- `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 598,356 bytes. Every other `/v1` route keeps the smaller bound (design §7).
+- `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 614,381 bytes. Every other `/v1` route keeps the smaller bound (design §7).
 
 The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null for 404), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, remoteTool?)` (null for 404), and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
 

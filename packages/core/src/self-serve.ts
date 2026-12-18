@@ -44,6 +44,7 @@ function target(def: ConnectorFields): string {
     def.url ?? null,
     def.authMode,
     def.clientId ?? null,
+    def.authorizationServer ?? null,
     def.ownerScope,
     def.owner ? principalKey(def.owner) : null,
   ]);

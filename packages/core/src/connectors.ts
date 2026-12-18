@@ -59,6 +59,11 @@ export interface ConnectorFields {
   provider?: string;
   authMode: ConnectorAuthMode;
   clientId?: string;
+  /**
+   * MCP with a client secret: the authorization server (its issuer URL) the client is registered
+   * with. The secret goes to this issuer only, whatever the MCP server's metadata names later.
+   */
+  authorizationServer?: string;
   scopes: string[];
   toolFilter?: ToolFilter;
   approval: ApprovalPolicy;
@@ -181,6 +186,7 @@ const INPUT_KEYS = new Set([
   "authMode",
   "clientId",
   "clientSecret",
+  "authorizationServer",
   "scopes",
   "toolFilter",
   "approval",
@@ -318,6 +324,11 @@ export function parseConnectorInput(value: unknown): {
   if (protocol === "mcp" && v.specUrl !== undefined) throw bad("specUrl is for openapi connectors.");
   if (protocol === "openapi" && v.url !== undefined) throw bad("url is for mcp connectors; use specUrl.");
   if (protocol === "openapi" && v.specUrl === undefined) throw bad("An openapi connector needs specUrl.");
+  if (protocol === "openapi" && v.authorizationServer !== undefined) {
+    throw bad(
+      "authorizationServer is for mcp connectors; an openapi connector uses the catalog's endpoints.",
+    );
+  }
   if (protocol === "openapi" && v.provider === undefined) {
     throw bad("An openapi connector needs provider: the catalog provider whose sign-in it uses.");
   }
@@ -438,6 +449,9 @@ export function parseConnectorInput(value: unknown): {
     ...(v.provider !== undefined ? { provider: v.provider as string } : {}),
     authMode,
     ...(clientId !== undefined ? { clientId } : {}),
+    ...(v.authorizationServer !== undefined
+      ? { authorizationServer: url(v.authorizationServer, "authorizationServer") }
+      : {}),
     scopes,
     ...(toolFilter ? { toolFilter } : {}),
     approval,
@@ -469,6 +483,7 @@ export function synthesize(
       provider,
       ...(overrides ? { overrides } : {}),
       ...(def.clientId !== undefined ? { clientId: def.clientId } : {}),
+      ...(def.authorizationServer !== undefined ? { authorizationServer: def.authorizationServer } : {}),
       ...(clientSecret !== undefined ? { clientSecret } : {}),
     },
     tool: {
@@ -535,6 +550,7 @@ export function largestConnectorInput(): Record<string, unknown> {
     provider: "x".repeat(L.provider),
     authMode: "user",
     clientId: quoted(L.clientCredential),
+    authorizationServer: quoted(L.url),
     clientSecret: quoted(L.clientCredential),
     // One-character scopes are the most array overhead the joined bound allows.
     scopes: Array.from({ length: Math.ceil(L.scopesJoined / 2) }, () => "x"),

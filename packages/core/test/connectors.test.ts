@@ -669,7 +669,11 @@ describe("self-serve connectors: refusals", () => {
     const logged: unknown[] = [];
     const s = setup({ allowHosts: ["127.0.0.1"], onError: (e) => logged.push(e) });
     const saved = await s.connect.admin.saveConnector(
-      mcpConnector(server, { clientId: "pre-registered", clientSecret: SECRET }),
+      mcpConnector(server, {
+        clientId: "pre-registered",
+        clientSecret: SECRET,
+        authorizationServer: server.url,
+      }),
       root,
       { caller: "web" },
     );
@@ -780,7 +784,11 @@ describe("self-serve connectors: in use", () => {
     });
     const s = setup({ allowHosts: ["127.0.0.1"] });
     await s.connect.admin.saveConnector(
-      mcpConnector(server, { clientId: "pre-registered", clientSecret: SECRET }),
+      mcpConnector(server, {
+        clientId: "pre-registered",
+        clientSecret: SECRET,
+        authorizationServer: server.url,
+      }),
       root,
     );
     await connectorConnect(s, server, alice);
@@ -789,6 +797,102 @@ describe("self-serve connectors: in use", () => {
     expect((await s.connect.token({ connection: "notes", principal: alice, tool: "notes" })).token).toMatch(
       /^mcp_at/,
     );
+  });
+
+  it("reads a secret registered ahead of time from the connector at each refresh, never from a copy", async () => {
+    const server = await mcpServer({ expiresIn: 60 });
+    const client = (secret?: string) =>
+      server.clients.set("pre-registered", {
+        authMethod: secret ? "client_secret_basic" : "none",
+        ...(secret ? { secret } : {}),
+        redirectUris: [`${BASE}/callback`],
+      });
+    client("OLD-secret");
+    const inner = memoryStorage();
+    const flows: unknown[] = [];
+    const storage: Storage = {
+      ...inner,
+      saveFlow: async (flow) => {
+        flows.push(flow);
+        return inner.saveFlow(flow);
+      },
+    };
+    const s = setup({ allowHosts: ["127.0.0.1"], storage });
+    const input = mcpConnector(server, {
+      clientId: "pre-registered",
+      clientSecret: "OLD-secret",
+      authorizationServer: server.url,
+    });
+    await s.connect.admin.saveConnector(input, root);
+    await connectorConnect(s, server, alice);
+    // Neither the sign-in's state nor the credential holds the secret, sealed or not.
+    expect(flows.some((flow) => "clientSecret" in (flow as { data: object }).data)).toBe(false);
+    const stored = (await s.storage.getCredential("notes", alice))!;
+    expect(s.connect.engine.openSecret(stored).clientSecret).toBeUndefined();
+    const ask = () => s.connect.token({ connection: "notes", principal: alice, tool: "notes" });
+
+    // The admin rotates the secret: the next refresh sends the new one.
+    client("NEW-secret");
+    await s.connect.admin.saveConnector({ ...input, clientSecret: "NEW-secret" }, root);
+    s.clock.now += 3_600_000;
+    expect((await ask()).token).toMatch(/^mcp_at/);
+    expect(server.calls.refresh_token).toBe(1);
+
+    // The client becomes public and the admin removes the secret: the next refresh sends none.
+    client();
+    await s.connect.admin.saveConnector({ ...input, clientSecret: null }, root);
+    s.clock.now += 3_600_000;
+    expect((await ask()).token).toMatch(/^mcp_at/);
+    expect(server.calls.refresh_token).toBe(2);
+    expect(
+      s.connect.engine.openSecret((await s.storage.getCredential("notes", alice))!).clientSecret,
+    ).toBeUndefined();
+  });
+
+  it("refuses an MCP client secret without the authorization server it belongs to", async () => {
+    const s = setup();
+    const refused = await badRequest(
+      s.connect.admin.saveConnector(
+        {
+          slug: "notes",
+          name: "Notes",
+          protocol: "mcp",
+          url: "https://mcp.example.com/mcp",
+          authMode: "user",
+          clientId: "c1",
+          clientSecret: SECRET,
+        },
+        root,
+      ),
+    );
+    expect(refused.message).toMatch(/needs authorizationServer/);
+    expect(refused.message).not.toContain(SECRET);
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("never sends a secret registered ahead of time to an authorization server the connector doesn't pin", async () => {
+    const server = await mcpServer();
+    server.clients.set("pre-registered", {
+      authMethod: "client_secret_basic",
+      secret: SECRET,
+      redirectUris: [`${BASE}/callback`],
+    });
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    // The MCP server's metadata names server.url; the admin registered the client with another.
+    await s.connect.admin.saveConnector(
+      mcpConnector(server, {
+        clientId: "pre-registered",
+        clientSecret: SECRET,
+        authorizationServer: "https://auth.notes.example.com",
+      }),
+      root,
+    );
+    const link = await s.connect.connectUrl({ connection: "notes", principal: alice });
+    const refused = await refusal(s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!));
+    expect(refused.code).toBe("provider_error");
+    expect(refused.message).toMatch(/authorization server other than the one/);
+    expect(refused.message).not.toContain(SECRET);
+    expect(server.calls.authorization_code).toBe(0);
   });
 
   it("keeps the stored secret when a save leaves it out, and removes it on null", async () => {
@@ -801,6 +905,7 @@ describe("self-serve connectors: in use", () => {
       authMode: "user",
       clientId: "c1",
       clientSecret: SECRET,
+      authorizationServer: "https://auth.example.com",
     };
     await s.connect.admin.saveConnector(input, root);
     const { clientSecret: _drop, ...withoutSecret } = input;
