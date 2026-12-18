@@ -234,3 +234,36 @@ The failed error's `reason` is the code. Right after a sign-in every refusal is 
 ## Tools on the shared credential
 
 A tool with `token: "bot"` or `"app"` uses one credential held by `app:app`. The grant check still applies to whoever called the agent; a turn with no caller (a schedule) is checked as `app:app`, so grant `app:app` for scheduled use. A refusal never sends a sign-in: an admin connects the shared credential once, with a link made by `connect.connectUrl({ connection, principal: APP_PRINCIPAL })`. With `allowBearerLinks`, that link connects whoever opens it as everyone's credential, so hand it to the admin directly.
+
+## Self-serve connectors
+
+Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no file each. One dynamic connection file offers each caller the connectors they may use, every turn:
+
+```ts
+// agent/connections/connectors.ts
+import { connectorConnections } from "@open-connect/eve";
+import { defineDynamic } from "eve/connections";
+import { connect } from "../lib/open-connect.js";
+import { slackUser } from "../lib/slack-user.js"; // step 8
+
+export default defineDynamic((ctx) => connectorConnections(connect, ctx, { principal: slackUser }));
+```
+
+`connectorConnections` returns an eve connection set keyed by slug (eve names the tools `<slug>__<tool>`), built with eve's own `defineMcpClientConnection` or `defineOpenAPIConnection`:
+
+| Connector | eve connection |
+|---|---|
+| `url` (MCP) or `specUrl` (OpenAPI) | `url`, or `spec` (eve fetches the spec itself) |
+| `description`, else `name` | `description` |
+| `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created or repointed |
+| `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
+| `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
+| `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |
+| `approval` | `approval`: a policy that reads the tool's name after `<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time |
+| `dmOnly` | left out of the set unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
+
+It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one, so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. `filter: (connector) => boolean` narrows the set further.
+
+What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request can't name the remote tool; it says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter. A filter that changes reaches eve on the next turn, when the dynamic connection is resolved again. The list itself is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
+
+The pieces, for a host that builds its own set: `connectorConnection(connect, connector, { principal?, connectionName?, description? })` (one connector, or null with no URL or spec), `approvalFor(connector, connectionName?)`, `allowedIn(connector, spaceType)` and `toolFilterFor(connector)`. eve 1.9.0 can register connections dynamically (`defineDynamic` in `eve/connections`); none of this has run inside a real eve agent, only against eve's types and helpers in tests.

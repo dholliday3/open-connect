@@ -142,6 +142,8 @@ export const connect = openConnect({
 | `slackAppId`, `slackTeamId`, `slackManifest` | Slack ([step 11](#11-provider-specific-setup)) |
 | `clientMetadataUrl` | an MCP server that takes client ID metadata documents |
 | `authorizationServer` | MCP with `clientId` and `clientSecret`: the issuer the client is registered with; the secret is never sent to another |
+| `identity` | Google OAuth: which account may connect (`emailDomains`, `hostedDomains`, `matchEmail` with the `emailOf` option), checked at the callback ([self-serve.md](self-serve.md#identity-check-at-connect-time)) |
+| `exactScopes` | OAuth and MCP: refuse a token that carries scopes the connection didn't ask for ([self-serve.md](self-serve.md#exact-scopes)) |
 
 **tools.** Name → `{ connection, scopes?, token, capability }`, plus `permissions` and `allRepositories` on a GitHub App. `token` says whose credential the tool uses:
 - `"user"`: the caller's own. Each person connects their own account.
@@ -152,6 +154,8 @@ Consent asks for the union of the enabled tools' scopes on that connection (plus
 **grants.** Capability → list of holders: `user:<id>`, `agent:<id>`, `app:app`, or `group:<name>`.
 
 **groups.** `(principal) => string[]`, sync or async, returning bare group names (`"engineering"`, not `"group:engineering"`). It runs on every token request. If it throws, the request is refused `unavailable` and the error goes to `onError`.
+
+**emailOf and verifyConnect.** `emailOf: (principal) => Promise<string | null>` says a principal's email, for `identity.matchEmail`. `verifyConnect: (context) => true | { refuse }` adds your own check at every OAuth and MCP callback, after the built-in ones, with the verified identity claims and granted scopes (never a token). Both are described in [self-serve.md](self-serve.md#identity-check-at-connect-time).
 
 **Principals** are `{ type: "user" | "agent" | "app", id }`. `user` is a person, by your app's user id; `agent` is an agent acting as itself; `app` is the app as a whole.
 
