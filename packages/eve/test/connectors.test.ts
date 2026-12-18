@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -244,16 +245,20 @@ describe("approvalFor", () => {
   });
 });
 
-/** eve 1.9.0's own OpenAPI naming (not exported), which decides `ctx.toolName` for an OpenAPI tool. */
+/** eve's own OpenAPI naming (not exported), which decides `ctx.toolName` for an OpenAPI tool. */
 interface EveOperations {
   operationName(operation: { operationId?: string }, method: string, path: string): string;
   uniqueName(name: string, taken: Set<string>): string;
 }
-const eveOperations = (await import(
-  pathToFileURL(
-    join(dirname(createRequire(import.meta.url).resolve("eve")), "runtime/connections/openapi-operations.js"),
-  ).href
-)) as EveOperations;
+/** Where eve keeps that module: 1.9 and 1.16 differ. */
+const EVE_OPERATIONS_PATHS = [
+  "runtime/connections/openapi-operations.js",
+  "connections/runtime/openapi-operations.js",
+];
+const eveRoot = dirname(createRequire(import.meta.url).resolve("eve"));
+const eveOperationsPath = EVE_OPERATIONS_PATHS.map((p) => join(eveRoot, p)).find((p) => existsSync(p));
+if (!eveOperationsPath) throw new Error("eve's openapi-operations module moved; add its path here");
+const eveOperations = (await import(pathToFileURL(eveOperationsPath).href)) as EveOperations;
 
 /** eve's names for these operationIds, in order, as one spec would get them. */
 function eveNames(operationIds: string[]): string[] {
@@ -358,6 +363,46 @@ describe("toolFilterFor", () => {
     expect(toolFilterFor({ toolFilter: { allow: ["a", "b"], block: ["b"] } })).toEqual({ allow: ["a"] });
     expect(toolFilterFor({ toolFilter: { allow: ["b"], block: ["b"] } })).toEqual({ allow: [] });
     expect(toolFilterFor({ toolFilter: { block: ["c"] } })).toEqual({ block: ["c"] });
+  });
+});
+
+describe("connectorConnections names", () => {
+  it("names connections with the host's connectionName, so they can't take a static connection's place", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector({ approval: { default: "always" } }), root);
+    const set = (await connectorConnections(s.connect, dynamicContext(ALICE), {
+      connectionName: (c) => `oc-${c.slug}`,
+    }))!;
+    expect(Object.keys(set)).toEqual(["oc-notes"]);
+    // Approval reads eve's tool name under the new connection name.
+    const approval = defined(set["oc-notes"]).approval as (ctx: ApprovalContext) => unknown;
+    expect(approval(approvalContext("oc-notes__search"))).toBe("user-approval");
+  });
+
+  it("leaves out a connector whose name eve won't take or that's already used, and says so", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector({ slug: "1notes" }), root);
+    await s.connect.admin.saveConnector(connector({ slug: "notes" }), root);
+    // The default name is the slug; eve's names start with a letter.
+    expect(Object.keys((await connectorConnections(s.connect, dynamicContext(ALICE)))!)).toEqual(["notes"]);
+    expect(s.errors.map((e) => e.message).join("\n")).toContain('connector "1notes" left out');
+    // Two connectors mapped to one name: the second is left out.
+    const same = await connectorConnections(s.connect, dynamicContext(ALICE, undefined, "turn-2"), {
+      connectionName: () => "shared",
+    });
+    expect(Object.keys(same!)).toEqual(["shared"]);
+    // A name that's too long, or a naming function that throws.
+    const long = await connectorConnections(s.connect, dynamicContext(ALICE, undefined, "turn-3"), {
+      connectionName: (c) => `a${"x".repeat(64)}${c.slug}`,
+    });
+    expect(long).toEqual({});
+    const failing = await connectorConnections(s.connect, dynamicContext(ALICE, undefined, "turn-4"), {
+      connectionName: () => {
+        throw new Error("naming broke");
+      },
+    });
+    expect(failing).toEqual({});
+    expect(s.errors.map((e) => e.message)).toContain("naming broke");
   });
 });
 

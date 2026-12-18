@@ -505,11 +505,22 @@ export interface ConnectorConnectionsOptions {
   includePersonal?: boolean;
   /** Keep only these connectors, after the built-in checks. */
   filter?: (connector: AvailableConnector) => boolean;
+  /**
+   * The eve connection name for each connector. Defaults to the slug. eve lets a dynamic
+   * connection replace a static one with the same name, so a host with static connections should
+   * give connectors their own space, for example `(c) => \`oc-${c.slug}\``. A name eve can't take
+   * (see {@link EVE_CONNECTION_NAME}) or one already used this turn is left out and reported to
+   * `onError`.
+   */
+  connectionName?: (connector: AvailableConnector) => string;
 }
+
+/** eve's rule for a connection name: lowercase letters, digits and dashes, starting with a letter, up to 64. */
+export const EVE_CONNECTION_NAME = /^[a-z][a-z0-9-]{0,63}$/;
 
 /**
  * For a host's `defineDynamic` (from `eve/connections`): the connectors the current caller may use,
- * as eve dynamic connections keyed by slug. Leaves out a `dmOnly` connector outside a direct
+ * as eve dynamic connections keyed by slug (or `connectionName`). Leaves out a `dmOnly` connector outside a direct
  * conversation, a shared (`app`) connector whose credential isn't connected, and personal
  * connectors unless `includePersonal`. The list is read once per turn through `ctx.memo`.
  *
@@ -555,8 +566,24 @@ export async function connectorConnections(
     if (!allowedIn(connector, space)) continue;
     if (connector.authMode === "app" && connector.status !== "connected") continue;
     if (options.filter && !options.filter(connector)) continue;
-    const definition = connectorConnection(connect, connector, { principal: map });
-    if (definition) set[connector.slug] = definition;
+    let name: string;
+    try {
+      name = options.connectionName ? options.connectionName(connector) : connector.slug;
+    } catch (error) {
+      reportTo(connect, error);
+      continue;
+    }
+    if (typeof name !== "string" || !EVE_CONNECTION_NAME.test(name) || Object.hasOwn(set, name)) {
+      reportTo(
+        connect,
+        new Error(
+          `open-connect: connector "${connector.slug}" left out: its eve connection name is not one eve accepts or is already used`,
+        ),
+      );
+      continue;
+    }
+    const definition = connectorConnection(connect, connector, { principal: map, connectionName: name });
+    if (definition) set[name] = definition;
   }
   return set;
 }
