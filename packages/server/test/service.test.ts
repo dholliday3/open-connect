@@ -34,9 +34,9 @@ import { jsonBodyLimit } from "../src/limits.ts";
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
 const alice: Principal = { type: "user", id: "alice" };
 const bob: Principal = { type: "user", id: "bob" };
-const dwight: Principal = { type: "agent", id: "dwight" };
+const triageBot: Principal = { type: "agent", id: "triage-bot" };
 
-const DWIGHT_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
+const TRIAGE_BOT_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
 const ADMIN_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
 const DB_SECRET = "postgres://admin:hunter2@db:5432/app";
 const WEBHOOK_SECRET = "https://hooks.example.com/services/T1/B1/xoxsecretwebhook";
@@ -298,11 +298,11 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       },
       groups: (principal) => {
         if (principal.id === "broken") throw new Error(`directory down at ${DB_SECRET}`);
-        return principal.id === "dwight" ? ["support"] : [];
+        return principal.id === "triage-bot" ? ["support"] : [];
       },
       allowedReturnOrigins: ["https://app.example.com"],
       callers: {
-        dwight: { token: DWIGHT_TOKEN, connections: ["linear"] },
+        "triage-bot": { token: TRIAGE_BOT_TOKEN, connections: ["linear"] },
         admin: {
           tokenSha256: hashToken(ADMIN_TOKEN),
           connections: ["linear", "notion"],
@@ -314,7 +314,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       onError: (error) => errors.push(error),
     });
     handle = service.fetch;
-    client = createClient({ url: base, token: DWIGHT_TOKEN });
+    client = createClient({ url: base, token: TRIAGE_BOT_TOKEN });
     admin = createClient({ url: `${base}/`, token: ADMIN_TOKEN });
   });
 
@@ -399,12 +399,12 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       const dana: Principal = { type: "user", id: "dana" };
       const before = await auditCount();
       const r = await refusal(
-        client.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
+        client.token({ connection: "linear", principal: triageBot, tool: "linear.search" }),
       );
       expect(r.code).toBe("not_connected");
       expect(r.connectUrl).toBeUndefined();
       const linked = await refusal(
-        admin.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
+        admin.token({ connection: "linear", principal: triageBot, tool: "linear.search" }),
       );
       expect(linked.connectUrl).toMatch(new RegExp(`^${base}/connect/linear\\?session=`));
       const links = (await auditSince(before)).filter((e) => e.action === "connect_url");
@@ -412,14 +412,14 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         expect.objectContaining({
           decision: "allowed",
           connection: "linear",
-          principal: dwight,
+          principal: triageBot,
           caller: "admin",
         }),
       ]);
       const done = await openLink(linked.connectUrl!);
       expect(done.status).toBe(200);
       expect(await done.text()).toContain("linear is connected");
-      expect((await client.token(search(dwight))).token).toBeTruthy();
+      expect((await client.token(search(triageBot))).token).toBeTruthy();
       expect((await refusal(client.token(search(dana)))).code).toBe("not_granted");
     });
 
@@ -464,7 +464,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       const calls: string[] = [];
       const down = createClient({
         url: "http://127.0.0.1:1",
-        token: DWIGHT_TOKEN,
+        token: TRIAGE_BOT_TOKEN,
         fetch: (input, init) => {
           calls.push(String(input));
           return fetch(input, init);
@@ -472,7 +472,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       });
       const r = await refusal(down.token(search(alice)));
       expect(r.code).toBe("unavailable");
-      expect(r.message).not.toContain(DWIGHT_TOKEN);
+      expect(r.message).not.toContain(TRIAGE_BOT_TOKEN);
       expect(calls).toHaveLength(1);
       expect((await refusal(down.listTools(alice))).code).toBe("unavailable");
     });
@@ -509,7 +509,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       ]);
 
       const refused = (await service.connect.audit.list({ limit: 50 })).filter(
-        (e) => e.caller === "dwight" && e.connection === "notion",
+        (e) => e.caller === "triage-bot" && e.connection === "notion",
       );
       expect(refused.map((e) => e.action).sort()).toEqual([
         "connect_url",
@@ -530,8 +530,8 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       for (const authorization of [
         undefined,
         "Bearer nope",
-        `Basic ${DWIGHT_TOKEN}`,
-        `Bearer ${hashToken(DWIGHT_TOKEN)}`,
+        `Basic ${TRIAGE_BOT_TOKEN}`,
+        `Bearer ${hashToken(TRIAGE_BOT_TOKEN)}`,
       ]) {
         const response = await fetch(`${base}/v1/token`, {
           method: "POST",
@@ -560,17 +560,17 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       );
       expect(events).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ decision: "allowed", principal: alice, caller: "dwight" }),
+          expect.objectContaining({ decision: "allowed", principal: alice, caller: "triage-bot" }),
           expect.objectContaining({
             decision: "refused",
             code: "not_granted",
             principal: bob,
-            caller: "dwight",
+            caller: "triage-bot",
           }),
           expect.objectContaining({ decision: "allowed", principal: alice, caller: "admin" }),
         ]),
       );
-      expect(events.every((e) => e.caller === "dwight" || e.caller === "admin")).toBe(true);
+      expect(events.every((e) => e.caller === "triage-bot" || e.caller === "admin")).toBe(true);
     });
   });
 
@@ -597,7 +597,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       const events = await service.connect.audit.list({ limit: 10 });
       expect(events).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ action: "revoke", principal: gina, caller: "dwight" }),
+          expect.objectContaining({ action: "revoke", principal: gina, caller: "triage-bot" }),
         ]),
       );
     });
@@ -612,7 +612,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
 
     it("puts no secret in any error body", async () => {
       const secrets = [
-        DWIGHT_TOKEN,
+        TRIAGE_BOT_TOKEN,
         ADMIN_TOKEN,
         CLIENT_SECRET,
         "hunter2",
@@ -620,7 +620,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         ...fake.refreshTokens.keys(),
       ];
       const bodies: string[] = [];
-      const call = async (path: string, init: RequestInit = {}, token = DWIGHT_TOKEN) => {
+      const call = async (path: string, init: RequestInit = {}, token = TRIAGE_BOT_TOKEN) => {
         const response = await fetch(`${base}${path}`, {
           ...init,
           headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...init.headers },
@@ -647,7 +647,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
   });
 
   describe("secrets, the shared credential and request limits", () => {
-    const post = (path: string, body: BodyInit, token = DWIGHT_TOKEN, type = "application/json") =>
+    const post = (path: string, body: BodyInit, token = TRIAGE_BOT_TOKEN, type = "application/json") =>
       fetch(`${base}${path}`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": type, origin: base },
@@ -669,7 +669,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       expect(JSON.stringify(stored)).not.toContain(WEBHOOK_SECRET);
 
       const response = await fetch(`${base}/v1/connections?principal=user:hank`, {
-        headers: { authorization: `Bearer ${DWIGHT_TOKEN}` },
+        headers: { authorization: `Bearer ${TRIAGE_BOT_TOKEN}` },
       });
       const text = await response.text();
       expect(response.status).toBe(200);
@@ -687,8 +687,8 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       expect(link.message).toContain("manageShared");
       expect((await refusal(client.connections.revoke("linear", SHARED))).code).toBe("not_granted");
       expect((await auditSince(before)).map((e) => [e.action, e.decision, e.caller, e.principal])).toEqual([
-        ["revoke", "refused", "dwight", SHARED],
-        ["connect_url", "refused", "dwight", SHARED],
+        ["revoke", "refused", "triage-bot", SHARED],
+        ["connect_url", "refused", "triage-bot", SHARED],
       ]);
       expect(await admin.connectUrl({ connection: "linear", principal: SHARED })).toMatch(/session=/);
       expect(await admin.connections.revoke("linear", SHARED)).toEqual({
@@ -701,7 +701,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       const before = await auditCount();
       const response = await fetch(`${base}/v1/connections/notion`, {
         method: "DELETE",
-        headers: { authorization: `Bearer ${DWIGHT_TOKEN}` },
+        headers: { authorization: `Bearer ${TRIAGE_BOT_TOKEN}` },
       });
       expect(response.status).toBe(403);
       expect(await auditSince(before)).toEqual([
@@ -709,7 +709,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
           action: "revoke",
           decision: "refused",
           connection: "notion",
-          caller: "dwight",
+          caller: "triage-bot",
         }),
       ]);
     });
@@ -816,8 +816,8 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
             "linear.search": { connection: "linear", scopes: ["read"], token: "user", capability: "read" },
           },
           grants: { read: ["group:support"] },
-          groups: { "agent:dwight": ["support"] },
-          callers: { dwight: { token: { $env: "DWIGHT_TOKEN" }, connections: ["linear"] } },
+          groups: { "agent:triage-bot": ["support"] },
+          callers: { "triage-bot": { token: { $env: "TRIAGE_BOT_TOKEN" }, connections: ["linear"] } },
         }),
       );
       return file;
@@ -836,7 +836,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         PUBLIC_URL: publicUrl,
         PORT: String(port),
         LINEAR_CLIENT_SECRET: CLIENT_SECRET,
-        DWIGHT_TOKEN,
+        TRIAGE_BOT_TOKEN,
       });
       child = run.child;
       await expect
@@ -845,9 +845,9 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         })
         .toBe(200);
 
-      const remote = createClient({ url: publicUrl, token: DWIGHT_TOKEN });
+      const remote = createClient({ url: publicUrl, token: TRIAGE_BOT_TOKEN });
       const r = await refusal(
-        remote.token({ connection: "linear", principal: dwight, tool: "linear.search" }),
+        remote.token({ connection: "linear", principal: triageBot, tool: "linear.search" }),
       );
       expect(r.code).toBe("not_connected");
       // A caller from JSON without refusalLinks gets no bearer link in a refusal.
@@ -861,7 +861,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       const { code, text } = await run.output;
       expect(code).toBe(0);
       expect(text).toContain(`listening on port ${port}`);
-      expect(text).not.toContain(DWIGHT_TOKEN);
+      expect(text).not.toContain(TRIAGE_BOT_TOKEN);
     });
 
     it("refuses to start when a config variable is missing, and names it", async () => {
@@ -870,7 +870,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         DATABASE_URL: url,
         OPEN_CONNECT_KEY: randomBytes(32).toString("base64"),
         PUBLIC_URL: "http://127.0.0.1:1",
-        DWIGHT_TOKEN,
+        TRIAGE_BOT_TOKEN,
       });
       const { code, text } = await run.output;
       expect(code).toBe(1);

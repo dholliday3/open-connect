@@ -20,10 +20,10 @@
       "capability": "linear.write"
     }
   },
-  "grants": { "linear.read": ["group:engineering", "agent:dwight"], "linear.write": ["user:alice"] },
+  "grants": { "linear.read": ["group:engineering", "agent:triage-bot"], "linear.write": ["user:alice"] },
   "groups": { "user:alice": ["engineering"], "user:bob": ["engineering"] },
   "allowedReturnOrigins": ["https://app.example.com"],
   "callers": {
-    "dwight": { "token": { "$env": "DWIGHT_SERVICE_TOKEN" }, "connections": ["linear"] }
+    "triage-bot": { "token": { "$env": "TRIAGE_BOT_SERVICE_TOKEN" }, "connections": ["linear"] }
   }
 }

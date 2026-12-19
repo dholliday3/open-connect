@@ -12,7 +12,7 @@ import { type CredentialRow, memoryStorage, type Storage } from "../src/storage.
 import { APP_PRINCIPAL, type OpenConnectOptions, type Principal, type TokenRequest } from "../src/types.js";
 import { alice, bob, fakeOverrides, key } from "./helpers.js";
 
-const dwight: Principal = { type: "agent", id: "dwight" };
+const triageBot: Principal = { type: "agent", id: "triage-bot" };
 
 let fake: FakeProvider | undefined;
 afterEach(async () => {
@@ -63,7 +63,7 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
       "linear:write": ["user:alice"],
       ...grants,
     },
-    groups: (principal) => (principal.id === "dwight" ? ["support"] : []),
+    groups: (principal) => (principal.id === "triage-bot" ? ["support"] : []),
     now: () => new Date(clock.now),
     ...rest,
   });
@@ -212,7 +212,7 @@ describe("refusals (design §3)", () => {
         },
       },
     );
-    expect((await refusal(s.connect.token(search(dwight)))).code).toBe("unavailable");
+    expect((await refusal(s.connect.token(search(triageBot)))).code).toBe("unavailable");
   });
 
   it("rejects tools on connections that don't exist at startup", async () => {
@@ -232,9 +232,9 @@ describe("refusals (design §3)", () => {
 describe("grants", () => {
   it("grants through a group", async () => {
     const s = await setup();
-    await s.consent(dwight);
-    expect((await s.connect.token(search(dwight))).token).toBeTruthy();
-    expect((await refusal(s.connect.token({ ...search(dwight), tool: "linear.create_issue" }))).code).toBe(
+    await s.consent(triageBot);
+    expect((await s.connect.token(search(triageBot))).token).toBeTruthy();
+    expect((await refusal(s.connect.token({ ...search(triageBot), tool: "linear.create_issue" }))).code).toBe(
       "not_granted",
     );
   });
@@ -257,7 +257,7 @@ describe("audit", () => {
   it("records every decision with the tool, principal and caller, and no secret", async () => {
     const s = await setup();
     await s.consent(alice);
-    const ok = await s.connect.token({ ...search(alice), caller: "svc:dwight" });
+    const ok = await s.connect.token({ ...search(alice), caller: "svc:triage-bot" });
     await refusal(s.connect.token({ connection: "linear", principal: bob, tool: "linear.create_issue" }));
     const events = await s.connect.audit.list({ limit: 10 });
     const tokenEvents = events.filter((e) => e.action === "token");
@@ -272,7 +272,7 @@ describe("audit", () => {
         decision: "allowed",
         tool: "linear.search",
         principal: alice,
-        caller: "svc:dwight",
+        caller: "svc:triage-bot",
       }),
     ]);
     expect(JSON.stringify(events)).not.toContain(ok.token);

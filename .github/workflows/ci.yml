@@ -100,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # A service token as long as `new-token` makes (the service refuses shorter ones).
-      - run: echo "DWIGHT_SERVICE_TOKEN=oc_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
+      - run: echo "TRIAGE_BOT_SERVICE_TOKEN=oc_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
       - name: Docker image
         run: |
           docker build -f packages/server/Dockerfile -t open-connect-server .
@@ -108,7 +108,7 @@ jobs:
             -v "$PWD/packages/server/open-connect.example.json:/config/open-connect.json:ro" \
             -e OPEN_CONNECT_CONFIG=/config/open-connect.json -e OPEN_CONNECT_KEY="$(openssl rand -base64 32)" \
             -e OPEN_CONNECT_SCHEMA=oc_docker -e PUBLIC_URL=http://localhost:3000 \
-            -e DATABASE_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e DWIGHT_SERVICE_TOKEN \
+            -e DATABASE_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e TRIAGE_BOT_SERVICE_TOKEN \
             open-connect-server
           packages/server/scripts/smoke.sh http://localhost:3000 || { docker logs oc; exit 1; }
           docker stop oc

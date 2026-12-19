@@ -42,7 +42,7 @@ interface Setup {
   storage: Storage;
   provider: FakeProvider;
   clock: { now: number };
-  /** Dwight's access groups: group name → members. Edited in place, like a config reload. */
+  /** The agent's access groups: group name → members. Edited in place, like a config reload. */
   access: { support: string[] };
   options: OpenConnectOptions;
 }
@@ -253,7 +253,7 @@ describe("refusals", () => {
     await (await connectThroughEve(s, auth, alice)).complete();
     await auth.getToken({ principal: alice, connection: MCP });
 
-    // Dwight's config/access.ts drops alice from the group that holds the grant.
+    // The agent's config/access.ts drops alice from the group that holds the grant.
     s.access.support = [];
     const error = await thrown(auth.getToken({ principal: alice, connection: MCP }));
     expect(error).toMatchObject({ reason: "not_granted", retryable: false });
@@ -386,7 +386,7 @@ describe("refusals", () => {
 
   it("never mints a sign-in link that binds a person's account to a principal that isn't a user", async () => {
     const s = await setup();
-    for (const mapped of [APP_PRINCIPAL, { type: "agent", id: "dwight" } as const]) {
+    for (const mapped of [APP_PRINCIPAL, { type: "agent", id: "triage-bot" } as const]) {
       const auth = userAuth(s.connect, "linear.read", () => mapped);
       expect(await thrown(auth.getToken({ principal: alice, connection: MCP }))).toMatchObject({
         reason: "principal_required",
@@ -570,9 +570,13 @@ describe("openConnectAuth with a getter, as at build time", () => {
 
 describe("groupsFromAccess", () => {
   it("reads a principal key as that principal only, and any other member as a bare user id", async () => {
-    const groups = groupsFromAccess({ bots: ["agent:dwight"], people: ["U1", "user:U2"], apps: ["app:app"] });
-    expect(await groups({ type: "agent", id: "dwight" })).toEqual(["bots"]);
-    expect(await groups({ type: "user", id: "agent:dwight" })).toEqual([]);
+    const groups = groupsFromAccess({
+      bots: ["agent:triage-bot"],
+      people: ["U1", "user:U2"],
+      apps: ["app:app"],
+    });
+    expect(await groups({ type: "agent", id: "triage-bot" })).toEqual(["bots"]);
+    expect(await groups({ type: "user", id: "agent:triage-bot" })).toEqual([]);
     expect(await groups({ type: "user", id: "U1" })).toEqual(["people"]);
     expect(await groups({ type: "user", id: "U2" })).toEqual(["people"]);
     expect(await groups({ type: "agent", id: "U1" })).toEqual([]);
