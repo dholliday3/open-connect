@@ -11,6 +11,7 @@ const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
 if (!url) throw new Error("Set OPEN_CONNECT_TEST_DATABASE_URL.");
 const schema = `oc_minimal_${randomBytes(4).toString("hex")}`;
 const ENV = [
+  "OPEN_CONNECT_EXAMPLE_CHECK",
   "OPEN_CONNECT_DATABASE_URL",
   "OPEN_CONNECT_KEY",
   "OPEN_CONNECT_SCHEMA",
@@ -52,6 +53,11 @@ try {
     (await fetch("http://127.0.0.1:4401/eve/v1/health")).status,
     200,
   );
+  expect(
+    "the check route is off unless asked for",
+    (await fetch("http://127.0.0.1:4401/eve/v1/check/link")).status,
+    404,
+  );
 } catch (error) {
   console.error(bare.log());
   throw error;
@@ -61,6 +67,7 @@ try {
 
 const base = "http://127.0.0.1:4402";
 const live = await serve(4402, {
+  OPEN_CONNECT_EXAMPLE_CHECK: "1",
   OPEN_CONNECT_DATABASE_URL: url,
   OPEN_CONNECT_SCHEMA: schema,
   OPEN_CONNECT_KEY: randomBytes(32).toString("base64"),

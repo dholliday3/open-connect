@@ -102,7 +102,15 @@ async function build(c: ConnectExtensionConfig): Promise<OpenConnect> {
   const connect = create(c);
   if (!c.storage && c.migrate !== false) {
     // Migrations only add, so a schema a newer release already moved ahead is left as it is.
-    await migrate(pool(c), c.schema === undefined ? {} : { schema: c.schema });
+    try {
+      await migrate(pool(c), c.schema === undefined ? {} : { schema: c.schema });
+    } catch (error) {
+      if (!(error instanceof OpenConnectError && error.code === "config_error")) throw error;
+      throw new OpenConnectError(
+        "config_error",
+        `${error.message} Or set migrate: false in the mount and run \`open-connect migrate\` as a deploy step.`,
+      );
+    }
   }
   c.onReady?.(connect);
   return connect;

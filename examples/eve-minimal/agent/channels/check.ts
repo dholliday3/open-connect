@@ -1,11 +1,12 @@
 import { defineChannel, GET } from "eve/channels";
 import { built } from "../lib/check.ts";
 
-// Only for check.mjs: whether a person would get a Linear token (never the token itself), and a connect link,
-// which eve would send the person privately.
+// Only for check.mjs, which sets OPEN_CONNECT_EXAMPLE_CHECK: whether a person would get a Linear token (never the
+// token itself), and a connect link. Don't copy it: anyone who can reach it gets anyone's connect link.
 export default defineChannel({
   routes: [
     GET("/eve/v1/check/:what", async (request, ctx) => {
+      if (process.env.OPEN_CONNECT_EXAMPLE_CHECK !== "1") return new Response("not found", { status: 404 });
       const connect = built();
       if (!connect) return Response.json({ error: "not_built" }, { status: 503 });
       const principal = {
