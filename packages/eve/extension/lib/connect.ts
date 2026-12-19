@@ -10,6 +10,8 @@ import { connectRoutePath, eveCallbackOrigins, evePublicUrl, groupsFromAccess } 
  * lock holds no connection while its work runs, so even 1 works (packages/postgres tests).
  */
 const POOL_MAX = 3;
+/** unmeasured: long enough for a cold serverless database to wake, short of a function timeout. */
+const CONNECT_TIMEOUT_MS = 5_000;
 
 let building: Promise<OpenConnect> | undefined;
 let refused: OpenConnectError | undefined;
@@ -38,7 +40,12 @@ function pool(c: ConnectExtensionConfig): pg.Pool {
   if (!c.databaseUrl) {
     throw new OpenConnectError("config_error", "open-connect needs databaseUrl (or pool, or storage).");
   }
-  ownPool = new pg.Pool({ connectionString: c.databaseUrl, max: c.poolMax ?? POOL_MAX });
+  // A database that can't be reached fails a request in seconds instead of hanging every turn (pg waits forever by default).
+  ownPool = new pg.Pool({
+    connectionString: c.databaseUrl,
+    max: c.poolMax ?? POOL_MAX,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+  });
   // An idle connection the server or a pooler closes must not take the process down.
   ownPool.on("error", (error) =>
     report(c, new Error(`open-connect lost an idle database connection (${error.name}).`)),

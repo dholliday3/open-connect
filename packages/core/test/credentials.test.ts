@@ -64,6 +64,12 @@ describe("options read from env vars that aren't set", () => {
     expect(error).toMatchObject({ name: "OpenConnectError", code: "config_error" });
     expect((error as Error).message).toMatch(message);
   });
+
+  it("doesn't echo a bad URL, which could be a swapped secret", () => {
+    const error = refusal({ baseUrl: "postgres://open_connect:hunter2-password@db.example.com/app" });
+    expect(error).toMatchObject({ code: "config_error" });
+    expect((error as Error).message).not.toContain("hunter2");
+  });
 });
 
 describe("API keys and basic auth", () => {

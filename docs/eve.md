@@ -236,3 +236,8 @@ export default defineMcpClientConnection({
 ```
 
 With a getter, a failure to build (a key that isn't set) becomes a `config_error` refusal on the token request, not a crash at load. `connectorConnections(getConnect, ctx, options)` takes one too. The pieces for a host that builds its own connector set: `connectorConnection(connect, connector, { principal?, connectionName?, description?, mounted? })`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn(connector, spaceType)`, `toolFilterFor(connector)`, and `eveCallbackOrigins()` for `allowedReturnOrigins`.
+
+## Limits
+
+- **One mount per agent.** The connect routes live at a fixed path, `/eve/v1/open-connect/:path`, so a second mount of the package would claim the same route. Put every connection in one mount.
+- **Callers from several sign-ins.** The default principal mapping uses eve's `principalId` for users. If your agent has two authenticators that can issue the same id (for example a Discord snowflake and a Twilio number space that overlap), pass your own `principal` mapping that includes the authenticator, so two people never share a credential. Access-list members match by id the same way.

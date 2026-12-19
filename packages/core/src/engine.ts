@@ -426,7 +426,8 @@ function originOf(value: unknown, option: string): string {
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
     throw new OpenConnectError(
       "config_error",
-      `${option} must be an absolute http(s) URL, like https://agent.example.com; it is "${value.slice(0, 100)}".`,
+      // The value isn't echoed: a swapped env var could hold a password, and this message can reach a model.
+      `${option} must be an absolute http(s) URL, like https://agent.example.com.`,
     );
   }
   return url.origin;
