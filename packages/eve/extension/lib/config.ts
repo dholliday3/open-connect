@@ -1,0 +1,198 @@
+import type { KeyMaterial, OpenConnect, OpenConnectOptions, Storage } from "@open-connect/core";
+import type { defineMcpClientConnection } from "eve/connections";
+import type { Pool } from "pg";
+import { type ConnectorConnectionsOptions, EVE_CONNECTION_NAME, type PrincipalMapper } from "./runtime.js";
+
+/** One eve connection the agent gets, on one open-connect tool's token. */
+export interface EveConnectionConfig {
+  /** The open-connect tool whose grant, scopes and token every call on this connection uses. */
+  tool: string;
+  /** What the model reads to pick this connection. */
+  description: string;
+  /** The MCP server's URL. Give this, or `spec` and `baseUrl` for an OpenAPI API. */
+  url?: string | undefined;
+  /** OpenAPI: the spec's URL. eve sends the token only to `baseUrl`, never to a server the spec names. */
+  spec?: string | undefined;
+  baseUrl?: string | undefined;
+  /** eve's approval policy for this connection's tools, for example `always()` from `eve/tools/approval`. */
+  approval?: Parameters<typeof defineMcpClientConnection>[0]["approval"];
+}
+
+export interface ConnectExtensionConfig
+  extends Omit<OpenConnectOptions, "storage" | "encryptionKeys" | "baseUrl" | "allowedReturnOrigins"> {
+  /** The agent's Postgres, as open-connect's own role. Unset at build time is fine; it's read on first use. */
+  databaseUrl?: string | undefined;
+  /** A pool you already have, instead of `databaseUrl`. */
+  pool?: Pool | undefined;
+  /** Connections in the pool made from `databaseUrl`. Default 3. */
+  poolMax?: number | undefined;
+  /** Storage other than Postgres, for tests. Skips `migrate`. */
+  storage?: Storage | undefined;
+  /** Default `open_connect`. */
+  schema?: string | undefined;
+  /**
+   * Create or upgrade the tables on first use. Default true. Turn it off where open-connect's role can't create
+   * a schema, and run `open-connect migrate` as a deploy step instead.
+   */
+  migrate?: boolean | undefined;
+  /** As in core, except a key may be unset at build time: `{ current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY } }`. */
+  encryptionKeys: { current: string; keys: Record<string, KeyMaterial | undefined> };
+  /**
+   * The agent's public URL, like https://agent.example.com. The connect routes are served under it, at
+   * `/eve/v1/open-connect`. Default: where eve sends sign-ins back (on Vercel production, the project's
+   * production domain; elsewhere `WORKFLOW_LOCAL_BASE_URL`, then `VERCEL_URL`).
+   */
+  publicUrl?: string | undefined;
+  /** More origins a connect may return to. eve's own callback origins are added for you. */
+  allowedReturnOrigins?: string[] | undefined;
+  /**
+   * The connections the agent gets, by eve name. Mounted as `connect.ts`, `linear` here is eve's
+   * `connect__linear`, and its tools `connect__linear__<tool>`.
+   */
+  eveConnections?: Record<string, EveConnectionConfig> | undefined;
+  /** eve caller → open-connect principal, for every connection. Default `evePrincipal`. */
+  principal?: PrincipalMapper | undefined;
+  /**
+   * Also offer the self-serve connectors (docs/self-serve.md) each caller may use, every turn. Off by default.
+   * A connector whose slug one of `eveConnections` already uses is left out.
+   */
+  connectors?: boolean | Pick<ConnectorConnectionsOptions, "includePersonal" | "filter"> | undefined;
+  /** Called once open-connect is built, for example to keep it for your own tools or admin pages. */
+  onReady?: ((connect: OpenConnect) => void) | undefined;
+}
+
+/** The Standard Schema shape eve's `defineExtension` takes. */
+export interface Schema<T> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly validate: (
+      value: unknown,
+    ) => { readonly value: T; readonly issues?: undefined } | { readonly issues: ReadonlyArray<Issue> };
+    readonly types?: { readonly input: T; readonly output: T } | undefined;
+  };
+}
+export interface Issue {
+  readonly message: string;
+  readonly path?: ReadonlyArray<PropertyKey>;
+}
+
+const FUNCTIONS = [
+  "groups",
+  "authenticate",
+  "fetch",
+  "now",
+  "onError",
+  "emailOf",
+  "verifyConnect",
+  "principal",
+  "onReady",
+] as const;
+const STRINGS = ["databaseUrl", "schema", "publicUrl"] as const;
+const BOOLEANS = ["migrate", "allowBearerLinks", "allowUserConnectors"] as const;
+const OBJECTS = ["tools", "grants", "catalog"] as const;
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Checks the mount's shape only: values read from env vars may be unset while `eve build` runs, so
+ * open-connect checks them, with its own messages, when it is first used.
+ */
+export const configSchema: Schema<ConnectExtensionConfig> = {
+  "~standard": {
+    version: 1,
+    vendor: "open-connect",
+    validate(value) {
+      const issues: Issue[] = [];
+      const fail = (path: string, message: string) => issues.push({ message, path: [path] });
+      if (!isObject(value)) {
+        return { issues: [{ message: "Pass connect({ encryptionKeys, connections, ... })." }] };
+      }
+      const keys = value.encryptionKeys;
+      if (!isObject(keys) || typeof keys.current !== "string" || !isObject(keys.keys)) {
+        fail(
+          "encryptionKeys",
+          'encryptionKeys is required: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY } }.',
+        );
+      }
+      if (!isObject(value.connections)) {
+        fail("connections", 'connections is required, for example { linear: { provider: "linear", ... } }.');
+      }
+      for (const key of FUNCTIONS) {
+        if (value[key] !== undefined && typeof value[key] !== "function")
+          fail(key, `${key} must be a function.`);
+      }
+      for (const key of STRINGS) {
+        if (value[key] !== undefined && typeof value[key] !== "string") fail(key, `${key} must be a string.`);
+      }
+      for (const key of BOOLEANS) {
+        if (value[key] !== undefined && typeof value[key] !== "boolean")
+          fail(key, `${key} must be true or false.`);
+      }
+      for (const key of OBJECTS) {
+        if (value[key] !== undefined && !isObject(value[key])) fail(key, `${key} must be an object.`);
+      }
+      if (
+        value.poolMax !== undefined &&
+        (!Number.isInteger(value.poolMax) || (value.poolMax as number) < 1)
+      ) {
+        fail("poolMax", "poolMax must be a whole number of 1 or more.");
+      }
+      if (
+        value.connectors !== undefined &&
+        typeof value.connectors !== "boolean" &&
+        !isObject(value.connectors)
+      ) {
+        fail("connectors", "connectors must be true, false, or { includePersonal?, filter? }.");
+      }
+      if (value.eveConnections !== undefined) {
+        if (!isObject(value.eveConnections)) fail("eveConnections", "eveConnections must be an object.");
+        else checkEveConnections(value.eveConnections, isObject(value.tools) ? value.tools : {}, fail);
+      }
+      return issues.length > 0 ? { issues } : { value: value as unknown as ConnectExtensionConfig };
+    },
+  },
+};
+
+function checkEveConnections(
+  connections: Record<string, unknown>,
+  tools: Record<string, unknown>,
+  fail: (path: string, message: string) => void,
+): void {
+  for (const [name, def] of Object.entries(connections)) {
+    const path = `eveConnections.${name}`;
+    if (!EVE_CONNECTION_NAME.test(name)) {
+      fail(
+        path,
+        `"${name}" isn't a name eve takes: lowercase letters, digits and "-", starting with a letter.`,
+      );
+    }
+    if (!isObject(def)) {
+      fail(path, `${path} must be { tool, description, url } or { tool, description, spec, baseUrl }.`);
+      continue;
+    }
+    if (typeof def.tool !== "string" || !Object.hasOwn(tools, def.tool)) {
+      fail(`${path}.tool`, `${path}.tool must name one of tools.`);
+    }
+    if (typeof def.description !== "string" || def.description === "") {
+      fail(
+        `${path}.description`,
+        `${path}.description is required: the model reads it to pick the connection.`,
+      );
+    }
+    // Keys, not values: a URL read from an env var may be unset at build time.
+    if (Object.hasOwn(def, "url") === Object.hasOwn(def, "spec")) {
+      fail(path, `${path} needs a url (MCP) or a spec and baseUrl (OpenAPI), not both.`);
+    }
+    if (Object.hasOwn(def, "spec") && !Object.hasOwn(def, "baseUrl")) {
+      fail(
+        `${path}.baseUrl`,
+        `${path}.baseUrl is required with spec, so the token goes only to the provider's API.`,
+      );
+    }
+    if (def.approval !== undefined && typeof def.approval !== "function" && !isObject(def.approval)) {
+      fail(`${path}.approval`, `${path}.approval must be an eve approval policy.`);
+    }
+  }
+}

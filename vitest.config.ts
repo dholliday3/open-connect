@@ -8,7 +8,7 @@ const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const workspace = {
   "@open-connect/client": source("./packages/client/src/index.ts"),
   "@open-connect/core": source("./packages/core/src/index.ts"),
-  "@open-connect/eve": source("./packages/eve/src/index.ts"),
+  "@open-connect/eve": source("./packages/eve/extension/lib/runtime.ts"),
   "@open-connect/postgres": source("./packages/postgres/src/index.ts"),
   "@open-connect/server": source("./packages/server/src/index.ts"),
   "@open-connect/fake-provider": source("./testing/fake-provider/src/index.ts"),

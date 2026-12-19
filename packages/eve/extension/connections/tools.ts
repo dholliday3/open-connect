@@ -1,0 +1,68 @@
+import { OpenConnectError } from "@open-connect/core";
+import {
+  type DynamicConnectionDefinition,
+  defineDynamic,
+  defineMcpClientConnection,
+  defineOpenAPIConnection,
+} from "eve/connections";
+import extension from "../extension.js";
+import type { ConnectExtensionConfig, EveConnectionConfig } from "../lib/config.js";
+import { ready } from "../lib/connect.js";
+import { connectorConnections, openConnectAuth } from "../lib/runtime.js";
+
+let built: Record<string, DynamicConnectionDefinition> | undefined;
+
+/** The connections in `eveConnections`. They come from config, so they're made once per process. */
+function configured(c: ConnectExtensionConfig): Record<string, DynamicConnectionDefinition> {
+  if (built) return built;
+  const set: Record<string, DynamicConnectionDefinition> = {};
+  for (const [name, def] of Object.entries(c.eveConnections ?? {})) {
+    const connection = definition(c, def);
+    if (connection) set[name] = connection;
+    else {
+      const error = new OpenConnectError(
+        "config_error",
+        `eveConnections.${name} has no URL: set its url (MCP), or its spec and baseUrl (OpenAPI).`,
+      );
+      if (c.onError) c.onError(error);
+      else console.error(`open-connect: ${error.message}`);
+    }
+  }
+  built = set;
+  return set;
+}
+
+function definition(c: ConnectExtensionConfig, def: EveConnectionConfig): DynamicConnectionDefinition | null {
+  const common = {
+    description: def.description,
+    // eve needs one on every dynamic connection with auth. The token is the caller's own or the app's, never
+    // another tenant's, so the tool's name is enough.
+    instanceKey: `open-connect:${def.tool}`,
+    auth: openConnectAuth(ready, {
+      connection: c.tools?.[def.tool]?.connection ?? "",
+      tool: def.tool,
+      ...(c.principal ? { principal: c.principal } : {}),
+    }),
+    ...(def.approval ? { approval: def.approval } : {}),
+  };
+  if (def.url) return defineMcpClientConnection({ ...common, url: def.url });
+  if (def.spec && def.baseUrl)
+    return defineOpenAPIConnection({ ...common, spec: def.spec, baseUrl: def.baseUrl });
+  return null;
+}
+
+// Mounted as connect.ts, `linear` is eve's `connect__linear`. This runs before every model call, so it never
+// throws: a failure leaves connectors out for the turn, and each token request says what's wrong.
+export default defineDynamic(async (ctx) => {
+  const c = extension.config as ConnectExtensionConfig;
+  const set = { ...configured(c) };
+  if (!c.connectors) return Object.keys(set).length > 0 ? set : null;
+  const options = typeof c.connectors === "object" ? c.connectors : {};
+  const more = await connectorConnections(ready, ctx, {
+    ...options,
+    ...(c.principal ? { principal: c.principal } : {}),
+    mounted: true,
+    reserved: Object.keys(set),
+  });
+  return { ...set, ...more };
+});

@@ -8,3 +8,5 @@
 .git
 .env
 .env.*
+**/.eve
+**/.output

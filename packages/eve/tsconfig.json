@@ -1,7 +1,15 @@
 {
   // eve's types reach eventsource-parser, whose "source" export is raw .ts; resolve as a consumer does.
+  // No maps: eve's discovery reads every file under the extension's dist.
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "src", "outDir": "dist", "customConditions": [] },
-  "include": ["src"],
-  "references": [{ "path": "../core" }]
+  "compilerOptions": {
+    "rootDir": "extension",
+    "outDir": "dist/tsc",
+    "emitDeclarationOnly": true,
+    "declarationMap": false,
+    "sourceMap": false,
+    "customConditions": []
+  },
+  "include": ["extension"],
+  "references": [{ "path": "../core" }, { "path": "../postgres" }]
 }

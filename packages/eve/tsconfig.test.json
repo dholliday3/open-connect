@@ -9,5 +9,5 @@
     "declarationMap": false,
     "customConditions": []
   },
-  "include": ["src", "test"]
+  "include": ["extension", "test"]
 }

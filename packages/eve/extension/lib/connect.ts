@@ -1,0 +1,105 @@
+import { type OpenConnect, OpenConnectError, openConnect } from "@open-connect/core";
+import { migrate, postgresStorage } from "@open-connect/postgres";
+import pg from "pg";
+import extension from "../extension.js";
+import type { ConnectExtensionConfig } from "./config.js";
+import { connectRoutePath, eveCallbackOrigins, evePublicUrl } from "./runtime.js";
+
+/**
+ * Our choice, not a measurement: a token request, a connect route and a lease heartbeat at once. A credential
+ * lock holds no connection while its work runs, so even 1 works (packages/postgres tests).
+ */
+const POOL_MAX = 3;
+
+let building: Promise<OpenConnect> | undefined;
+let refused: OpenConnectError | undefined;
+let ownPool: pg.Pool | undefined;
+
+const config = () => extension.config as ConnectExtensionConfig;
+
+/**
+ * open-connect, built on first use from the mount's config: never at load, so `eve build` needs no secrets.
+ * A mistake in the config (a key or URL that isn't set) is kept and answered at once from then on, until
+ * the process restarts with new env vars. Anything else, such as the database being down or a role that
+ * can't migrate yet, is tried again on the next use, on the same pool.
+ */
+export function ready(): Promise<OpenConnect> {
+  if (refused) return Promise.reject(refused);
+  building ??= build(config()).catch((error: unknown) => {
+    building = undefined;
+    throw error;
+  });
+  return building;
+}
+
+function pool(c: ConnectExtensionConfig): pg.Pool {
+  if (c.pool) return c.pool;
+  if (ownPool) return ownPool;
+  if (!c.databaseUrl) {
+    throw new OpenConnectError("config_error", "open-connect needs databaseUrl (or pool, or storage).");
+  }
+  ownPool = new pg.Pool({ connectionString: c.databaseUrl, max: c.poolMax ?? POOL_MAX });
+  // An idle connection the server or a pooler closes must not take the process down.
+  ownPool.on("error", (error) =>
+    report(c, new Error(`open-connect lost an idle database connection (${error.name}).`)),
+  );
+  return ownPool;
+}
+
+/** Builds open-connect itself. Every config_error here comes from the config, so it is kept. */
+function create(c: ConnectExtensionConfig): OpenConnect {
+  try {
+    const {
+      databaseUrl: _url,
+      pool: _pool,
+      poolMax: _max,
+      storage,
+      schema,
+      migrate: _migrate,
+      publicUrl,
+      allowedReturnOrigins,
+      eveConnections: _connections,
+      principal: _principal,
+      connectors: _connectors,
+      onReady: _ready,
+      encryptionKeys,
+      ...options
+    } = c;
+    const url = publicUrl ?? evePublicUrl();
+    if (!url) {
+      throw new OpenConnectError(
+        "config_error",
+        "open-connect needs publicUrl, the agent's public URL (like https://agent.example.com), or WORKFLOW_LOCAL_BASE_URL set to it.",
+      );
+    }
+    return openConnect({
+      ...options,
+      storage: storage ?? postgresStorage(pool(c), schema === undefined ? {} : { schema }),
+      encryptionKeys: encryptionKeys as OpenConnectOptions["encryptionKeys"],
+      baseUrl: `${url.replace(/\/+$/, "")}${connectRoutePath()}`,
+      allowedReturnOrigins: [url, ...eveCallbackOrigins(), ...(allowedReturnOrigins ?? [])],
+      onError: (error) => report(c, error),
+    });
+  } catch (error) {
+    if (error instanceof OpenConnectError && error.code === "config_error") refused = error;
+    throw error;
+  }
+}
+
+type OpenConnectOptions = Parameters<typeof openConnect>[0];
+
+/** open-connect's errors never carry a secret, so the default prints them. */
+function report(c: ConnectExtensionConfig, error: Error): void {
+  if (c.onError) c.onError(error);
+  else console.error(`open-connect: ${error.message}`);
+}
+
+async function build(c: ConnectExtensionConfig): Promise<OpenConnect> {
+  const connect = create(c);
+  if (!c.storage && c.migrate !== false) {
+    // Migrations only add, so a schema a newer release already moved ahead is left as it is.
+    await migrate(pool(c), c.schema === undefined ? {} : { schema: c.schema });
+  }
+  c.onReady?.(connect);
+  return connect;
+}
