@@ -1,4 +1,10 @@
-import type { KeyMaterial, OpenConnect, OpenConnectOptions, Storage } from "@open-connect/core";
+import type {
+  GroupResolver,
+  KeyMaterial,
+  OpenConnect,
+  OpenConnectOptions,
+  Storage,
+} from "@open-connect/core";
 import type { defineMcpClientConnection } from "eve/connections";
 import type { Pool } from "pg";
 import { type ConnectorConnectionsOptions, EVE_CONNECTION_NAME, type PrincipalMapper } from "./runtime.js";
@@ -19,7 +25,10 @@ export interface EveConnectionConfig {
 }
 
 export interface ConnectExtensionConfig
-  extends Omit<OpenConnectOptions, "storage" | "encryptionKeys" | "baseUrl" | "allowedReturnOrigins"> {
+  extends Omit<
+    OpenConnectOptions,
+    "storage" | "encryptionKeys" | "baseUrl" | "allowedReturnOrigins" | "groups"
+  > {
   /** The agent's Postgres, as open-connect's own role. Unset at build time is fine; it's read on first use. */
   databaseUrl?: string | undefined;
   /** A pool you already have, instead of `databaseUrl`. */
@@ -43,6 +52,11 @@ export interface ConnectExtensionConfig
    * production domain; elsewhere `WORKFLOW_LOCAL_BASE_URL`, then `VERCEL_URL`).
    */
   publicUrl?: string | undefined;
+  /**
+   * Who is in which group: a resolver as in core, or your access list (group name → member ids, read with
+   * `groupsFromAccess`), for example `{ support: ["slack:T0123:U0456"] }`.
+   */
+  groups?: GroupResolver | Readonly<Record<string, readonly string[]>> | undefined;
   /** More origins a connect may return to. eve's own callback origins are added for you. */
   allowedReturnOrigins?: string[] | undefined;
   /**
@@ -78,7 +92,6 @@ export interface Issue {
 }
 
 const FUNCTIONS = [
-  "groups",
   "authenticate",
   "fetch",
   "now",
@@ -129,6 +142,13 @@ export const configSchema: Schema<ConnectExtensionConfig> = {
       for (const key of BOOLEANS) {
         if (value[key] !== undefined && typeof value[key] !== "boolean")
           fail(key, `${key} must be true or false.`);
+      }
+      const groups = value.groups;
+      const accessList = (v: unknown) =>
+        isObject(v) &&
+        Object.values(v).every((m) => Array.isArray(m) && m.every((x) => typeof x === "string"));
+      if (groups !== undefined && typeof groups !== "function" && !accessList(groups)) {
+        fail("groups", "groups must be a function, or an access list: { group: [member ids] }.");
       }
       for (const key of OBJECTS) {
         if (value[key] !== undefined && !isObject(value[key])) fail(key, `${key} must be an object.`);

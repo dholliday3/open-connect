@@ -3,7 +3,7 @@ import { migrate, postgresStorage } from "@open-connect/postgres";
 import pg from "pg";
 import extension from "../extension.js";
 import type { ConnectExtensionConfig } from "./config.js";
-import { connectRoutePath, eveCallbackOrigins, evePublicUrl } from "./runtime.js";
+import { connectRoutePath, eveCallbackOrigins, evePublicUrl, groupsFromAccess } from "./runtime.js";
 
 /**
  * Our choice, not a measurement: a token request, a connect route and a lease heartbeat at once. A credential
@@ -63,6 +63,7 @@ function create(c: ConnectExtensionConfig): OpenConnect {
       connectors: _connectors,
       onReady: _ready,
       encryptionKeys,
+      groups,
       ...options
     } = c;
     const url = publicUrl ?? evePublicUrl();
@@ -76,6 +77,9 @@ function create(c: ConnectExtensionConfig): OpenConnect {
       ...options,
       storage: storage ?? postgresStorage(pool(c), schema === undefined ? {} : { schema }),
       encryptionKeys: encryptionKeys as OpenConnectOptions["encryptionKeys"],
+      ...(groups === undefined
+        ? {}
+        : { groups: typeof groups === "function" ? groups : groupsFromAccess(groups) }),
       baseUrl: `${url.replace(/\/+$/, "")}${connectRoutePath()}`,
       allowedReturnOrigins: [url, ...eveCallbackOrigins(), ...(allowedReturnOrigins ?? [])],
       onError: (error) => report(c, error),

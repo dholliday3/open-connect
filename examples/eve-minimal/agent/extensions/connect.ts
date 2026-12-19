@@ -19,7 +19,7 @@ export default connect({
     "linear.read": { connection: "linear", scopes: ["read"], token: "user", capability: "linear.read" },
   },
   grants: { "linear.read": ["group:support"] },
-  groups: (principal) => (principal.id === "slack:T1:U1" ? ["support"] : []),
+  groups: { support: ["slack:T1:U1"] },
   eveConnections: {
     linear: {
       tool: "linear.read",

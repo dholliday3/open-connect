@@ -35,7 +35,8 @@ describe("the extension's config", () => {
     [{ ...atBuild, connections: undefined }, "connections is required"],
     [{ ...atBuild, poolMax: 0 }, "poolMax must be a whole number"],
     [{ ...atBuild, migrate: "yes" }, "migrate must be true or false"],
-    [{ ...atBuild, groups: ["support"] }, "groups must be a function"],
+    [{ ...atBuild, groups: ["support"] }, "groups must be a function, or an access list"],
+    [{ ...atBuild, groups: { support: "U1" } }, "groups must be a function, or an access list"],
     [{ ...atBuild, connectors: "all" }, "connectors must be true, false"],
     [{ ...atBuild, eveConnections: { Linear: atBuild.eveConnections.linear } }, "isn't a name eve takes"],
     [
@@ -175,6 +176,8 @@ describe("building on first use", () => {
       encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
       publicUrl: "https://agent.example.com",
       allowBearerLinks: true,
+      grants: { "linear.read": ["group:support"] },
+      groups: { support: ["slack:T1:U1"] },
       onReady: (connect) => ready.push(connect),
     });
     const [first, second] = await Promise.all([build(), build()]);
@@ -190,5 +193,13 @@ describe("building on first use", () => {
     await expect(
       first.token({ connection: "linear", principal: { type: "user", id: "nobody" }, tool: "linear.read" }),
     ).rejects.toMatchObject({ code: "not_granted" });
+    // The access list is read as groupsFromAccess reads it: this person holds the grant, and isn't connected.
+    await expect(
+      first.token({
+        connection: "linear",
+        principal: { type: "user", id: "slack:T1:U1" },
+        tool: "linear.read",
+      }),
+    ).rejects.toMatchObject({ code: "not_connected" });
   });
 });
