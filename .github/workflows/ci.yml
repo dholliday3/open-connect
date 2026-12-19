@@ -7,7 +7,15 @@ on:
 
 jobs:
   check:
+    name: check (eve ${{ matrix.eve }})
     runs-on: ubuntu-latest
+    # The packages are built with the oldest eve they support, which eve requires of an agent (it refuses an
+    # extension built with a newer eve). Each leg runs everything on one eve release. latest warns, never blocks.
+    strategy:
+      fail-fast: false
+      matrix:
+        eve: ["1.0.0", "1.20.0", "latest"]
+    continue-on-error: ${{ matrix.eve == 'latest' }}
     services:
       postgres:
         image: postgres:16
@@ -27,6 +35,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Swap in eve ${{ matrix.eve }}
+        if: matrix.eve != '1.0.0'
+        run: pnpm pkg set "pnpm.overrides.eve=${{ matrix.eve }}" && pnpm install --no-frozen-lockfile
       - run: pnpm type-check
       - run: pnpm lint
       - run: pnpm test

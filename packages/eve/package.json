@@ -56,7 +56,7 @@
   "devDependencies": {
     "@open-connect/fake-provider": "workspace:*",
     "@types/pg": "8.23.1",
-    "eve": "1.16.0",
+    "eve": "1.0.0",
     "pg": "8.23.1"
   }
 }

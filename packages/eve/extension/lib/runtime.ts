@@ -250,7 +250,8 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
 
   if (spec.shared) {
     return (ctx) => {
-      if (ctx.session.auth.steeredBy?.length) {
+      // eve added steering in 1.4.0; before that no one else can steer a turn.
+      if ((ctx.session.auth as { steeredBy?: readonly unknown[] }).steeredBy?.length) {
         const refusal = failed(
           "turn_steered",
           `Another person joined this turn, so ${displayName} can't be used until the caller sends a message.`,
