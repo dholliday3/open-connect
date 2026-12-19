@@ -134,6 +134,33 @@ With `EVE_PUBLIC_ROUTE_PREFIX` set, the prefix goes before `/eve`. For another O
 - A direct Postgres URL is fine; so is any pooler.
 - An idle connection the server drops doesn't take the process down: the pool has an `error` listener, and the next query opens a new connection.
 
+## Using it with Prisma or Drizzle
+
+open-connect keeps its tables, and its migration history (`schema_migrations`), in the Postgres schema `open_connect`. Set another name with the mount's `schema` option, and `--schema` for the CLI. Keep it out of `public`, and don't share it with another library: open-inbox, open-memory and open-connect each keep a `schema_migrations` table in their own schema.
+
+Your ORM only has to stay out of that schema:
+
+- **Prisma:** leave `open_connect` out of the datasource. With no `schemas` list, Prisma manages only the URL's schema (`public`), so the default works:
+
+  ```prisma
+  datasource db {
+    provider = "postgresql"
+    // schemas = ["public"]  // if you list schemas, list only your own
+  }
+  ```
+
+  With `open_connect` in `schemas`, `prisma migrate diff` plans a `DROP TABLE` for each of its tables, and `prisma migrate dev` says it must reset that schema and yours. Behind a pooler, give the Prisma CLI a direct URL (`datasource.url` in `prisma.config.ts`), as Prisma Migrate requires; the app's queries and open-connect can use the pooled URL.
+- **Drizzle:** keep drizzle-kit's `schemaFilter` to your own schemas. `["public"]` is the default; writing it out stops anyone widening it:
+
+  ```ts
+  // drizzle.config.ts
+  export default defineConfig({ dialect: "postgresql", schema: "./db/schema.ts", schemaFilter: ["public"] });
+  ```
+
+  With `open_connect` in the filter, `drizzle-kit push` asks to delete the schema and its tables. `tablesFilter` isn't needed: open-connect puts nothing in your schemas.
+
+Either migration can run first: the ORM's, or open-connect's (on first use, or `pnpm exec open-connect migrate` as a deploy step). The [harness](https://github.com/dholliday3/open-inbox/tree/main/harness) checks all of this with a Prisma app and a Drizzle app on eve 1.0.0, 1.20.0 and the newest release, directly and through PgBouncer in transaction mode: both orders, then `prisma migrate status` and `migrate diff`, and `drizzle-kit generate`, `check`, `push` and `pull`, find nothing to change in open-connect's tables.
+
 ## Bearer links: read this before setting `allowBearerLinks`
 
 A bearer link works for whoever opens it first within 10 minutes, and that person binds their own Linear account as the credential of the person the link names. eve doesn't keep the link private: it stores it in the turn's journaled interaction challenge, so it goes to eve's event log, every stream subscriber and traces. Use `allowBearerLinks` only where eve delivers sign-ins privately. eve's Slack channel does: it sends the button as a direct or ephemeral message to that person. A channel that shows interactions to the whole session (a shared web chat, a group thread) may hand the link to everyone in it. Where your eve users also have a web session on the agent's origin, set `authenticate` instead, so a link works only for the person it was made for.
