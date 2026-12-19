@@ -16,7 +16,7 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "source": "./src/index.ts",
+      "open-connect-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     }
@@ -37,5 +37,8 @@
   "devDependencies": {
     "@open-connect/fake-provider": "workspace:*",
     "@open-connect/storage-conformance": "workspace:*"
+  },
+  "scripts": {
+    "prepublishOnly": "pnpm -w run build"
   }
 }
