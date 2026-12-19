@@ -27,7 +27,7 @@ export default connect({
 });
 ```
 
-[docs/eve.md](../../docs/eve.md) walks through it end to end: env vars, the Postgres role, the OAuth app, Vercel and self-hosted notes. eve 1.16.0 or later (peer `eve: *`, built and tested with 1.16.0), `pg` 8 as a peer, Node 24.
+[docs/eve.md](../../docs/eve.md) walks through it end to end: env vars, the Postgres role, the OAuth app, Vercel and self-hosted notes. eve 1.0.0 or later (peer `eve: *`, built with 1.0.0; CI tests 1.0.0, 1.20.0 and the newest), `pg` 8 as a peer, Node 24.
 
 ## What the mount adds
 

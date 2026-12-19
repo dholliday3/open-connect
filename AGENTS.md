@@ -66,7 +66,7 @@ These apply everywhere, at the strictest level.
   - Routes are Web `Request → Response` handlers, so any framework can mount them.
 - **Errors:** a refusal is a typed `Refusal` with a `code`, a plain `message` that says what to do, and a `connectUrl` when that helps. Unexpected provider errors become `provider_error` with the provider's status, never its secrets.
 - **Comments:** code explains itself. Add a comment only when it's truly needed, and keep it to one line.
-- **Pins:** exact versions for `@nangohq/providers`, the MCP SDK and undici. Commit the lockfile.
+- **Pins:** exact versions for `@nangohq/providers`, the MCP SDK and undici. eve's dev pin is the oldest release we support (1.0.0), since the published extension needs an agent on that eve or newer; raise it only when a feature needs it, and say so in the pull request. The extension takes eve as a peer `*`, as eve's extension docs ask. CI runs on the oldest, a recent and the newest eve. Commit the lockfile.
 
 ## Tests: high signal only
 

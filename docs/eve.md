@@ -10,7 +10,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 
 [packages/eve/README.md](../packages/eve/README.md) lists every mount option and the low-level API. This page is the walkthrough. It uses Linear and an agent that talks to people in Slack.
 
-**Status.** Built for eve 1.16.0, which CI tests. [examples/eve-minimal](../examples/eve-minimal) is built with no env vars in CI and its server is checked with real requests through PgBouncer in transaction mode. Nobody has run it against real Linear or real Slack yet; read [Not yet run against real providers](setup.md#not-yet-run-against-real-providers) first.
+**Status.** Built with eve 1.0.0 and works on later 1.x releases; CI tests 1.0.0, 1.20.0 and the newest. [examples/eve-minimal](../examples/eve-minimal) is built with no env vars in CI and its server is checked with real requests through PgBouncer in transaction mode. Nobody has run it against real Linear or real Slack yet; read [Not yet run against real providers](setup.md#not-yet-run-against-real-providers) first.
 
 ## 1. Install
 
@@ -18,7 +18,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 pnpm add @open-connect/eve
 ```
 
-`eve` (1.16.0 or later) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`core`, `postgres` and `eve`).
+`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`core`, `postgres` and `eve`).
 
 ## 2. Mount it
 
