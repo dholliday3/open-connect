@@ -363,7 +363,7 @@ What it guarantees: open-connect never stores or hands out a token whose reporte
 | Disconnect (this person only) | `connections.revoke(slug, principal)` | `DELETE /v1/connections/:slug?principal=` | `connections.revoke(slug, principal)` |
 | Make my own connector | `admin.probeMcp` then `admin.saveConnector` with `ownerScope: "user"` | as the admin rows | as the admin rows |
 | **eve bridge** | | | |
-| Connectors for this caller, as eve connections | `connectorConnections(connect, ctx)` from `@open-connect/eve` ([eve.md](eve.md#self-serve-connectors)) | in-process only | |
+| Connectors for this caller, as eve connections | `connectors: true` in the eve mount, or `connectorConnections(connect, ctx)` from `@open-connect/eve/runtime` ([eve.md](eve.md#self-serve-connectors)) | in-process only | |
 | Policy helpers | `approvalFor`, `allowedIn`, `toolFilterFor`, `connectorConnection` | | |
 
 Connect links are made when asked for, not in the listing, so listing creates no flow rows.
