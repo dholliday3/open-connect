@@ -54,10 +54,10 @@ interface Setup {
 }
 
 const LIVE_MANIFEST = {
-  display_information: { name: "Dwight (live)" },
+  display_information: { name: "Triage Bot (live)" },
   features: {
-    bot_user: { display_name: "dwight" },
-    slash_commands: [{ command: "/dwight", description: "Ask Dwight", should_escape: false }],
+    bot_user: { display_name: "triage-bot" },
+    slash_commands: [{ command: "/triage-bot", description: "Ask Triage Bot", should_escape: false }],
   },
   oauth_config: { redirect_urls: ["https://old.example.com/cb"], scopes: { bot: ["admin"] } },
   settings: {
@@ -89,8 +89,8 @@ async function setup(
           slackAppId: SLACK_APP_ID,
           ...(teamId ? { slackTeamId: teamId } : {}),
           slackManifest: {
-            display_information: { name: "Dwight" },
-            features: { bot_user: { display_name: "dwight" } },
+            display_information: { name: "Triage Bot" },
+            features: { bot_user: { display_name: "triage-bot" } },
             oauth_config: { redirect_urls: ["https://old.example.com/cb"], scopes: { bot: ["admin"] } },
           },
           overrides: {
@@ -292,7 +292,7 @@ describe("Slack manifest", () => {
         user: ["search:read"],
       },
     });
-    expect(manifest.features).toEqual({ bot_user: { display_name: "dwight" } });
+    expect(manifest.features).toEqual({ bot_user: { display_name: "triage-bot" } });
   });
 
   it("syncs only the scopes and the callback into the live manifest, keeping fields made by hand", async () => {

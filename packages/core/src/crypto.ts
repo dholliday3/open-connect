@@ -11,7 +11,13 @@ export interface Sealed {
   keyId: string;
 }
 
-function toKey(id: string, material: KeyMaterial): Buffer {
+function toKey(id: string, material: KeyMaterial | undefined): Buffer {
+  if (typeof material !== "string" && !(material instanceof Uint8Array)) {
+    throw new OpenConnectError(
+      "config_error",
+      `Encryption key "${id}" isn't set. Set it to base64 of 32 random bytes (\`openssl rand -base64 32\`).`,
+    );
+  }
   const key = typeof material === "string" ? Buffer.from(material, "base64") : Buffer.from(material);
   if (key.length !== 32) {
     throw new OpenConnectError(
@@ -28,6 +34,12 @@ export class Keyring {
   private readonly keys: Map<string, Buffer>;
 
   constructor(config: EncryptionKeys) {
+    if (typeof config?.keys !== "object" || config.keys === null) {
+      throw new OpenConnectError(
+        "config_error",
+        "encryptionKeys is required: { current, keys: { [id]: key } }.",
+      );
+    }
     this.keys = new Map(Object.entries(config.keys).map(([id, material]) => [id, toKey(id, material)]));
     if (!this.keys.has(config.current)) {
       throw new OpenConnectError(

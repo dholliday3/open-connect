@@ -4,8 +4,8 @@ import { defineConfig } from "vitest/config";
 // `pnpm smoke`. Each suite skips unless OPEN_CONNECT_SMOKE=1 and its provider's variables are set.
 export default defineConfig({
   root: import.meta.dirname,
-  resolve: { conditions: ["source"] },
-  ssr: { resolve: { conditions: ["source"] } },
+  resolve: { conditions: ["open-connect-source"] },
+  ssr: { resolve: { conditions: ["open-connect-source"] } },
   test: {
     include: ["suites/**/*.smoke.ts"],
     // One provider at a time: interactive connects share one local port, and logs stay readable.

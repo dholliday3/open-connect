@@ -701,6 +701,15 @@ describe.skipIf(!url)("postgres", () => {
     expect(await migrate(pool(2), { schema })).toEqual([]);
   });
 
+  it("migrates as a no-op after a rollback, when the schema has a migration this version doesn't know", async () => {
+    const schema = await freshSchema();
+    const p = pool(2);
+    await p.query(
+      `INSERT INTO "${schema}".schema_migrations (version, name) VALUES (999, 'from_a_newer_release')`,
+    );
+    expect(await migrate(p, { schema })).toEqual([]);
+  });
+
   it("rotate-key re-encrypts every row, and the old key stops working once dropped", async () => {
     fake = await startFakeProvider();
     const schema = await freshSchema();

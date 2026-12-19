@@ -20,7 +20,7 @@ import {
   isConnectionAuthorizationRequiredError,
 } from "eve/connections";
 import { afterEach, describe, expect, it } from "vitest";
-import { groupsFromAccess, openConnectAuth, type PrincipalMapper } from "../src/index.js";
+import { groupsFromAccess, openConnectAuth, type PrincipalMapper } from "../extension/lib/runtime.js";
 
 const BASE = "https://agent.example.com/connect";
 const MCP = { url: "https://mcp.linear.app/mcp" };
@@ -42,7 +42,7 @@ interface Setup {
   storage: Storage;
   provider: FakeProvider;
   clock: { now: number };
-  /** Dwight's access groups: group name → members. Edited in place, like a config reload. */
+  /** The agent's access groups: group name → members. Edited in place, like a config reload. */
   access: { support: string[] };
   options: OpenConnectOptions;
 }
@@ -253,7 +253,7 @@ describe("refusals", () => {
     await (await connectThroughEve(s, auth, alice)).complete();
     await auth.getToken({ principal: alice, connection: MCP });
 
-    // Dwight's config/access.ts drops alice from the group that holds the grant.
+    // The agent's config/access.ts drops alice from the group that holds the grant.
     s.access.support = [];
     const error = await thrown(auth.getToken({ principal: alice, connection: MCP }));
     expect(error).toMatchObject({ reason: "not_granted", retryable: false });
@@ -386,7 +386,7 @@ describe("refusals", () => {
 
   it("never mints a sign-in link that binds a person's account to a principal that isn't a user", async () => {
     const s = await setup();
-    for (const mapped of [APP_PRINCIPAL, { type: "agent", id: "dwight" } as const]) {
+    for (const mapped of [APP_PRINCIPAL, { type: "agent", id: "triage-bot" } as const]) {
       const auth = userAuth(s.connect, "linear.read", () => mapped);
       expect(await thrown(auth.getToken({ principal: alice, connection: MCP }))).toMatchObject({
         reason: "principal_required",
@@ -527,11 +527,56 @@ describe("eve's connection auth", () => {
   });
 });
 
+describe("openConnectAuth with a getter, as at build time", () => {
+  it("builds nothing until a token is asked for, then refuses with the config_error, not a TypeError", async () => {
+    let calls = 0;
+    const auth = openConnectAuth(
+      () => {
+        calls += 1;
+        // What core does when OPEN_CONNECT_KEY isn't set.
+        return openConnect({
+          ...({} as OpenConnectOptions),
+          storage: memoryStorage(),
+          baseUrl: BASE,
+          connections: {},
+          encryptionKeys: { current: "k1", keys: { k1: undefined as unknown as string } },
+        });
+      },
+      { connection: "linear", tool: "linear.read" },
+    );
+    expect(calls).toBe(0);
+    if (typeof auth !== "function") throw new Error("expected a resolver");
+    const resolved = await auth(session(alice));
+    expect(calls).toBe(1);
+    if (!("getToken" in resolved)) throw new Error("expected getToken");
+    const error = await thrown(
+      Promise.resolve().then(() => resolved.getToken({ principal: alice, connection: MCP } as never)),
+    );
+    expect(isConnectionAuthorizationFailedError(error)).toBe(true);
+    expect(error).toMatchObject({ reason: "config_error", retryable: false });
+    expect(error.message).toContain('Encryption key "k1" isn\'t set');
+  });
+
+  it("behaves as the instance does once built: interactive for a person's own token", async () => {
+    const s = await setup();
+    const auth = openConnectAuth(() => s.connect, { connection: "linear", tool: "linear.read" });
+    if (typeof auth !== "function") throw new Error("expected a resolver");
+    const resolved = (await auth(session(alice))) as InteractiveAuthorizationDefinition;
+    expect(resolved.principalType).toBe("user");
+    const error = await thrown(resolved.getToken({ principal: alice, connection: MCP }));
+    expect(isConnectionAuthorizationRequiredError(error)).toBe(true);
+  });
+});
+
 describe("groupsFromAccess", () => {
   it("reads a principal key as that principal only, and any other member as a bare user id", async () => {
-    const groups = groupsFromAccess({ bots: ["agent:dwight"], people: ["U1", "user:U2"], apps: ["app:app"] });
-    expect(await groups({ type: "agent", id: "dwight" })).toEqual(["bots"]);
-    expect(await groups({ type: "user", id: "agent:dwight" })).toEqual([]);
+    const groups = groupsFromAccess({
+      bots: ["agent:triage-bot"],
+      people: ["U1", "user:U2"],
+      apps: ["app:app"],
+    });
+    expect(await groups({ type: "agent", id: "triage-bot" })).toEqual(["bots"]);
+    expect(await groups({ type: "user", id: "agent:triage-bot" })).toEqual([]);
     expect(await groups({ type: "user", id: "U1" })).toEqual(["people"]);
     expect(await groups({ type: "user", id: "U2" })).toEqual(["people"]);
     expect(await groups({ type: "agent", id: "U1" })).toEqual([]);

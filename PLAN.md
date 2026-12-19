@@ -13,7 +13,7 @@ A TypeScript library that any agent or app imports to connect to third-party too
 
 The same engine also runs as a standalone service.
 
-**First adopter:** Dwight, an eve agent that today keeps its tokens in env vars and its access list in `config/access.ts`.
+**First adopter:** an eve agent that today keeps its tokens in env vars and its access list in `config/access.ts`.
 
 ## 2. Scope
 
@@ -119,13 +119,14 @@ Also:
 - A fake MCP authorization server completes discovery, registration and consent.
 - Manual check: real consent with Notion's and Linear's MCP servers, then a tool call through eve.
 
-### M6. eve adapter and Dwight (about 3 days)
+### M6. eve adapter and the first agent (about 3 days)
 - `packages/eve`: `openConnectAuth(connect, { connection, tool, principal? })`, built against eve 1.9.0. A `user` tool is an interactive eve connection whose sign-in link is open-connect's; a `bot` or `app` tool is app-scoped and checks the turn's caller.
 - `groupsFromAccess(access)`: an app's access groups feed the group resolver.
-- Dwight moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver. The steps are in `packages/eve/README.md`.
+- The first agent moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver. The steps are in `docs/eve.md`.
+- Since then (the drop-in goal in AGENTS.md): `@open-connect/eve` is an eve extension, mounted in one file with config; the adapter above moved to `@open-connect/eve/runtime` and takes a getter. `examples/eve-minimal` is built with no env vars in CI and its built server is checked through PgBouncer.
 
 *Done when:*
-- Manual check: Dwight reads Linear through open-connect in Slack.
+- Manual check: the agent reads Linear through open-connect in Slack.
 - Removing the grant takes the tool away on the next turn, and the audit row shows the refusal (`packages/eve/test/eve.test.ts`, "takes the tool away on the next call when the grant goes, and audits the refusal"; eve itself asks again each turn).
 
 ### M7. Slack and GitHub (about 4 days)

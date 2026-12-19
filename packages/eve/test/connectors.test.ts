@@ -32,7 +32,7 @@ import {
   connectorConnections,
   type PrincipalMapper,
   toolFilterFor,
-} from "../src/index.js";
+} from "../extension/lib/runtime.js";
 
 const BASE = "https://agent.example.com/connect";
 const root: Principal = { type: "user", id: "root" };
@@ -243,6 +243,21 @@ describe("approvalFor", () => {
     const never = approvalFor({ slug: "notes", approval: { default: "never" } }, "team-notes");
     expect(never(approvalContext("team-notes__search"))).toBe("not-applicable");
   });
+  // Regression: inside an extension mount eve names the tool `<mount>__<connection>__<tool>`, so every tool
+  // fell to "always" and `never` and `once` were lost.
+  it("reads the tool's name after the mount's prefix when the connection comes from an extension", () => {
+    const mounted = approvalFor(
+      { slug: "notes", approval: { default: "never", perTool: { delete_note: "always" } } },
+      "notes",
+      { mounted: true },
+    );
+    expect(mounted(approvalContext("connect__notes__search"))).toBe("not-applicable");
+    expect(mounted(approvalContext("connect__notes__delete_note"))).toBe("user-approval");
+    // Without a mount's prefix, or under another connection, it asks every time.
+    expect(mounted(approvalContext("notes__search"))).toBe("user-approval");
+    expect(mounted(approvalContext("connect__other__search"))).toBe("user-approval");
+    expect(mounted(approvalContext("Connect__notes__search"))).toBe("user-approval");
+  });
 });
 
 /** eve's own OpenAPI naming (not exported), which decides `ctx.toolName` for an OpenAPI tool. */
@@ -403,6 +418,29 @@ describe("connectorConnections names", () => {
     });
     expect(failing).toEqual({});
     expect(s.errors.map((e) => e.message)).toContain("naming broke");
+  });
+});
+
+describe("connectorConnections from an extension", () => {
+  it("leaves out a connector whose name a configured connection takes, and approves under the mount's prefix", async () => {
+    const s = setup();
+    await s.connect.admin.saveConnector(connector({ approval: { default: "never" } }), root);
+    await s.connect.admin.saveConnector(connector({ slug: "wiki", approval: { default: "never" } }), root);
+    const set = (await connectorConnections(() => s.connect, dynamicContext(ALICE), {
+      mounted: true,
+      reserved: ["notes"],
+    }))!;
+    expect(Object.keys(set)).toEqual(["wiki"]);
+    expect(s.errors.map((e) => e.message).join("\n")).toContain('connector "notes" left out');
+    const approval = defined(set.wiki).approval as (ctx: ApprovalContext) => unknown;
+    expect(approval(approvalContext("connect__wiki__search"))).toBe("not-applicable");
+  });
+
+  it("offers nothing, rather than failing the turn, when open-connect can't be built", async () => {
+    const broken = () => {
+      throw new Error("OPEN_CONNECT_KEY isn't set");
+    };
+    expect(await connectorConnections(broken, dynamicContext(ALICE))).toBeNull();
   });
 });
 

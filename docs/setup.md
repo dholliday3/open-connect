@@ -1,6 +1,6 @@
 # Set up open-connect
 
-Step by step, for the library inside your app. Step 13 runs the same engine as a standalone service. For an eve agent, follow [eve.md](eve.md), which uses steps 1 to 4 from here.
+Step by step, for the library inside your app. Step 13 runs the same engine as a standalone service. For an eve agent, follow [eve.md](eve.md) instead: its extension runs the migrations, mounts the routes and sets `baseUrl` and the return origins for you (steps 4, 6 and 7).
 
 Every name below (options, routes, commands, env vars, refusal codes) is the code's. The design and the reasons behind it are in [design.md](design.md).
 
@@ -41,18 +41,18 @@ With pnpm, point the dependencies and an override at the tarballs:
 "pnpm": { "overrides": { "@open-connect/core": "file:vendor/open-connect-core-0.1.0.tgz" } }
 ```
 
-Add `eve`, `server` or `client` the same way when you need them. `server` also depends on `@open-connect/postgres` 0.1.0, so with it install `postgres` too (with pnpm, add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`). `eve` has `eve` as a peer dependency, and eve itself needs Node 24. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `npm install @open-connect/core @open-connect/postgres pg`.
+Add `eve`, `server` or `client` the same way when you need them. `eve` and `server` also depend on `@open-connect/postgres` 0.1.0, so with either install `postgres` too (with pnpm, add a second override, `"@open-connect/postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`). `eve` has `eve` and `pg` as peer dependencies, and eve itself needs Node 24. A backend that only calls the service still needs `@open-connect/core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `npm install @open-connect/core @open-connect/postgres pg`.
 
 The five tarballs were checked by installing them with npm into an empty project and importing each package (an API-key token from `core`, an `unavailable` refusal from `client`, migrations into a throwaway schema with `postgres`, a caller token from `server`, the principal mapping from `eve`), and running both CLIs' `--help`.
 
 **Publishing** (the maintainer does this; nothing in the repository publishes). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
 
 1. Set the same `version` in all five `packages/*/package.json` (they depend on each other at exactly that version once packed).
-2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`).
+2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
 3. `npm login` to an account that can publish to the `@open-connect` scope, then publish in dependency order, `core` first: `for p in core postgres client eve server; do pnpm --filter @open-connect/$p publish --access public; done`. `pnpm publish` rewrites `workspace:*` as `pnpm pack` does.
 4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
-Node 22.18 or later (the workspace's `engines`); CI runs Node 24.
+`core`, `postgres`, `client` and `server` need Node 22.18 or later. `@open-connect/eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
 
 ## 2. Make an encryption key
 
@@ -97,7 +97,7 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 | `--database-url <url>` | `$OPEN_CONNECT_DATABASE_URL`, then `$DATABASE_URL`. Prefer the variable: other users on the machine can see command lines |
 | `--schema <name>` | `open_connect` |
 
-It prints `Applied migrations 1, 2, 3, 4 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too.
+It prints `Applied migrations 1, 2, 3, 4, 5 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too. After a rollback to an older version, it applies nothing and leaves the newer migrations in place: migrations only add.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@open-connect/postgres` does the same; the examples call it at startup.
 
@@ -141,7 +141,7 @@ export const connect = openConnect({
   grants: {
     "linear.read": ["group:engineering", "group:support"],
     "linear.write": ["group:engineering"],
-    analytics: ["group:engineering", "agent:dwight"],
+    analytics: ["group:engineering", "agent:triage-bot"],
   },
   groups: (principal) => groupsOf(principal),
   authenticate: (request) => sessionPrincipal(request),
@@ -414,7 +414,7 @@ open-connect-server new-token
 # tokenSha256: …
 ```
 
-Give the token to the caller as a secret. In its entry under `callers`, put `"tokenSha256"` (only hashes from `new-token`), or `"token": { "$env": "DWIGHT_SERVICE_TOKEN" }` (at least 46 characters, the length `new-token` makes), and `"connections"`, the connections it may use. Two flags, both off by default, and both hand out bearer links (the service's links connect whoever opens them within 10 minutes, `FLOW_TTL_MS`):
+Give the token to the caller as a secret. In its entry under `callers`, put `"tokenSha256"` (only hashes from `new-token`), or `"token": { "$env": "TRIAGE_BOT_SERVICE_TOKEN" }` (at least 46 characters, the length `new-token` makes), and `"connections"`, the connections it may use. Two flags, both off by default, and both hand out bearer links (the service's links connect whoever opens them within 10 minutes, `FLOW_TTL_MS`):
 
 - `"refusalLinks": true` puts a live connect link in the caller's `not_connected`, `reconsent_required` and `missing_scope` refusals. Refusals often go on to a model or a shared channel, and anyone there who opens the link first binds their own account to the person it names. Leave it off and mint links with `POST /v1/connect-url` for the signed-in person instead.
 - `"manageShared": true` lets the caller make links for, and revoke, `app:app`, the shared credential every `bot` and `app` tool uses. Whoever opens such a link binds their account as that shared credential, so give it only to an admin tool.
@@ -445,7 +445,7 @@ OPEN_CONNECT_CONFIG=./open-connect.json node packages/server/dist/main.js
 docker build -f packages/server/Dockerfile -t open-connect-server .
 docker run -p 3000:3000 \
   -v "$PWD/open-connect.json:/config/open-connect.json:ro" -e OPEN_CONNECT_CONFIG=/config/open-connect.json \
-  -e DATABASE_URL -e OPEN_CONNECT_KEY -e PUBLIC_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e DWIGHT_SERVICE_TOKEN \
+  -e DATABASE_URL -e OPEN_CONNECT_KEY -e PUBLIC_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e TRIAGE_BOT_SERVICE_TOKEN \
   open-connect-server
 
 # One binary, with Bun
@@ -511,7 +511,7 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 - Whether Linear's token response reports the granted `scope`. If a provider doesn't, open-connect records the scopes it asked for, so the scope check trusts the consent.
 - Whether a refresh token comes back and refresh works. An expired credential with no refresh token drops out of `listTools()`.
 - Whether `mcp.linear.app` accepts an access token from your own Linear OAuth app (the `linear` provider), or needs one registered through `linear-mcp`.
-- Dwight (or any eve agent) reading Linear through open-connect in Slack: the private Connect button, eve's callback origin in `allowedReturnOrigins`, and the turn resuming.
+- An eve agent reading Linear through open-connect in Slack: the private Connect button, eve's callback origin in `allowedReturnOrigins`, and the turn resuming.
 
 **MCP OAuth** (PLAN.md M5 manual check: Notion's and Linear's MCP servers)
 - Discovery is strict: the protected-resource metadata must exist and cover the server URL, the authorization server must list `S256` and the `code` response type, and its `issuer` must match. A real server that skips one is refused with `provider_error`.

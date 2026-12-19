@@ -2,10 +2,10 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet, but they are ready to publish: `pnpm pack:all` writes the five tarballs to `dist-pack/`, and [setup.md](docs/setup.md#1-install) says how to install them and how to publish.
+**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet, but they are ready to publish: `pnpm pack:all` writes the five tarballs to `dist-pack/`, and [setup.md](docs/setup.md#1-install) says how to install them and how to publish.
 
 - [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
-- [docs/eve.md](docs/eve.md): wire it into an eve agent, end to end.
+- [docs/eve.md](docs/eve.md): add it to an eve agent: one package, one mount file.
 - [docs/design.md](docs/design.md): what it is, how it works, and why.
 - [PLAN.md](PLAN.md): milestones, each with how it's proven.
 - [AGENTS.md](AGENTS.md): guiding principles and rules for anyone, person or agent, working on it.
@@ -14,46 +14,38 @@ Siblings: [open-inbox](https://github.com/dholliday3/open-inbox) (an always-on i
 
 ## The idea in one example
 
-```ts
-import { openConnect } from "@open-connect/core";
-import { groupsFromAccess, openConnectAuth } from "@open-connect/eve";
-import { postgresStorage } from "@open-connect/postgres";
-import { defineMcpClientConnection } from "eve/connections";
-import pg from "pg";
+An eve agent gets open-connect from one package and one file:
 
-export const connect = openConnect({
-  // Your app's Postgres, in its own schema, through a role only open-connect uses.
-  storage: postgresStorage(new pg.Pool({ connectionString: process.env.OPEN_CONNECT_DATABASE_URL })),
+```ts
+// agent/extensions/connect.ts
+import connect from "@open-connect/eve";
+
+export default connect({
+  // The agent's Postgres, in its own schema, through a role only open-connect uses.
+  databaseUrl: process.env.OPEN_CONNECT_DATABASE_URL,
   // A base64 32-byte key, kept outside the database.
-  encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } },
-  // Where the connect routes are mounted. The provider's callback is `${baseUrl}/callback`.
-  baseUrl: "https://agent.example.com/eve/v1/open-connect",
+  encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY } },
+  // The provider's callback is `${publicUrl}/eve/v1/open-connect/callback`.
+  publicUrl: process.env.AGENT_URL,
   allowBearerLinks: true, // eve's Slack channel sends sign-in links privately; see docs/eve.md
   connections: {
-    linear: {
-      provider: "linear",
-      clientId: process.env.LINEAR_CLIENT_ID!,
-      clientSecret: process.env.LINEAR_CLIENT_SECRET!,
-    },
+    linear: { provider: "linear", clientId: process.env.LINEAR_CLIENT_ID, clientSecret: process.env.LINEAR_CLIENT_SECRET },
   },
   // Scopes in code...
-  tools: {
-    "linear.read": { connection: "linear", scopes: ["read"], token: "user", capability: "linear.read" },
-  },
+  tools: { "linear.read": { connection: "linear", scopes: ["read"], token: "user", capability: "linear.read" } },
   // ...permission in config.
   grants: { "linear.read": ["group:engineering"] },
-  groups: groupsFromAccess({ engineering: ["slack:T0123:U0456"] }),
-});
-
-// An eve connection: every token eve asks for passes the grant check and the scope check.
-export default defineMcpClientConnection({
-  url: "https://mcp.linear.app/mcp",
-  description: "Linear: issues, projects, cycles and comments.",
-  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.read" }),
+  groups: { engineering: ["slack:T0123:U0456"] },
+  // The eve connection: every token eve asks for passes the grant check and the scope check.
+  eveConnections: {
+    linear: { tool: "linear.read", url: "https://mcp.linear.app/mcp", description: "Linear: issues and projects." },
+  },
 });
 ```
 
-Outside eve, a tool calls `connect.token({ connection, principal, tool })` and gets `{ token, headers, expiresAt? }`, or a `Refusal` that says why and what to do.
+The extension serves the connect routes, gives the agent the `connect__linear` connection, works out where eve sends sign-ins back, and creates its tables on first use. `eve build` needs none of the env vars. It is built for self-hosted eve and for eve on Vercel (pooled Postgres URLs, nothing on a timer); neither has been deployed with it yet.
+
+Outside eve, `openConnect({ storage, encryptionKeys, baseUrl, connections, tools, grants })` from `@open-connect/core` is the same engine: mount `connect.handler` (a Web `Request → Response` handler) in any framework, and a tool calls `connect.token({ connection, principal, tool })` to get `{ token, headers, expiresAt? }`, or a `Refusal` that says why and what to do. The [Hono and Next examples](examples) do that.
 
 ## Install
 
@@ -61,13 +53,13 @@ Outside eve, a tool calls `connect.token({ connection, principal, tool })` and g
 |---|---|
 | `@open-connect/core` | the engine: `openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage |
 | `@open-connect/postgres` | Postgres storage, `migrate()`, and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`) |
-| `@open-connect/eve` | `openConnectAuth()` for eve connections, and `groupsFromAccess()` |
+| `@open-connect/eve` | an eve extension: one mount file with config; `@open-connect/eve/runtime` has the low-level adapter (`openConnectAuth()`, `groupsFromAccess()`) |
 | `@open-connect/server` | the standalone service: HTTP API, service tokens, Docker image, Bun binary |
 | `@open-connect/client` | the service's HTTP client, with the same `token()` |
 
 ```sh
 pnpm add @open-connect/core @open-connect/postgres pg   # the library
-pnpm add @open-connect/eve                              # for an eve agent
+pnpm add @open-connect/eve                              # for an eve agent (pg comes as a peer)
 pnpm add @open-connect/client                           # to call the service
 ```
 
@@ -77,7 +69,7 @@ None of these are published yet. Until they are, build them from this repository
 
 - **Library in your app** (the default). Import `@open-connect/core` and `@open-connect/postgres`, mount the connect routes in your web framework, and call `connect.token()` in your tools. Tables live in your app's Postgres. With an `authenticate` hook, a connect link only works for the signed-in person it was made for. [docs/setup.md](docs/setup.md).
 - **Standalone service plus client.** Run `@open-connect/server` (Node, Docker or one Bun binary) with its own Postgres, and call it from any backend with `@open-connect/client` and a service token scoped to named connections. Use it when the caller can't import TypeScript, or several apps share one set of connections. Its connect links are bearer links. [docs/setup.md, the service](docs/setup.md#13-run-it-as-a-service).
-- **An eve agent.** The library, plus `@open-connect/eve`. [docs/eve.md](docs/eve.md).
+- **An eve agent.** `@open-connect/eve` and one mount file; it brings the library and its Postgres storage. [docs/eve.md](docs/eve.md).
 
 Connections, tools and grants live in code. Admins can also add MCP and catalog connectors at runtime, stored in Postgres with client secrets encrypted; code wins on a name clash, and personal connectors are off by default. [docs/self-serve.md](docs/self-serve.md).
 

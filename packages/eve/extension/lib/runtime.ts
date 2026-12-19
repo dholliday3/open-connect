@@ -15,6 +15,7 @@ import {
   type ToolFilter,
 } from "@open-connect/core";
 import {
+  type AuthorizationDefinition,
   type ConnectionAuthDefinition,
   ConnectionAuthorizationFailedError,
   ConnectionAuthorizationRequiredError,
@@ -116,9 +117,44 @@ const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
  *   `app:app`. Any other caller that isn't a person needs the `principal` option.
  */
 export function openConnectAuth(
-  connect: OpenConnect,
+  connect: ConnectSource,
   options: OpenConnectAuthOptions,
 ): ConnectionAuthDefinition {
+  if (typeof connect !== "function") return authForTool(connect, options);
+  // A getter: nothing is built until a turn needs a token, so `eve build` needs no secrets.
+  return async (ctx): Promise<AuthorizationDefinition> => {
+    let auth: ConnectionAuthDefinition;
+    try {
+      auth = authForTool(await connect(), options);
+    } catch (error) {
+      return unavailableAuth(options.connection, error);
+    }
+    return typeof auth === "function" ? await auth(ctx) : (auth as AuthorizationDefinition);
+  };
+}
+
+/**
+ * open-connect itself, or a function that returns it (built on first use, for example from env vars that are
+ * unset while `eve build` runs).
+ */
+export type ConnectSource = OpenConnect | (() => OpenConnect | Promise<OpenConnect>);
+
+async function resolve(connect: ConnectSource): Promise<OpenConnect> {
+  return typeof connect === "function" ? connect() : connect;
+}
+
+/** eve auth that refuses every token because open-connect couldn't be built: a config_error says why. */
+function unavailableAuth(connection: string, error: unknown): AuthorizationDefinition {
+  const config = error instanceof OpenConnectError && error.code === "config_error";
+  const refusal = new ConnectionAuthorizationFailedError(connection, {
+    message: config ? error.message : `open-connect isn't available for ${connection}. Try again.`,
+    reason: config ? "config_error" : "unavailable",
+    retryable: !config,
+  });
+  return { principalType: "app", displayName: connection, getToken: () => Promise.reject(refusal) };
+}
+
+function authForTool(connect: OpenConnect, options: OpenConnectAuthOptions): ConnectionAuthDefinition {
   const { connection, tool: toolName } = options;
   const tools = connect.engine.options.tools ?? {};
   const tool = Object.hasOwn(tools, toolName) ? tools[toolName] : undefined;
@@ -247,7 +283,10 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
         url = await connect.connectUrl({ connection, principal: who, returnTo: callbackUrl });
       } catch (error) {
         if (error instanceof OpenConnectError && error.code === "bad_request") {
-          throw failed("config_error", `open-connect refused eve's callback URL: ${error.message}`);
+          throw failed(
+            "config_error",
+            `open-connect refused eve's callback URL: ${error.message} Off Vercel, set WORKFLOW_LOCAL_BASE_URL to the agent's public URL.`,
+          );
         }
         throw failed("unavailable", `Couldn't start connecting ${displayName}. Try again.`, true);
       }
@@ -273,8 +312,8 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
 
 /**
  * Builds open-connect's `groups` option from an app's access groups (group name → member ids), such
- * as Dwight's `config/access.ts`. A member that parses as a principal key (`user:U123`,
- * `agent:dwight`, `app:app`) names that principal only; any other member is a bare user id. It is
+ * as an agent's `config/access.ts`. A member that parses as a principal key (`user:U123`,
+ * `agent:triage-bot`, `app:app`) names that principal only; any other member is a bare user id. It is
  * read on every token request, so removing someone takes effect on their next call.
  */
 export function groupsFromAccess(
@@ -302,6 +341,20 @@ export function groupsFromAccess(
  * `connectionToolName`). The approval policy reads the remote tool's name back from it.
  */
 const TOOL_SEPARATOR = "__";
+
+/** eve's name for a mount: the mount file's name, which can't hold `__`. */
+const MOUNT_NAME = /^[a-z][a-z0-9-]*$/;
+
+/**
+ * The tool name without the mount's prefix. eve names a dynamic connection from an extension
+ * `<mount>__<name>` (eve 1.16.0, `namedEntries`), so its tools are `<mount>__<name>__<tool>`.
+ * A name with no mount prefix comes back empty, so it matches no connection.
+ */
+function ownName(toolName: string, mounted: boolean): string {
+  if (!mounted) return toolName;
+  const at = toolName.indexOf(TOOL_SEPARATOR);
+  return at > 0 && MOUNT_NAME.test(toolName.slice(0, at)) ? toolName.slice(at + TOOL_SEPARATOR.length) : "";
+}
 
 /** eve's own policy for one open-connect approval mode. */
 function policyOf(mode: ApprovalMode): ApprovalPolicy {
@@ -385,21 +438,24 @@ function approvalModes(
  * `approval.perTool` gets that mode; any other gets `approval.default`. For an OpenAPI connector, eve
  * renames operations, and a name eve changed can only make approval stricter than the default (see
  * docs/eve.md). A tool name that doesn't start with `<connectionName>__` (so isn't this
- * connection's) asks every time.
+ * connection's) asks every time. `mounted`: the connection comes from an extension's dynamic
+ * connections, so eve puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
  */
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & {
     protocol?: AvailableConnector["protocol"];
   },
   connectionName: string = connector.slug,
+  options: { mounted?: boolean } = {},
 ): ApprovalPolicy {
   const prefix = `${connectionName}${TOOL_SEPARATOR}`;
   const modeOf = approvalModes(connector.approval, connector.protocol);
   const policies = new Map<ApprovalMode, ApprovalPolicy>();
   const strict = always();
   return (ctx: ApprovalContext) => {
-    if (!ctx.toolName.startsWith(prefix)) return strict(ctx);
-    const mode = modeOf(ctx.toolName.slice(prefix.length));
+    const own = ownName(ctx.toolName, options.mounted === true);
+    if (!own.startsWith(prefix)) return strict(ctx);
+    const mode = modeOf(own.slice(prefix.length));
     let policy = policies.get(mode);
     if (!policy) {
       policy = policyOf(mode);
@@ -443,6 +499,8 @@ export interface ConnectorConnectionOptions {
   connectionName?: string;
   /** What the model reads about the connection. Defaults to the connector's description, else its name. */
   description?: string;
+  /** Offered from an eve extension, so eve prefixes the name with the mount's. See {@link approvalFor}. */
+  mounted?: boolean;
 }
 
 /**
@@ -476,7 +534,7 @@ export function connectorConnection(
   const common = {
     description: options.description ?? connector.description ?? connector.name,
     instanceKey: `open-connect:${connector.slug}:${connector.id}`,
-    approval: approvalFor(connector, connectionName),
+    approval: approvalFor(connector, connectionName, { mounted: options.mounted === true }),
     auth,
   };
   if (connector.protocol === "mcp") {
@@ -513,6 +571,10 @@ export interface ConnectorConnectionsOptions {
    * `onError`.
    */
   connectionName?: (connector: AvailableConnector) => string;
+  /** Offered from an eve extension, so eve prefixes each name with the mount's. See {@link approvalFor}. */
+  mounted?: boolean;
+  /** Names already taken by other connections in the same set: a connector with one is left out. */
+  reserved?: readonly string[];
 }
 
 /** eve's rule for a connection name: lowercase letters, digits and dashes, starting with a letter, up to 64. */
@@ -529,10 +591,17 @@ export const EVE_CONNECTION_NAME = /^[a-z][a-z0-9-]{0,63}$/;
  * ```
  */
 export async function connectorConnections(
-  connect: OpenConnect,
+  source: ConnectSource,
   ctx: Pick<DynamicContext, "session" | "conversation" | "turn" | "memo">,
   options: ConnectorConnectionsOptions = {},
 ): Promise<DynamicConnectionSet | null> {
+  let connect: OpenConnect;
+  try {
+    connect = await resolve(source);
+  } catch {
+    // open-connect couldn't be built: no connectors this turn. The routes and tokens say why.
+    return null;
+  }
   const map = options.principal ?? evePrincipal;
   let principal: Principal | null;
   try {
@@ -573,7 +642,12 @@ export async function connectorConnections(
       reportTo(connect, error);
       continue;
     }
-    if (typeof name !== "string" || !EVE_CONNECTION_NAME.test(name) || Object.hasOwn(set, name)) {
+    if (
+      typeof name !== "string" ||
+      !EVE_CONNECTION_NAME.test(name) ||
+      Object.hasOwn(set, name) ||
+      options.reserved?.includes(name)
+    ) {
       reportTo(
         connect,
         new Error(
@@ -582,7 +656,11 @@ export async function connectorConnections(
       );
       continue;
     }
-    const definition = connectorConnection(connect, connector, { principal: map, connectionName: name });
+    const definition = connectorConnection(connect, connector, {
+      principal: map,
+      connectionName: name,
+      mounted: options.mounted === true,
+    });
     if (definition) set[name] = definition;
   }
   return set;
@@ -595,4 +673,43 @@ function reportTo(connect: OpenConnect, error: unknown): void {
   } catch {
     // A failing error hook must not change the answer.
   }
+}
+
+// ---------------------------------------------------------------------------
+// Where eve sends the browser back, and where the connect routes live.
+// ---------------------------------------------------------------------------
+
+/** The path the extension serves the connect routes on: eve's own `/eve/v1/connections` and `/eve/v1/callback` sit beside it. */
+export const CONNECT_ROUTE = "/eve/v1/open-connect";
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+const https = (host: string | undefined) => (host?.trim() ? `https://${host.trim()}` : undefined);
+
+/**
+ * The origins eve builds its sign-in callback on, read from the env vars eve 1.16.0 reads
+ * (`resolveWorkflowCallbackBaseUrl`): Vercel production's domain, `WORKFLOW_LOCAL_BASE_URL`, and the
+ * deployment's own URL (`VERCEL_URL`). open-connect sends the browser back there, so each must be an
+ * allowed return origin. Off Vercel with no `WORKFLOW_LOCAL_BASE_URL`, eve uses `localhost`, which no
+ * public sign-in can reach.
+ */
+export function eveCallbackOrigins(env: Env = process.env): string[] {
+  const production = env.VERCEL_ENV === "production" ? https(env.VERCEL_PROJECT_PRODUCTION_URL) : undefined;
+  const local = env.WORKFLOW_LOCAL_BASE_URL?.trim() || undefined;
+  return [production, local, https(env.VERCEL_URL)].filter((url): url is string => url !== undefined);
+}
+
+/**
+ * The agent's public URL when the config doesn't give one: the first of {@link eveCallbackOrigins}, so on
+ * Vercel production it is the project's production domain.
+ */
+export function evePublicUrl(env: Env = process.env): string | undefined {
+  return eveCallbackOrigins(env)[0];
+}
+
+/** The connect routes' public path, with eve's `EVE_PUBLIC_ROUTE_PREFIX` in front when it is set. */
+export function connectRoutePath(env: Env = process.env): string {
+  const raw = env.EVE_PUBLIC_ROUTE_PREFIX?.trim();
+  const prefix = raw ? (raw.startsWith("/") ? raw : `/${raw}`).replace(/\/+$/, "") : "";
+  return `${prefix}${CONNECT_ROUTE}`;
 }

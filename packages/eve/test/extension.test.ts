@@ -1,0 +1,205 @@
+import { randomBytes } from "node:crypto";
+import pg from "pg";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConnectExtensionConfig } from "../extension/lib/config.ts";
+import { configSchema } from "../extension/lib/config.ts";
+import { connectRoutePath, eveCallbackOrigins } from "../extension/lib/runtime.ts";
+
+const validate = (value: unknown) => configSchema["~standard"].validate(value);
+const messages = (value: unknown) => {
+  const result = validate(value);
+  return "issues" in result && result.issues ? result.issues.map((i) => i.message).join("\n") : "";
+};
+
+const tools = { "linear.read": { connection: "linear", token: "user", capability: "linear.read" } };
+/** A mount as `eve build` sees it: every value read from an env var is unset. */
+const atBuild = {
+  databaseUrl: undefined,
+  encryptionKeys: { current: "k1", keys: { k1: undefined } },
+  publicUrl: undefined,
+  connections: { linear: { provider: "linear", clientId: undefined, clientSecret: undefined } },
+  tools,
+  eveConnections: {
+    linear: { tool: "linear.read", url: "https://mcp.linear.app/mcp", description: "Linear" },
+  },
+};
+
+describe("the extension's config", () => {
+  it("takes a mount whose secrets and URLs are unset, as at build time", () => {
+    expect(validate(atBuild)).toEqual({ value: atBuild });
+  });
+
+  it.each([
+    [null, "Pass connect("],
+    [{ ...atBuild, encryptionKeys: undefined }, "encryptionKeys is required"],
+    [{ ...atBuild, connections: undefined }, "connections is required"],
+    [{ ...atBuild, poolMax: 0 }, "poolMax must be a whole number"],
+    [{ ...atBuild, migrate: "yes" }, "migrate must be true or false"],
+    [{ ...atBuild, groups: ["support"] }, "groups must be a function, or an access list"],
+    [{ ...atBuild, groups: { support: "U1" } }, "groups must be a function, or an access list"],
+    [{ ...atBuild, connectors: "all" }, "connectors must be true, false"],
+    [{ ...atBuild, eveConnections: { Linear: atBuild.eveConnections.linear } }, "isn't a name eve takes"],
+    [
+      { ...atBuild, eveConnections: { linear: { ...atBuild.eveConnections.linear, tool: "nope" } } },
+      "must name one of tools",
+    ],
+    [
+      { ...atBuild, eveConnections: { linear: { tool: "linear.read", description: "Linear" } } },
+      "needs a url (MCP)",
+    ],
+    [
+      {
+        ...atBuild,
+        eveConnections: { linear: { tool: "linear.read", description: "L", spec: "https://x/spec.json" } },
+      },
+      "baseUrl is required with spec",
+    ],
+  ])("refuses %j", (config, message) => {
+    expect(messages(config)).toContain(message);
+  });
+});
+
+describe("eve's callback origins", () => {
+  it("follows eve: Vercel production's domain, WORKFLOW_LOCAL_BASE_URL, then the deployment's URL", () => {
+    expect(
+      eveCallbackOrigins({
+        VERCEL_ENV: "production",
+        VERCEL_PROJECT_PRODUCTION_URL: "agent.example.com",
+        VERCEL_URL: "agent-abc123.vercel.app",
+      }),
+    ).toEqual(["https://agent.example.com", "https://agent-abc123.vercel.app"]);
+    expect(eveCallbackOrigins({ VERCEL_ENV: "preview", VERCEL_URL: "agent-abc123.vercel.app" })).toEqual([
+      "https://agent-abc123.vercel.app",
+    ]);
+    expect(eveCallbackOrigins({ WORKFLOW_LOCAL_BASE_URL: "https://agent.example.com" })).toEqual([
+      "https://agent.example.com",
+    ]);
+    expect(eveCallbackOrigins({})).toEqual([]);
+  });
+
+  it("puts eve's EVE_PUBLIC_ROUTE_PREFIX in front of the connect routes", () => {
+    expect(connectRoutePath({})).toBe("/eve/v1/open-connect");
+    expect(connectRoutePath({ EVE_PUBLIC_ROUTE_PREFIX: "agents/triage/" })).toBe(
+      "/agents/triage/eve/v1/open-connect",
+    );
+  });
+});
+
+/** A fresh copy of the extension, mounted with this config, as eve does on the server's first request. */
+async function mount(config: Partial<ConnectExtensionConfig>) {
+  vi.resetModules();
+  const extension = (await import("../extension/extension.ts")).default;
+  extension({ ...atBuild, ...config } as ConnectExtensionConfig);
+  return import("../extension/lib/connect.ts");
+}
+
+const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
+const admin = url ? new pg.Pool({ connectionString: url, max: 1 }) : undefined;
+const schemas: string[] = [];
+afterAll(async () => {
+  for (const schema of schemas) await admin?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+  await admin?.end();
+});
+
+/** The function behind a `defineDynamic` value, as eve calls it before each model call. */
+function resolverOf(
+  value: unknown,
+): (ctx: unknown) => Promise<Record<string, Record<string, unknown>> | null> {
+  type Resolver = (ctx: unknown) => Promise<Record<string, Record<string, unknown>> | null>;
+  const [symbol] = Object.getOwnPropertySymbols(value);
+  return (value as Record<symbol, Resolver>)[symbol!]!;
+}
+
+describe("the extension's connections", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("gives one connection per eveConnections entry, with an instanceKey, without building open-connect", async () => {
+    await mount({ connectors: true });
+    const connections = resolverOf((await import("../extension/connections/tools.ts")).default);
+    const ctx = {
+      session: { id: "s1", auth: { current: null, initiator: null } },
+      turn: { id: "t1" },
+      memo: async (_key: unknown, fn: () => unknown) => fn(),
+    };
+    const set = await connections(ctx);
+    expect(Object.keys(set ?? {})).toEqual(["linear"]);
+    const linear = set!.linear!;
+    expect(linear).toMatchObject({
+      url: "https://mcp.linear.app/mcp",
+      instanceKey: "open-connect:linear.read",
+    });
+    // The key isn't set: the token request says so, and the turn goes on.
+    const auth = await (linear.auth as (ctx: unknown) => Promise<{ getToken: () => Promise<unknown> }>)(ctx);
+    await expect(auth.getToken()).rejects.toMatchObject({ reason: "config_error" });
+  });
+});
+
+describe("building on first use", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("refuses with a config_error, and keeps answering it, when the key isn't set", async () => {
+    const { ready } = await mount({
+      databaseUrl: "postgres://nobody@127.0.0.1:1/none",
+      publicUrl: "https://agent.example.com",
+    });
+    for (let i = 0; i < 2; i++) {
+      await expect(ready()).rejects.toMatchObject({
+        code: "config_error",
+        message: /Encryption key "k1" isn't set/,
+      });
+    }
+  });
+
+  it("refuses with a config_error when there's no public URL to send people back to", async () => {
+    vi.stubEnv("WORKFLOW_LOCAL_BASE_URL", "");
+    vi.stubEnv("VERCEL_URL", "");
+    const key = randomBytes(32).toString("base64");
+    const { ready } = await mount({
+      databaseUrl: "postgres://nobody@127.0.0.1:1/none",
+      encryptionKeys: { current: "k1", keys: { k1: key } },
+    });
+    await expect(ready()).rejects.toMatchObject({ code: "config_error", message: /needs publicUrl/ });
+    vi.unstubAllEnvs();
+  });
+
+  it.skipIf(!url)("creates its tables on first use, once, and serves the connect routes", async () => {
+    const schema = `oc_ext_${randomBytes(6).toString("hex")}`;
+    schemas.push(schema);
+    const ready: unknown[] = [];
+    const { ready: build } = await mount({
+      databaseUrl: url,
+      schema,
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: "https://agent.example.com",
+      allowBearerLinks: true,
+      grants: { "linear.read": ["group:support"] },
+      groups: { support: ["slack:T1:U1"] },
+      onReady: (connect) => ready.push(connect),
+    });
+    const [first, second] = await Promise.all([build(), build()]);
+    expect(first).toBe(second);
+    expect(ready).toHaveLength(1);
+    const { rows } = await admin!.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = $1", [
+      schema,
+    ]);
+    expect(rows[0].n).toBeGreaterThan(0);
+    const page = await first.handler(new Request("https://agent.example.com/eve/v1/open-connect/linear"));
+    expect(page.status).toBe(400);
+    expect(await page.text()).toContain("missing its session");
+    await expect(
+      first.token({ connection: "linear", principal: { type: "user", id: "nobody" }, tool: "linear.read" }),
+    ).rejects.toMatchObject({ code: "not_granted" });
+    // The access list is read as groupsFromAccess reads it: this person holds the grant, and isn't connected.
+    await expect(
+      first.token({
+        connection: "linear",
+        principal: { type: "user", id: "slack:T1:U1" },
+        tool: "linear.read",
+      }),
+    ).rejects.toMatchObject({ code: "not_connected" });
+  });
+});

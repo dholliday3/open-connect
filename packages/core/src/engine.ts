@@ -409,7 +409,35 @@ function authShapeProblem(
   return undefined;
 }
 
+/** An absolute http(s) URL's origin, or a config_error naming the option (often an env var that isn't set). */
+function originOf(value: unknown, option: string): string {
+  if (typeof value !== "string" || value === "") {
+    throw new OpenConnectError(
+      "config_error",
+      `${option} is required: the public URL, like https://agent.example.com.`,
+    );
+  }
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    url = undefined;
+  }
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+    throw new OpenConnectError(
+      "config_error",
+      // The value isn't echoed: a swapped env var could hold a password, and this message can reach a model.
+      `${option} must be an absolute http(s) URL, like https://agent.example.com.`,
+    );
+  }
+  return url.origin;
+}
+
 export function createEngine(options: OpenConnectOptions) {
+  if (!options.storage) {
+    throw new OpenConnectError("config_error", "storage is required, for example postgresStorage(pool).");
+  }
+  originOf(options.baseUrl, "baseUrl");
   const catalog = createCatalog(options.catalog);
   const keyring = new Keyring(options.encryptionKeys);
   const storage = options.storage;
@@ -418,7 +446,7 @@ export function createEngine(options: OpenConnectOptions) {
   const base = options.baseUrl.replace(/\/+$/, "");
   const callbackUrl = `${base}/callback`;
   const allowedOrigins = new Set(
-    (options.allowedReturnOrigins ?? [base]).map((origin) => new URL(origin).origin),
+    (options.allowedReturnOrigins ?? [base]).map((origin) => originOf(origin, "allowedReturnOrigins")),
   );
 
   for (const [name, def] of Object.entries(options.connections)) {

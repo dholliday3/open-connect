@@ -14,7 +14,7 @@
     "composite": true,
     "skipLibCheck": true,
     "verbatimModuleSyntax": true,
-    "customConditions": ["source"],
+    "customConditions": ["open-connect-source"],
     "types": ["node"]
   }
 }

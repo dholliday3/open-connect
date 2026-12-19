@@ -21,6 +21,18 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@22.20.8)(vite@8.4.4(@types/node@22.20.8))
 
+  examples/eve-minimal:
+    dependencies:
+      '@open-connect/eve':
+        specifier: workspace:*
+        version: link:../../packages/eve
+      eve:
+        specifier: 1.16.0
+        version: 1.16.0(ai@7.1.10(zod@4.6.7))(next@16.5.3(@playwright/test@1.66.0)(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(vite@8.4.4(@types/node@22.20.8))
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+
   examples/hono:
     dependencies:
       '@hono/node-server':
@@ -110,13 +122,22 @@ importers:
       '@open-connect/core':
         specifier: workspace:*
         version: link:../core
+      '@open-connect/postgres':
+        specifier: workspace:*
+        version: link:../postgres
     devDependencies:
       '@open-connect/fake-provider':
         specifier: workspace:*
         version: link:../../testing/fake-provider
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
       eve:
         specifier: 1.16.0
         version: 1.16.0(ai@7.1.10(zod@4.6.7))(next@16.5.3(@playwright/test@1.66.0)(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(vite@8.4.4(@types/node@22.20.8))
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
 
   packages/postgres:
     dependencies:

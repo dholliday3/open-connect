@@ -18,6 +18,7 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       OPEN_CONNECT_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      OPEN_CONNECT_TEST_POOLER_URL: postgres://postgres:postgres@127.0.0.1:6433/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -30,6 +31,20 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+      - name: PgBouncer in transaction mode, like Neon's -pooler URL or Supabase on 6543
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq pgbouncer
+          sudo systemctl stop pgbouncer || true
+          mkdir -p /tmp/pgb
+          printf '"postgres" "postgres"\n' > /tmp/pgb/users.txt
+          printf '[databases]\npostgres = host=127.0.0.1 port=5432 dbname=postgres user=postgres password=postgres\n[pgbouncer]\nlisten_addr = 127.0.0.1\nlisten_port = 6433\nauth_type = trust\nauth_file = /tmp/pgb/users.txt\npool_mode = transaction\ndefault_pool_size = 5\nmax_client_conn = 200\nlogfile = /tmp/pgb/pgb.log\npidfile = /tmp/pgb/pgb.pid\n' > /tmp/pgb/pgbouncer.ini
+          pgbouncer -d /tmp/pgb/pgbouncer.ini
+          sleep 1 && PGPASSWORD=postgres psql -h 127.0.0.1 -p 6433 -U postgres -c 'select 1'
+      - name: The minimal eve agent builds with no env vars, then serves the connect routes through PgBouncer
+        working-directory: examples/eve-minimal
+        run: |
+          env -u OPEN_CONNECT_DATABASE_URL -u OPEN_CONNECT_KEY -u AGENT_URL pnpm run build
+          OPEN_CONNECT_TEST_DATABASE_URL=$OPEN_CONNECT_TEST_POOLER_URL pnpm run check
 
   # A real browser through both example apps, and through the service with its client, against
   # the fake provider (PLAN.md M4 and M8). The service keeps credentials in its own Postgres.
@@ -85,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # A service token as long as `new-token` makes (the service refuses shorter ones).
-      - run: echo "DWIGHT_SERVICE_TOKEN=oc_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
+      - run: echo "TRIAGE_BOT_SERVICE_TOKEN=oc_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
       - name: Docker image
         run: |
           docker build -f packages/server/Dockerfile -t open-connect-server .
@@ -93,7 +108,7 @@ jobs:
             -v "$PWD/packages/server/open-connect.example.json:/config/open-connect.json:ro" \
             -e OPEN_CONNECT_CONFIG=/config/open-connect.json -e OPEN_CONNECT_KEY="$(openssl rand -base64 32)" \
             -e OPEN_CONNECT_SCHEMA=oc_docker -e PUBLIC_URL=http://localhost:3000 \
-            -e DATABASE_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e DWIGHT_SERVICE_TOKEN \
+            -e DATABASE_URL -e LINEAR_CLIENT_ID -e LINEAR_CLIENT_SECRET -e TRIAGE_BOT_SERVICE_TOKEN \
             open-connect-server
           packages/server/scripts/smoke.sh http://localhost:3000 || { docker logs oc; exit 1; }
           docker stop oc

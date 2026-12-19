@@ -1,7 +1,7 @@
 {
   "name": "@open-connect/eve",
   "version": "0.1.0",
-  "description": "open-connect's adapter for eve agents: tool calls get their provider tokens from open-connect.",
+  "description": "open-connect for eve agents: one mount file gives an agent connect links and provider tokens from its own Postgres.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -10,32 +10,53 @@
     "directory": "packages/eve"
   },
   "engines": {
-    "node": ">=22.18"
+    "node": ">=24"
   },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "default": "./dist/index.mjs"
+    },
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "default": "./dist/tools/index.mjs"
+    },
+    "./runtime": {
+      "types": "./dist/extension/lib/runtime.d.ts",
+      "default": "./dist/extension/lib/runtime.mjs"
     }
   },
   "files": [
-    "dist",
-    "src"
+    "dist/index.mjs",
+    "dist/index.d.ts",
+    "dist/tools",
+    "dist/extension"
   ],
   "publishConfig": {
     "access": "public"
   },
+  "eve": {
+    "extension": {
+      "source": "./extension",
+      "dist": "./dist/extension"
+    }
+  },
+  "scripts": {
+    "build:extension": "eve extension build",
+    "prepublishOnly": "pnpm -w run build"
+  },
   "dependencies": {
-    "@open-connect/core": "workspace:*"
+    "@open-connect/core": "workspace:*",
+    "@open-connect/postgres": "workspace:*"
   },
   "peerDependencies": {
-    "eve": "^1.9.0"
+    "eve": "*",
+    "pg": "^8.0.0"
   },
   "devDependencies": {
     "@open-connect/fake-provider": "workspace:*",
-    "eve": "1.16.0"
+    "@types/pg": "8.23.1",
+    "eve": "1.16.0",
+    "pg": "8.23.1"
   }
 }

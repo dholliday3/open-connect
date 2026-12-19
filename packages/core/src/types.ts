@@ -35,7 +35,7 @@ export interface ToolDefinition {
   allRepositories?: boolean;
 }
 
-/** Capability name → principals (`user:alice`, `agent:dwight`, `app:app`) or groups (`group:engineering`). */
+/** Capability name → principals (`user:alice`, `agent:triage-bot`, `app:app`) or groups (`group:engineering`). */
 export type Grants = Record<string, string[]>;
 
 export interface ConnectionDefinition {

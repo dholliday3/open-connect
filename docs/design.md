@@ -68,7 +68,7 @@ Every decision, allowed or refused, writes an audit event.
 
 The grant check alone leaves a token that can do more than the tool needs, so a bug or a prompt injection that reaches the token can go further. The scope check alone lets anyone who reaches the code use any enabled tool.
 
-Together, the code can only do what is enabled, and only for the people the config names. It also works with a broad token: an app installed with every Slack scope is still held to the grants. That's how Dwight runs today.
+Together, the code can only do what is enabled, and only for the people the config names. It also works with a broad token: an app installed with every Slack scope is still held to the grants.
 
 ## 4. Flows
 
@@ -232,7 +232,7 @@ connections: {
     provider: "slack", clientId, clientSecret,
     slackAppId: "A0123",
     slackTeamId: "T0123", // optional: the workspace every install must come from
-    slackManifest: { display_information: { name: "Dwight" }, features: { bot_user: { display_name: "dwight" } } },
+    slackManifest: { display_information: { name: "Triage Bot" }, features: { bot_user: { display_name: "triage-bot" } } },
   },
 },
 ```
@@ -409,20 +409,20 @@ A refusal is a typed error:
 
 `token()` and `listTools()` only ever throw a Refusal. Storage failures, a key that is missing for a stored row and other configuration faults become `unavailable`, and the original error goes to the `onError` option so operators can see it. Tool and grant definitions are checked at startup, because the service loads them from JSON. `listTools()` calls no provider, so a tool whose refresh token was revoked at the provider stays listed until `token()` finds out.
 
-**eve adapter** (`@open-connect/eve`, against eve 1.9.0's `eve/connections`):
+**eve adapter** (`@open-connect/eve`, an eve extension, built with eve 1.16.0). An agent mounts it in one file, `agent/extensions/connect.ts`, with open-connect's options and `eveConnections` (eve name → open-connect tool and MCP URL or OpenAPI spec). The extension serves the connect routes at `/eve/v1/open-connect/:path`, returns one dynamic eve connection per entry (eve names it `<mount>__<name>`), adds eve's callback origins to `allowedReturnOrigins`, and builds open-connect on first use, running `migrate` then unless told not to, so `eve build` needs no secrets ([eve.md](eve.md)). Underneath is `@open-connect/eve/runtime`:
 ```ts
 export default defineMcpClientConnection({
   url: "https://mcp.linear.app/mcp",
   description: "Linear: issues, projects, cycles and comments.",
-  auth: openConnectAuth(connect, { connection: "linear", tool: "linear.read" }),
+  auth: openConnectAuth(getConnect, { connection: "linear", tool: "linear.read" }),
 });
 ```
-`openConnectAuth(connect, { connection, tool, principal? })` returns eve's connection `auth`, and each `getToken` calls `token()`, so the two checks, refresh and the audit event apply to every token eve asks for. It returns eve's `{ token, expiresAt }`, `expiresAt` in milliseconds. A tool that isn't defined, or is on another connection, is a `config_error` when the connection is defined.
+`openConnectAuth(connect | () => connect, { connection, tool, principal? })` returns eve's connection `auth`, and each `getToken` calls `token()`, so the two checks, refresh and the audit event apply to every token eve asks for. It returns eve's `{ token, expiresAt }`, `expiresAt` in milliseconds. A tool that isn't defined, or is on another connection, is a `config_error` when the connection is defined.
 - **Principals:** eve's user `{ type: "user", id }` becomes `{ type: "user", id }` (eve's Slack channel names a person `slack:<team>:<user>`). Only a turn with no caller, or one running as eve's own `appAuth` (what schedules run as), becomes `app:app`. Any other caller (a Slack bot, `slack:<team>:bot:<id>`, a JWT service, local development) reaches the mapping as `{ type: "service", principalType, id, ... }` and is refused with `principal_required` by default. The `principal` option replaces the mapping; `null` refuses, and a mapping that throws is `unavailable`, its error going to `onError` only. On a `user` tool the mapped principal must be a `user`, or the call is refused with `principal_required` and no link is made, because the person would bind their own account to it.
 - **A `user` tool** is an interactive, user-scoped eve connection. `not_connected`, `reconsent_required` and `missing_scope` throw eve's `ConnectionAuthorizationRequiredError`: eve pauses the turn and calls `startAuthorization`, which returns a `connectUrl` whose `return_to` is eve's callback URL, so eve's origin must be in `allowedReturnOrigins` (a refused origin is a final `config_error`). eve 1.9.0 builds that origin as `https://${VERCEL_PROJECT_PRODUCTION_URL}` on Vercel production, else `WORKFLOW_LOCAL_BASE_URL`, else the URL the workflow step runs at (`https://${VERCEL_URL}`, a preview's own deployment URL, or `http://localhost:<port>` off Vercel), not from the request. eve's Slack channel sends the link to the person privately (a direct or ephemeral message), but eve also journals it in the interaction challenge (event log, stream subscribers, traces), and other channels may show it to everyone in the session; a bearer link is safe only where eve delivers it privately. open-connect's callback redirects to eve with `connected=<connection>` (or `connect_error=<code>`), and `completeAuthorization` calls `token()` again. Any refusal there is final, so eve never asks again in a loop.
 - **A `bot` or `app` tool** is an app-scoped eve connection, written as an auth resolver so it can read the turn's caller: the grant check applies to the person who called the agent, a turn with no person (a schedule, a service caller) is checked as `app:app`, and a turn another person has joined is refused with `turn_steered`, as eve does for its own user-scoped connections. The steer is checked when a token is fetched; eve caches the resolved auth and token per context, so a person who steers after the first call may reuse the already-fetched token for the rest of that turn (eve 1.9.0's `evict` hook runs only on a rejected token). A refusal never asks for a sign-in: an admin connects the shared credential.
 - **Errors:** `not_granted` and the refusals above that can't be fixed by a sign-in become `ConnectionAuthorizationFailedError` with `retryable: false`; `provider_error` and `unavailable` become `retryable: true`. `reason` is the refusal code and the message is open-connect's, which never carries a token, a secret or a connect link.
-- **Groups:** `groupsFromAccess(access)` turns an app's access groups (group name → member ids, such as Dwight's `config/access.ts`) into the `groups` resolver. A member that parses as a principal key (`agent:dwight`) names that principal only; any other member is a bare user id, so a user id can never match a non-user key. It is read on every token request.
+- **Groups:** `groupsFromAccess(access)` turns an app's access groups (group name → member ids, such as an agent's `config/access.ts`) into the `groups` resolver. A member that parses as a principal key (`agent:triage-bot`) names that principal only; any other member is a bare user id, so a user id can never match a non-user key. It is read on every token request.
 - **`missing_scope` that never comes:** a sign-in that ends without the scope is final for that turn, but each new turn asks again.
 - **When a change takes effect:** eve keeps an MCP client, and the token it connected with, for the rest of a turn (its client pool is keyed on the session, the turn and the caller). A removed grant takes the tool away on the next turn.
 

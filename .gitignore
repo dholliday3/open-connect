@@ -13,3 +13,5 @@ test-results/
 playwright-report/
 packages/server/bin/
 dist-pack/
+.eve/
+.output/
