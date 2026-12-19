@@ -28,6 +28,44 @@ describe("encryption keys", () => {
   });
 });
 
+describe("options read from env vars that aren't set", () => {
+  const base = () => ({
+    storage: memoryStorage(),
+    encryptionKeys: { current: "k1", keys: { k1: key() } },
+    baseUrl: "https://app.example.com/connect",
+    connections: {},
+  });
+  const refusal = (options: Record<string, unknown>) => {
+    try {
+      createEngine({ ...base(), ...options } as never);
+    } catch (error) {
+      return error;
+    }
+    throw new Error("createEngine accepted the options");
+  };
+
+  it.each([
+    [
+      "an unset key",
+      { encryptionKeys: { current: "k1", keys: { k1: undefined } } },
+      /Encryption key "k1" isn't set/,
+    ],
+    ["no encryptionKeys", { encryptionKeys: undefined }, /encryptionKeys is required/],
+    ["an unset baseUrl", { baseUrl: undefined }, /baseUrl is required/],
+    ["a baseUrl with no scheme", { baseUrl: "agent.example.com/connect" }, /baseUrl must be an absolute/],
+    [
+      "an unset return origin",
+      { allowedReturnOrigins: ["https://ok.example.com", undefined] },
+      /allowedReturnOrigins/,
+    ],
+    ["no storage", { storage: undefined }, /storage is required/],
+  ])("refuses %s with a config_error, not a TypeError", (_name, options, message) => {
+    const error = refusal(options);
+    expect(error).toMatchObject({ name: "OpenConnectError", code: "config_error" });
+    expect((error as Error).message).toMatch(message);
+  });
+});
+
 describe("API keys and basic auth", () => {
   const engine = () =>
     createEngine({
