@@ -33,8 +33,9 @@ The same engine also runs as a standalone service.
 ## 3. Repository layout
 
 ```
+packages/open-connect   the published library: re-exports core, postgres and client, and ships the CLI
 packages/core     catalog, auth flows, refresh, encryption, the two checks, audit events, storage interface, in-memory storage
-packages/pg       Postgres storage: migrations, credential leases, the open-connect CLI (migrate, rotate-key)
+packages/postgres Postgres storage: migrations, credential leases, the open-connect CLI (migrate, rotate-key)
 packages/server   the service: HTTP API, service tokens, its own Postgres
 packages/client   HTTP client with the same token() and listTools()
 packages/eve      getToken adapter for eve connections
@@ -42,7 +43,7 @@ testing/fake-provider   local OAuth2 provider with a switch for each catalog qui
 examples/hono, examples/next
 ```
 
-The published package `open-connect` re-exports `core`, with subpaths `open-connect/pg`, `/server`, `/client` and `/eve`.
+Three packages are published: `@dholliday3/open-connect` re-exports `core`, with subpaths `/postgres` and `/client` and the `open-connect` CLI; `@dholliday3/open-connect-eve` and `@dholliday3/open-connect-server` depend on it. `core`, `postgres` and `client` are private workspace packages, copied into the main package at build time.
 
 **Tooling:**
 - pnpm workspace, TypeScript (strict), Vitest.

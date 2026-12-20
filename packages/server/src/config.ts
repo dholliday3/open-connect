@@ -8,7 +8,7 @@ import {
   type GroupResolver,
   OpenConnectError,
   type ToolDefinition,
-} from "@dholliday3/open-connect-core";
+} from "@dholliday3/open-connect";
 
 /** One service caller: a backend with its own service token. */
 export interface CallerConfig {

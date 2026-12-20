@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
-import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@dholliday3/open-connect-core";
-import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@dholliday3/open-connect-postgres";
+import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@dholliday3/open-connect";
+import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
 import { serve } from "@hono/node-server";
 import pg from "pg";
 import { hashToken, newToken } from "./callers.ts";

@@ -4,7 +4,7 @@ import type {
   OpenConnect,
   OpenConnectOptions,
   Storage,
-} from "@dholliday3/open-connect-core";
+} from "@dholliday3/open-connect";
 import type { defineMcpClientConnection } from "eve/connections";
 import type { Pool } from "pg";
 import { type ConnectorConnectionsOptions, EVE_CONNECTION_NAME, type PrincipalMapper } from "./runtime.js";

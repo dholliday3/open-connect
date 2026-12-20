@@ -7,7 +7,7 @@ import {
   openConnect,
   type Principal,
   type Storage,
-} from "@dholliday3/open-connect-core";
+} from "@dholliday3/open-connect";
 import {
   CLIENT_ID,
   type FakeProvider,

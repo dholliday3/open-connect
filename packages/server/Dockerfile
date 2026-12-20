@@ -11,7 +11,7 @@ WORKDIR /repo
 RUN corepack enable
 COPY . .
 RUN pnpm install --frozen-lockfile --filter "@dholliday3/open-connect-server..." --filter open-connect-workspace
-RUN pnpm exec tsc -b packages/server/tsconfig.json
+RUN pnpm exec tsc -b packages/server/tsconfig.json && node scripts/bundle-internal.mjs packages/open-connect
 RUN pnpm --filter @dholliday3/open-connect-server deploy --prod --legacy /out
 
 FROM node:24-slim

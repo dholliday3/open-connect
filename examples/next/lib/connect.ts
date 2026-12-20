@@ -6,8 +6,8 @@ import {
   openConnect,
   type Principal,
   type Storage,
-} from "@dholliday3/open-connect-core";
-import { migrate, postgresStorage } from "@dholliday3/open-connect-postgres";
+} from "@dholliday3/open-connect";
+import { migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
 import pg from "pg";
 
 /**

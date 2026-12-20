@@ -46,8 +46,7 @@
     "prepublishOnly": "pnpm -w run build"
   },
   "dependencies": {
-    "@dholliday3/open-connect-core": "workspace:*",
-    "@dholliday3/open-connect-postgres": "workspace:*"
+    "@dholliday3/open-connect": "workspace:*"
   },
   "peerDependencies": {
     "eve": "*",

@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { createClient, type OpenConnectClient } from "@dholliday3/open-connect-client";
 import {
   CONNECTOR_LIMITS,
   type ConnectorInput,
@@ -8,7 +7,8 @@ import {
   OpenConnectError,
   type Principal,
   Refusal,
-} from "@dholliday3/open-connect-core";
+} from "@dholliday3/open-connect";
+import { createClient, type OpenConnectClient } from "@dholliday3/open-connect/client";
 import { type FakeMcpServer, startFakeMcpServer } from "@dholliday3/open-connect-fake-provider";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkConfig, createService, type Service } from "../src/index.ts";

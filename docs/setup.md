@@ -15,17 +15,29 @@ git clone https://github.com/dholliday3/open-connect && cd open-connect
 pnpm install && pnpm build
 ```
 
-Then pack all five into `dist-pack/` (gitignored) and copy the ones you need into your app. `pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`:
+Then pack the three published packages into `dist-pack/` (gitignored) and copy the ones you need into your app. `pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`:
 
 ```sh
-pnpm pack:all            # builds, then writes dist-pack/open-connect-{core,client,postgres,server,eve}-0.1.0.tgz
+pnpm pack:all            # builds, then writes dist-pack/dholliday3-open-connect{,-server,-eve}-0.1.0.tgz
 cp dist-pack/*.tgz /path/to/your-app/vendor/
 ```
 
-With npm, install the tarballs you need in one command, so npm finds `@dholliday3/open-connect-core` 0.1.0 (which the others depend on) among them rather than on the registry:
+| Package | What it is |
+|---|---|
+| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, the connect routes, in-memory storage); `/postgres`, Postgres storage and `migrate()`; `/client`, the service's HTTP client; and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`) |
+| `@dholliday3/open-connect-eve` | the eve extension; it depends on `@dholliday3/open-connect` |
+| `@dholliday3/open-connect-server` | the standalone service; it depends on `@dholliday3/open-connect` |
+
+The library alone is one tarball:
 
 ```sh
-npm install ./vendor/open-connect-core-0.1.0.tgz ./vendor/open-connect-postgres-0.1.0.tgz pg
+npm install ./vendor/dholliday3-open-connect-0.1.0.tgz pg
+```
+
+`eve` and `server` depend on `@dholliday3/open-connect` 0.1.0, which isn't on npm yet. With npm, install them in one command with that tarball, so npm finds it among them rather than on the registry:
+
+```sh
+npm install ./vendor/dholliday3-open-connect-0.1.0.tgz ./vendor/dholliday3-open-connect-eve-0.1.0.tgz pg
 ```
 
 With pnpm, point the dependencies and an override at the tarballs:
@@ -33,33 +45,35 @@ With pnpm, point the dependencies and an override at the tarballs:
 ```jsonc
 // your app's package.json
 "dependencies": {
-  "@dholliday3/open-connect-core": "file:vendor/open-connect-core-0.1.0.tgz",
-  "@dholliday3/open-connect-postgres": "file:vendor/open-connect-postgres-0.1.0.tgz",
+  "@dholliday3/open-connect": "file:vendor/dholliday3-open-connect-0.1.0.tgz",
+  "@dholliday3/open-connect-eve": "file:vendor/dholliday3-open-connect-eve-0.1.0.tgz",
   "pg": "^8.0.0"
 },
-// The other tarballs depend on @dholliday3/open-connect-core 0.1.0, which isn't on npm: point it at the tarball.
-"pnpm": { "overrides": { "@dholliday3/open-connect-core": "file:vendor/open-connect-core-0.1.0.tgz" } }
+// open-connect-eve depends on @dholliday3/open-connect 0.1.0, which isn't on npm: point it at the tarball.
+"pnpm": { "overrides": { "@dholliday3/open-connect": "file:vendor/dholliday3-open-connect-0.1.0.tgz" } }
 ```
 
-Add `eve`, `server` or `client` the same way when you need them. `eve` and `server` also depend on `@dholliday3/open-connect-postgres` 0.1.0, so with either install `postgres` too (with pnpm, add a second override, `"@dholliday3/open-connect-postgres": "file:vendor/open-connect-postgres-0.1.0.tgz"`). `eve` has `eve` and `pg` as peer dependencies, and eve itself needs Node 24. A backend that only calls the service still needs `@dholliday3/open-connect-core` for `isRefusal` and the `Refusal` type. Once the packages are published, this is `npm install @dholliday3/open-connect-core @dholliday3/open-connect-postgres pg`.
+`pg` is an optional peer of `@dholliday3/open-connect`: install it when you use `/postgres` or the CLI, not for the in-memory storage or the client alone. `eve` has `eve` and `pg` as peer dependencies, and eve itself needs Node 24. A backend that only calls the service needs just `@dholliday3/open-connect`, for `/client`, `isRefusal` and the `Refusal` type. Once the packages are published, the library is `npm install @dholliday3/open-connect pg`.
 
-The five tarballs were checked by installing them with npm into an empty project and importing each package (an API-key token from `core`, an `unavailable` refusal from `client`, migrations into a throwaway schema with `postgres`, a caller token from `server`, the principal mapping from `eve`), and running both CLIs' `--help`.
+The three tarballs were checked by installing them with npm into an empty project and importing each package and subpath (a `Refusal` from `/client` is an instance of the main entry's `Refusal`, migrations into a throwaway schema with `/postgres`, the service and the eve runtime import), type-checking those imports, and running both CLIs' `--help`.
 
-**Publishing** (the maintainer starts it: Actions > publish > Run workflow, from main). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
+**How the library is packed.** In this repository the library is still four workspace packages: `packages/core`, `packages/postgres` and `packages/client` are private, and `packages/open-connect` re-exports them. The build (`scripts/bundle-internal.mjs`) copies their built files into `@dholliday3/open-connect`'s `dist/_internal` and points its imports there, so the published package needs no private one. CI packs every published package and fails if one names or imports a private package (`scripts/check-pack.mjs`). Only `@dholliday3/open-connect` and its subpaths are public; `_internal` paths can change in any release.
 
-1. Set the same `version` in all five `packages/*/package.json` (they depend on each other at exactly that version once packed).
-2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
-3. Run the `publish` workflow. It builds and runs `pnpm -r publish --access public` with npm provenance, which publishes in dependency order, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
+**Publishing** (the maintainer starts it: Actions > publish > Run workflow, from main). Each published package has `files`, `exports`, `license`, `repository` and `publishConfig.access: "public"`, and all three share one version. To release:
+
+1. Set the same `version` in `packages/open-connect`, `packages/eve` and `packages/server` (eve and server depend on the main package at exactly that version once packed). Keep the private packages' versions in step too.
+2. `pnpm install --frozen-lockfile && pnpm check && node scripts/check-pack.mjs`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
+3. Run the `publish` workflow. It builds and runs `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
 4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
-`core`, `postgres`, `client` and `server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
+`@dholliday3/open-connect` and `-server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
 
 ## 2. Make an encryption key
 
 Credentials are encrypted with AES-256-GCM. A key is exactly 32 bytes, given as base64 (or raw bytes). Anything else stops startup with a `config_error`.
 
 ```sh
-pnpm exec open-connect generate-key   # from @dholliday3/open-connect-postgres
+pnpm exec open-connect generate-key   # from @dholliday3/open-connect
 # or
 openssl rand -base64 32
 ```
@@ -99,7 +113,7 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 
 It prints `Applied migrations 1, 2, 3, 4, 5 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too. After a rollback to an older version, it applies nothing and leaves the newer migrations in place: migrations only add.
 
-From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@dholliday3/open-connect-postgres` does the same; the examples call it at startup.
+From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@dholliday3/open-connect/postgres` does the same; the examples call it at startup.
 
 **Upgrading to a version with migration 4.** Migration 4 adds two audit columns: `tool_filter_enforced` (a connector token the eve bridge asked for, which applies the tool filter itself) and `host` (the host an MCP probe reached). Until it runs, audit events are written without them.
 
@@ -111,8 +125,8 @@ From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@dholliday3/op
 
 ```ts
 // lib/connect.ts
-import { openConnect, type Principal } from "@dholliday3/open-connect-core";
-import { postgresStorage } from "@dholliday3/open-connect-postgres";
+import { openConnect, type Principal } from "@dholliday3/open-connect";
+import { postgresStorage } from "@dholliday3/open-connect/postgres";
 import pg from "pg";
 
 // Your app's own sign-in and group lookup.
@@ -304,7 +318,7 @@ const url = await connect.connectUrl({
 Call `token()` in the tool, right before the provider call:
 
 ```ts
-import { isRefusal } from "@dholliday3/open-connect-core";
+import { isRefusal } from "@dholliday3/open-connect";
 
 try {
   const { headers } = await connect.token({
@@ -402,7 +416,7 @@ await connect.github.linkInstallation({ connection: "github", principal: APP_PRI
 
 ## 13. Run it as a service
 
-The same engine over HTTP, with its own Postgres. Backends call it with `@dholliday3/open-connect-client` and a service token. Reference: [packages/server/README.md](../packages/server/README.md) and [design.md §7](design.md#7-service-api).
+The same engine over HTTP, with its own Postgres. Backends call it with `@dholliday3/open-connect/client` and a service token. Reference: [packages/server/README.md](../packages/server/README.md) and [design.md §7](design.md#7-service-api).
 
 **Config file.** Start from [`packages/server/open-connect.example.json`](../packages/server/open-connect.example.json): `connections`, `tools`, `grants`, `groups`, `allowedReturnOrigins` and `callers`. `{ "$env": "NAME" }` anywhere reads an env var, and a missing one stops startup. `groups` is a map in JSON (`{ "user:alice": ["engineering"] }`), or a function in a JS or TS config (a module whose default export is the config). Options that are functions, such as `impersonate`, need a JS or TS config too.
 
@@ -472,8 +486,8 @@ Refusal statuses: `not_granted` and `missing_scope` 403, `not_connected` and `re
 **Call it.**
 
 ```ts
-import { createClient } from "@dholliday3/open-connect-client";
-import { isRefusal } from "@dholliday3/open-connect-core";
+import { createClient } from "@dholliday3/open-connect/client";
+import { isRefusal } from "@dholliday3/open-connect";
 
 const connect = createClient({
   url: "https://connect.internal.example.com",
