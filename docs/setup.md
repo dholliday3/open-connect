@@ -45,11 +45,11 @@ Add `eve`, `server` or `client` the same way when you need them. `eve` and `serv
 
 The five tarballs were checked by installing them with npm into an empty project and importing each package (an API-key token from `core`, an `unavailable` refusal from `client`, migrations into a throwaway schema with `postgres`, a caller token from `server`, the principal mapping from `eve`), and running both CLIs' `--help`.
 
-**Publishing** (the maintainer does this; nothing in the repository publishes). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
+**Publishing** (the maintainer starts it: Actions > publish > Run workflow, from main). Each package has `files`, `exports`, `main`, `types`, `license`, `repository` and `publishConfig.access: "public"`, and all five share one version. To release:
 
 1. Set the same `version` in all five `packages/*/package.json` (they depend on each other at exactly that version once packed).
 2. `pnpm install --frozen-lockfile && pnpm check`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
-3. `npm login` to an account that can publish to the `@open-connect` scope, then publish in dependency order, `core` first: `for p in core postgres client eve server; do pnpm --filter @dholliday3/open-connect-$p publish --access public; done`. `pnpm publish` rewrites `workspace:*` as `pnpm pack` does.
+3. Run the `publish` workflow. It builds and runs `pnpm -r publish --access public` with npm provenance, which publishes in dependency order, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
 4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
 `core`, `postgres`, `client` and `server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
