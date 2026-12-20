@@ -1,7 +1,12 @@
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
-import type { AuditEvent } from "@open-connect/core";
-import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
+import type { AuditEvent } from "@dholliday3/open-connect-core";
+import {
+  CLIENT_ID,
+  type FakeProvider,
+  type Quirks,
+  startFakeProvider,
+} from "@dholliday3/open-connect-fake-provider";
 import pg from "pg";
 import { afterEach, describe, expect, it } from "vitest";
 import { expectEveryToolGetsAToken } from "../src/checks.js";

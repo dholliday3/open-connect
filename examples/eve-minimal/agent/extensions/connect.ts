@@ -1,4 +1,4 @@
-import connect from "@open-connect/eve";
+import connect from "@dholliday3/open-connect-eve";
 import { keep } from "../lib/check.ts";
 
 // All an agent writes. `eve build` runs with none of these set; open-connect is built on first use.

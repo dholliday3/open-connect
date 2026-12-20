@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/server",
+  "name": "@dholliday3/open-connect-server",
   "version": "0.1.0",
   "description": "The open-connect service: connect pages, provider callbacks and the /v1 token API, over Postgres.",
   "type": "module",
@@ -38,15 +38,15 @@
   },
   "dependencies": {
     "@hono/node-server": "2.1.13",
-    "@open-connect/core": "workspace:*",
-    "@open-connect/postgres": "workspace:*",
+    "@dholliday3/open-connect-core": "workspace:*",
+    "@dholliday3/open-connect-postgres": "workspace:*",
     "hono": "5.0.3",
     "pg": "8.23.1"
   },
   "devDependencies": {
     "@nangohq/providers": "0.72.10",
-    "@open-connect/client": "workspace:*",
-    "@open-connect/fake-provider": "workspace:*",
+    "@dholliday3/open-connect-client": "workspace:*",
+    "@dholliday3/open-connect-fake-provider": "workspace:*",
     "@types/pg": "8.23.1"
   }
 }

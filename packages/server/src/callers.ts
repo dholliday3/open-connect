@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { OpenConnectError } from "@open-connect/core";
+import { OpenConnectError } from "@dholliday3/open-connect-core";
 import type { CallerConfig } from "./config.ts";
 
 /** A caller the service recognised from its service token. */

@@ -7,8 +7,13 @@ import {
   openConnect,
   type Principal,
   type Storage,
-} from "@open-connect/core";
-import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-core";
+import {
+  CLIENT_ID,
+  type FakeProvider,
+  type Quirks,
+  startFakeProvider,
+} from "@dholliday3/open-connect-fake-provider";
 import {
   type AuthorizationDefinition,
   type ConnectionAuthDefinition,

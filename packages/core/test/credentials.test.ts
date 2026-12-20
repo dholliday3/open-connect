@@ -1,4 +1,4 @@
-import { CLIENT_ID, CLIENT_SECRET, startFakeProvider } from "@open-connect/fake-provider";
+import { CLIENT_ID, CLIENT_SECRET, startFakeProvider } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keyring } from "../src/crypto.js";
 import { createEngine, REJECTED_MIN_AGE_MS } from "../src/engine.js";

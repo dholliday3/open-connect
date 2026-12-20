@@ -409,7 +409,7 @@ A refusal is a typed error:
 
 `token()` and `listTools()` only ever throw a Refusal. Storage failures, a key that is missing for a stored row and other configuration faults become `unavailable`, and the original error goes to the `onError` option so operators can see it. Tool and grant definitions are checked at startup, because the service loads them from JSON. `listTools()` calls no provider, so a tool whose refresh token was revoked at the provider stays listed until `token()` finds out.
 
-**eve adapter** (`@open-connect/eve`, an eve extension, built with eve 1.0.0, the oldest release it supports). An agent mounts it in one file, `agent/extensions/connect.ts`, with open-connect's options and `eveConnections` (eve name → open-connect tool and MCP URL or OpenAPI spec). The extension serves the connect routes at `/eve/v1/open-connect/:path`, returns one dynamic eve connection per entry (eve names it `<mount>__<name>`), adds eve's callback origins to `allowedReturnOrigins`, and builds open-connect on first use, running `migrate` then unless told not to, so `eve build` needs no secrets ([eve.md](eve.md)). Underneath is `@open-connect/eve/runtime`:
+**eve adapter** (`@dholliday3/open-connect-eve`, an eve extension, built with eve 1.0.0, the oldest release it supports). An agent mounts it in one file, `agent/extensions/connect.ts`, with open-connect's options and `eveConnections` (eve name → open-connect tool and MCP URL or OpenAPI spec). The extension serves the connect routes at `/eve/v1/open-connect/:path`, returns one dynamic eve connection per entry (eve names it `<mount>__<name>`), adds eve's callback origins to `allowedReturnOrigins`, and builds open-connect on first use, running `migrate` then unless told not to, so `eve build` needs no secrets ([eve.md](eve.md)). Underneath is `@dholliday3/open-connect-eve/runtime`:
 ```ts
 export default defineMcpClientConnection({
   url: "https://mcp.linear.app/mcp",
@@ -557,7 +557,7 @@ Grants and tools live in config, so they are reviewed like code. Self-serve conn
 
 ### Outbound URLs from outside the code
 
-URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers, every URL a self-serve connector stores, and every catalog URL filled from a connector's `connectionConfig`: its token, refresh, revoke and introspection calls, the Google service-account grant and GitHub App calls, [self-serve.md](self-serve.md#connectionconfig)) are checked and fetched with the guarded fetch from `@open-connect/core`, never in dev mode:
+URLs that an admin or a provider supplies at runtime (MCP servers and their authorization servers, every URL a self-serve connector stores, and every catalog URL filled from a connector's `connectionConfig`: its token, refresh, revoke and introspection calls, the Google service-account grant and GitHub App calls, [self-serve.md](self-serve.md#connectionconfig)) are checked and fetched with the guarded fetch from `@dholliday3/open-connect-core`, never in dev mode:
 
 - **https only,** and no user name or password in the URL.
 - **No internal address:** IP literals in the ranges of the MCP host rules (§4) are refused before any connect, and so are `localhost` and `*.localhost`.
@@ -587,7 +587,7 @@ One provider's entry comes from one catalog: fields are never merged across the 
 
 **Turning the fallback off.** `openConnect({ catalog: { nangoFallback: false } })`; in the service, `"catalog": { "nangoFallback": false }` in the config file or `OPEN_CONNECT_NANGO_FALLBACK=false` (the environment wins; any value but `true` or `false` is a config error). With the fallback off, a code connection whose provider is only in Nango's catalog fails at startup with a `config_error` naming the provider, and a runtime connector naming one is refused at save (the message says the provider is only in Nango's catalog and the fallback is off) or, if stored earlier, skipped at load. Nothing else changes.
 
-**The exported `catalog`.** `import { catalog } from "@open-connect/core"` is a convenience for one-off lookups and always has the fallback on; it doesn't read an engine's `catalog` options. Code that must match an engine with the fallback off uses the engine (`connect.engine.providerSource(name)`) or its own `createCatalog({ nangoFallback: false })`.
+**The exported `catalog`.** `import { catalog } from "@dholliday3/open-connect-core"` is a convenience for one-off lookups and always has the fallback on; it doesn't read an engine's `catalog` options. Code that must match an engine with the fallback off uses the engine (`connect.engine.providerSource(name)`) or its own `createCatalog({ nangoFallback: false })`.
 
 **License.** The fallback comes from a package published by Nango whose repo is under the Elastic License 2.0; operators who sell a managed service should review it and can turn the fallback off. open-connect's own catalog doesn't come from Nango.
 

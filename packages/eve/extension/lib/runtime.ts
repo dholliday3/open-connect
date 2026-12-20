@@ -13,7 +13,7 @@ import {
   parsePrincipal,
   principalKey,
   type ToolFilter,
-} from "@open-connect/core";
+} from "@dholliday3/open-connect-core";
 import {
   type AuthorizationDefinition,
   type ConnectionAuthDefinition,

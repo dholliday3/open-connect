@@ -1,5 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { CLIENT_ID, type FakeProvider, type Quirks, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  type FakeProvider,
+  type Quirks,
+  startFakeProvider,
+} from "@dholliday3/open-connect-fake-provider";
 import type { ProviderOverrides } from "../src/catalog.js";
 import { createEngine } from "../src/engine.js";
 import { memoryStorage, type Storage } from "../src/storage.js";

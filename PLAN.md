@@ -123,7 +123,7 @@ Also:
 - `packages/eve`: `openConnectAuth(connect, { connection, tool, principal? })`, built against eve 1.9.0. A `user` tool is an interactive eve connection whose sign-in link is open-connect's; a `bot` or `app` tool is app-scoped and checks the turn's caller.
 - `groupsFromAccess(access)`: an app's access groups feed the group resolver.
 - The first agent moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver. The steps are in `docs/eve.md`.
-- Since then (the drop-in goal in AGENTS.md): `@open-connect/eve` is an eve extension, mounted in one file with config; the adapter above moved to `@open-connect/eve/runtime` and takes a getter. `examples/eve-minimal` is built with no env vars in CI and its built server is checked through PgBouncer.
+- Since then (the drop-in goal in AGENTS.md): `@dholliday3/open-connect-eve` is an eve extension, mounted in one file with config; the adapter above moved to `@dholliday3/open-connect-eve/runtime` and takes a getter. `examples/eve-minimal` is built with no env vars in CI and its built server is checked through PgBouncer.
 
 *Done when:*
 - Manual check: the agent reads Linear through open-connect in Slack.

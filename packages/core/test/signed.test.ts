@@ -1,5 +1,9 @@
 import { generateKeyPairSync } from "node:crypto";
-import { type FakeProvider, snowflakeJwtProblem, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  type FakeProvider,
+  snowflakeJwtProblem,
+  startFakeProvider,
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";

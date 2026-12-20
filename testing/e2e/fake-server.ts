@@ -1,4 +1,4 @@
-import { startFakeProvider } from "@open-connect/fake-provider";
+import { startFakeProvider } from "@dholliday3/open-connect-fake-provider";
 
 // The fake provider in its own process, on a fixed port, for the example apps to talk to. Its
 // tokens live two seconds so a run can watch open-connect refresh one.

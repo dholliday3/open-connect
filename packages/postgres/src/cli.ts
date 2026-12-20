@@ -3,7 +3,12 @@ import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { type EncryptionKeys, FLOW_TTL_MS, OpenConnectError, rotateKeys } from "@open-connect/core";
+import {
+  type EncryptionKeys,
+  FLOW_TTL_MS,
+  OpenConnectError,
+  rotateKeys,
+} from "@dholliday3/open-connect-core";
 import pg from "pg";
 import { migrate } from "./migrations.js";
 import { DEFAULT_SCHEMA } from "./schema.js";

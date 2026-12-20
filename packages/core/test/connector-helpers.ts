@@ -1,4 +1,8 @@
-import { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "@open-connect/fake-provider";
+import {
+  type FakeMcpServer,
+  type McpQuirks,
+  startFakeMcpServer,
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach } from "vitest";
 import type { ConnectorInput } from "../src/connectors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";

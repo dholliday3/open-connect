@@ -1,4 +1,4 @@
-import type { Principal } from "@open-connect/core";
+import type { Principal } from "@dholliday3/open-connect-core";
 import { expect } from "vitest";
 import { type Refreshed, type Smoke, token } from "./harness.js";
 

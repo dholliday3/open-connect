@@ -15,8 +15,8 @@ if (process.env.CI && !DATABASE_URL)
 const SERVICE_TOKEN = `oc_${randomBytes(32).toString("base64url")}`;
 
 // Each example runs as a real server against the fake provider in its own process, and so does the
-// service with a tiny app that reaches it only through @open-connect/client. Build the workspace
-// first (`pnpm build` and `pnpm --filter @open-connect/example-next build`).
+// service with a tiny app that reaches it only through @dholliday3/open-connect-client. Build the workspace
+// first (`pnpm build` and `pnpm --filter @dholliday3/open-connect-example-next build`).
 export default defineConfig({
   testDir: "tests",
   fullyParallel: false,

@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/example-hono",
+  "name": "@dholliday3/open-connect-example-hono",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -8,13 +8,13 @@
   },
   "dependencies": {
     "@hono/node-server": "2.1.13",
-    "@open-connect/core": "workspace:*",
-    "@open-connect/postgres": "workspace:*",
+    "@dholliday3/open-connect-core": "workspace:*",
+    "@dholliday3/open-connect-postgres": "workspace:*",
     "hono": "5.0.3",
     "pg": "8.23.1"
   },
   "devDependencies": {
-    "@open-connect/fake-provider": "workspace:*",
+    "@dholliday3/open-connect-fake-provider": "workspace:*",
     "@types/pg": "8.23.1"
   }
 }

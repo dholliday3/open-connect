@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Refusal } from "@open-connect/core";
+import { Refusal } from "@dholliday3/open-connect-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createClient, DEFAULT_TIMEOUT_MS } from "../src/index.js";
 

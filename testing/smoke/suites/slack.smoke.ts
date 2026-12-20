@@ -1,4 +1,4 @@
-import { APP_PRINCIPAL } from "@open-connect/core";
+import { APP_PRINCIPAL } from "@dholliday3/open-connect-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { expectEveryToolGetsAToken, expectRefreshed } from "../src/checks.js";
 import {

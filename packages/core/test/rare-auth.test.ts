@@ -1,5 +1,5 @@
 import { createHmac, generateKeyPairSync } from "node:crypto";
-import { type FakeRare, publicKeyOf, startFakeRare } from "@open-connect/fake-provider";
+import { type FakeRare, publicKeyOf, startFakeRare } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { credentialedProblem } from "../src/credentialed.js";

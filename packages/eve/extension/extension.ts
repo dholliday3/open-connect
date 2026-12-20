@@ -5,7 +5,7 @@ import { configSchema } from "./lib/config.js";
  * open-connect as an eve extension. Mount it in `agent/extensions/connect.ts`:
  *
  * ```ts
- * import connect from "@open-connect/eve";
+ * import connect from "@dholliday3/open-connect-eve";
  *
  * export default connect({
  *   databaseUrl: process.env.OPEN_CONNECT_DATABASE_URL,

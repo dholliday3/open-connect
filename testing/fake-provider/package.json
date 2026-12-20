@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/fake-provider",
+  "name": "@dholliday3/open-connect-fake-provider",
   "version": "0.0.0",
   "private": true,
   "type": "module",

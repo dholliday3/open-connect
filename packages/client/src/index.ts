@@ -17,7 +17,7 @@ import {
   type RemoteToolList,
   type TokenRequest,
   type TokenResult,
-} from "@open-connect/core";
+} from "@dholliday3/open-connect-core";
 
 /**
  * Our choice: 2 minutes. A token() call can wait for another caller's refresh of the same credential

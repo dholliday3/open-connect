@@ -1,4 +1,4 @@
-import type { Quirks } from "@open-connect/fake-provider";
+import type { Quirks } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { Refusal } from "../src/errors.js";
 import { alice, bob, type Harness, harness } from "./helpers.js";

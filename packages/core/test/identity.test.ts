@@ -4,7 +4,7 @@ import {
   type FakeProvider,
   type Quirks,
   startFakeProvider,
-} from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { FLOW_TARGET, type FlowTarget } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";

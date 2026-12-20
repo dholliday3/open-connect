@@ -1,4 +1,9 @@
-import { CLIENT_ID, CLIENT_SECRET, type FakeProvider, startFakeProvider } from "@open-connect/fake-provider";
+import {
+  CLIENT_ID,
+  CLIENT_SECRET,
+  type FakeProvider,
+  startFakeProvider,
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";

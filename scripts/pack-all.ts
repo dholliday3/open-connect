@@ -11,7 +11,7 @@ const PACKAGES = ["core", "client", "postgres", "server", "eve"];
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 for (const name of PACKAGES) {
-  execFileSync("pnpm", ["--filter", `@open-connect/${name}`, "pack", "--pack-destination", out], {
+  execFileSync("pnpm", ["--filter", `@dholliday3/open-connect-${name}`, "pack", "--pack-destination", out], {
     cwd: root,
     stdio: ["ignore", "ignore", "inherit"],
   });

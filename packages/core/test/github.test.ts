@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { type FakeGitHub, GITHUB_APP_ID, startFakeGitHub } from "@open-connect/fake-provider";
+import { type FakeGitHub, GITHUB_APP_ID, startFakeGitHub } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";

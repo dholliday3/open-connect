@@ -1,4 +1,4 @@
-import { Refusal } from "@open-connect/core";
+import { Refusal } from "@dholliday3/open-connect-core";
 import { describe, expect, it } from "vitest";
 import { Redactor } from "../src/redact.js";
 

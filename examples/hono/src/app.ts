@@ -1,4 +1,4 @@
-import { isRefusal, type OpenConnect } from "@open-connect/core";
+import { isRefusal, type OpenConnect } from "@dholliday3/open-connect-core";
 import { Hono } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import { SESSION_COOKIE, signedIn } from "./connect.ts";

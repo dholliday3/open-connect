@@ -1,4 +1,4 @@
-import { OpenConnectError } from "@open-connect/core";
+import { OpenConnectError } from "@dholliday3/open-connect-core";
 
 export const DEFAULT_SCHEMA = "open_connect";
 

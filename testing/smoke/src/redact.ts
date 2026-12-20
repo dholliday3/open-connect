@@ -1,4 +1,4 @@
-import { isRefusal } from "@open-connect/core";
+import { isRefusal } from "@dholliday3/open-connect-core";
 
 const MASK = "[redacted]";
 // Shorter values can't be credentials and would mask ordinary words.

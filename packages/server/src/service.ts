@@ -15,7 +15,7 @@ import {
   type RefusalCode,
   type TokenRequest,
   toolSourcesSnapshot,
-} from "@open-connect/core";
+} from "@dholliday3/open-connect-core";
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { type Caller, callerTable } from "./callers.ts";
