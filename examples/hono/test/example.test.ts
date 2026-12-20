@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { type FakeProvider, startFakeProvider } from "@dholliday3/open-connect-fake-provider";
 import { getRequestListener } from "@hono/node-server";
-import { type FakeProvider, startFakeProvider } from "@open-connect/fake-provider";
 import type { Hono } from "hono";
 import { afterEach, expect, it } from "vitest";
 import { createApp } from "../src/app.ts";

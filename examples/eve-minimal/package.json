@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/example-eve-minimal",
+  "name": "@dholliday3/open-connect-example-eve-minimal",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -12,7 +12,7 @@
     "check": "node check.mjs"
   },
   "dependencies": {
-    "@open-connect/eve": "workspace:*",
+    "@dholliday3/open-connect-eve": "workspace:*",
     "eve": "1.0.0",
     "pg": "8.23.1"
   }

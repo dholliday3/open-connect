@@ -23,7 +23,7 @@ importers:
 
   examples/eve-minimal:
     dependencies:
-      '@open-connect/eve':
+      '@dholliday3/open-connect-eve':
         specifier: workspace:*
         version: link:../../packages/eve
       eve:
@@ -35,15 +35,15 @@ importers:
 
   examples/hono:
     dependencies:
+      '@dholliday3/open-connect-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@dholliday3/open-connect-postgres':
+        specifier: workspace:*
+        version: link:../../packages/postgres
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@5.0.3)
-      '@open-connect/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@open-connect/postgres':
-        specifier: workspace:*
-        version: link:../../packages/postgres
       hono:
         specifier: 5.0.3
         version: 5.0.3
@@ -51,7 +51,7 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
     devDependencies:
-      '@open-connect/fake-provider':
+      '@dholliday3/open-connect-fake-provider':
         specifier: workspace:*
         version: link:../../testing/fake-provider
       '@types/pg':
@@ -60,10 +60,10 @@ importers:
 
   examples/next:
     dependencies:
-      '@open-connect/core':
+      '@dholliday3/open-connect-core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@open-connect/postgres':
+      '@dholliday3/open-connect-postgres':
         specifier: workspace:*
         version: link:../../packages/postgres
       next:
@@ -91,7 +91,7 @@ importers:
 
   packages/client:
     dependencies:
-      '@open-connect/core':
+      '@dholliday3/open-connect-core':
         specifier: workspace:*
         version: link:../core
 
@@ -110,23 +110,23 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
     devDependencies:
-      '@open-connect/fake-provider':
+      '@dholliday3/open-connect-fake-provider':
         specifier: workspace:*
         version: link:../../testing/fake-provider
-      '@open-connect/storage-conformance':
+      '@dholliday3/open-connect-storage-conformance':
         specifier: workspace:*
         version: link:../../testing/storage-conformance
 
   packages/eve:
     dependencies:
-      '@open-connect/core':
+      '@dholliday3/open-connect-core':
         specifier: workspace:*
         version: link:../core
-      '@open-connect/postgres':
+      '@dholliday3/open-connect-postgres':
         specifier: workspace:*
         version: link:../postgres
     devDependencies:
-      '@open-connect/fake-provider':
+      '@dholliday3/open-connect-fake-provider':
         specifier: workspace:*
         version: link:../../testing/fake-provider
       '@types/pg':
@@ -141,14 +141,14 @@ importers:
 
   packages/postgres:
     dependencies:
-      '@open-connect/core':
+      '@dholliday3/open-connect-core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
-      '@open-connect/fake-provider':
+      '@dholliday3/open-connect-fake-provider':
         specifier: workspace:*
         version: link:../../testing/fake-provider
-      '@open-connect/storage-conformance':
+      '@dholliday3/open-connect-storage-conformance':
         specifier: workspace:*
         version: link:../../testing/storage-conformance
       '@types/pg':
@@ -160,15 +160,15 @@ importers:
 
   packages/server:
     dependencies:
+      '@dholliday3/open-connect-core':
+        specifier: workspace:*
+        version: link:../core
+      '@dholliday3/open-connect-postgres':
+        specifier: workspace:*
+        version: link:../postgres
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@5.0.3)
-      '@open-connect/core':
-        specifier: workspace:*
-        version: link:../core
-      '@open-connect/postgres':
-        specifier: workspace:*
-        version: link:../postgres
       hono:
         specifier: 5.0.3
         version: 5.0.3
@@ -176,38 +176,38 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
     devDependencies:
+      '@dholliday3/open-connect-client':
+        specifier: workspace:*
+        version: link:../client
+      '@dholliday3/open-connect-fake-provider':
+        specifier: workspace:*
+        version: link:../../testing/fake-provider
       '@nangohq/providers':
         specifier: 0.72.10
         version: 0.72.10
-      '@open-connect/client':
-        specifier: workspace:*
-        version: link:../client
-      '@open-connect/fake-provider':
-        specifier: workspace:*
-        version: link:../../testing/fake-provider
       '@types/pg':
         specifier: 8.23.1
         version: 8.23.1
 
   testing/e2e:
     dependencies:
+      '@dholliday3/open-connect-client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@dholliday3/open-connect-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@dholliday3/open-connect-fake-provider':
+        specifier: workspace:*
+        version: link:../fake-provider
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@5.0.3)
-      '@open-connect/client':
-        specifier: workspace:*
-        version: link:../../packages/client
-      '@open-connect/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@open-connect/fake-provider':
-        specifier: workspace:*
-        version: link:../fake-provider
       hono:
         specifier: 5.0.3
         version: 5.0.3
     devDependencies:
-      '@open-connect/server':
+      '@dholliday3/open-connect-server':
         specifier: workspace:*
         version: link:../../packages/server
       '@playwright/test':
@@ -218,20 +218,20 @@ importers:
 
   testing/smoke:
     dependencies:
+      '@dholliday3/open-connect-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@dholliday3/open-connect-postgres':
+        specifier: workspace:*
+        version: link:../../packages/postgres
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@5.0.3)
-      '@open-connect/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@open-connect/postgres':
-        specifier: workspace:*
-        version: link:../../packages/postgres
       pg:
         specifier: 8.23.1
         version: 8.23.1
     devDependencies:
-      '@open-connect/fake-provider':
+      '@dholliday3/open-connect-fake-provider':
         specifier: workspace:*
         version: link:../fake-provider
       '@types/pg':
@@ -240,7 +240,7 @@ importers:
 
   testing/storage-conformance:
     dependencies:
-      '@open-connect/core':
+      '@dholliday3/open-connect-core':
         specifier: workspace:*
         version: link:../../packages/core
 

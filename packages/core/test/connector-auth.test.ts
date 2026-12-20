@@ -14,7 +14,7 @@ import {
   startFakeProvider,
   startFakeRare,
   startFakeSlack,
-} from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { catalog, type ProviderSpec, type ResolvedProvider } from "../src/catalog.js";
 import {

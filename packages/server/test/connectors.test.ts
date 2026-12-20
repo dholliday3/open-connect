@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { createClient, type OpenConnectClient } from "@open-connect/client";
+import { createClient, type OpenConnectClient } from "@dholliday3/open-connect-client";
 import {
   CONNECTOR_LIMITS,
   type ConnectorInput,
@@ -8,8 +8,8 @@ import {
   OpenConnectError,
   type Principal,
   Refusal,
-} from "@open-connect/core";
-import { type FakeMcpServer, startFakeMcpServer } from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-core";
+import { type FakeMcpServer, startFakeMcpServer } from "@dholliday3/open-connect-fake-provider";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkConfig, createService, type Service } from "../src/index.ts";
 import { adminBodyLimit } from "../src/limits.ts";

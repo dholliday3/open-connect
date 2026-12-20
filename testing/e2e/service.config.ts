@@ -1,4 +1,4 @@
-import type { ServiceConfig } from "@open-connect/server";
+import type { ServiceConfig } from "@dholliday3/open-connect-server";
 
 // The open-connect service's config for the browser run: a TS module, read by `node` as is.
 const fake = process.env.OPEN_CONNECT_FAKE_PROVIDER_URL!;

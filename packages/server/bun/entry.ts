@@ -1,4 +1,4 @@
-// Entry for the Bun single binary (`pnpm --filter @open-connect/server build:binary`).
+// Entry for the Bun single binary (`pnpm --filter @dholliday3/open-connect-server build:binary`).
 // @nangohq/providers reads providers.yaml from beside its own files, which a compiled binary
 // doesn't have. Embed the file, let the package's own loader read it once, and hand the result
 // to its cache, so the catalog is still read by the package and never copied here.

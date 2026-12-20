@@ -5,7 +5,7 @@ import type {
   FlowRow,
   Principal,
   Storage,
-} from "@open-connect/core";
+} from "@dholliday3/open-connect-core";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
 const alice: Principal = { type: "user", id: "alice" };

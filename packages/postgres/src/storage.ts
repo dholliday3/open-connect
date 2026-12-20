@@ -16,7 +16,7 @@ import {
   type RegistrationRow,
   type SaveDefinitionResult,
   type Storage,
-} from "@open-connect/core";
+} from "@dholliday3/open-connect-core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 

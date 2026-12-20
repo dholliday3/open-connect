@@ -1,4 +1,8 @@
-import { type FakeMcpServer, type McpQuirks, startFakeMcpServer } from "@open-connect/fake-provider";
+import {
+  type FakeMcpServer,
+  type McpQuirks,
+  startFakeMcpServer,
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";

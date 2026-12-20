@@ -1,4 +1,9 @@
-import { CONNECTOR_LIMITS, FORM_MODES, largestConnectorInput, type OpenConnect } from "@open-connect/core";
+import {
+  CONNECTOR_LIMITS,
+  FORM_MODES,
+  largestConnectorInput,
+  type OpenConnect,
+} from "@dholliday3/open-connect-core";
 import type { ServiceConfig } from "./config.ts";
 
 // Every number here is derived in docs/design.md §7, "Request size limits".
@@ -32,7 +37,7 @@ const REVISION_MAX = Number.MAX_SAFE_INTEGER;
 /**
  * The largest legitimate /v1 body, in bytes: every field of /v1/token, /v1/connect-url,
  * /v1/tools/list, /v1/connectors/available, /v1/connectors/probe and /v1/connectors/:slug/tools at
- * its largest, as @open-connect/client sends it
+ * its largest, as @dholliday3/open-connect-client sends it
  * (compact JSON). A self-serve connector can be any slug and hold any scopes within
  * CONNECTOR_LIMITS, so those bound its connection, tool and scopes.
  */

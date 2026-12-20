@@ -1,14 +1,14 @@
-# @open-connect/eve
+# @dholliday3/open-connect-eve
 
 open-connect for [eve](https://www.npmjs.com/package/eve) agents: one mount file gives an agent connect links and provider tokens from its own Postgres, instead of from Vercel Connect or env vars. Every token eve asks for passes open-connect's grant check and scope check, is refreshed when it needs to be, and is audited.
 
 ```sh
-pnpm add @open-connect/eve
+pnpm add @dholliday3/open-connect-eve
 ```
 
 ```ts
 // agent/extensions/connect.ts
-import connect from "@open-connect/eve";
+import connect from "@dholliday3/open-connect-eve";
 
 export default connect({
   databaseUrl: process.env.OPEN_CONNECT_DATABASE_URL,
@@ -94,7 +94,7 @@ The Failed error's `reason` is the refusal code. Just after a sign-in, every ref
 
 **When a change takes effect.** eve keeps an MCP client, and the token it connected with, for the rest of a turn, and caches a resolved token per step. Removing someone's grant, or removing them from a group, takes the tool away on their next turn, and the audit log records the refusal.
 
-## The low-level adapter: `@open-connect/eve/runtime`
+## The low-level adapter: `@dholliday3/open-connect-eve/runtime`
 
 For an agent that writes its own connection files, or a host that builds its own connector set:
 

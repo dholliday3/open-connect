@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { type ServerType, serve } from "@hono/node-server";
 import {
   type AuditEvent,
   type CatalogSource,
@@ -15,8 +14,9 @@ import {
   type Storage,
   type TokenResult,
   type ToolDefinition,
-} from "@open-connect/core";
-import { migrate, postgresStorage } from "@open-connect/postgres";
+} from "@dholliday3/open-connect-core";
+import { migrate, postgresStorage } from "@dholliday3/open-connect-postgres";
+import { type ServerType, serve } from "@hono/node-server";
 import pg from "pg";
 import { Redactor } from "./redact.js";
 

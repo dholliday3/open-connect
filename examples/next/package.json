@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/example-next",
+  "name": "@dholliday3/open-connect-example-next",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -9,8 +9,8 @@
     "start": "next start"
   },
   "dependencies": {
-    "@open-connect/core": "workspace:*",
-    "@open-connect/postgres": "workspace:*",
+    "@dholliday3/open-connect-core": "workspace:*",
+    "@dholliday3/open-connect-postgres": "workspace:*",
     "next": "16.5.3",
     "pg": "8.23.1",
     "react": "19.3.1",

@@ -5,9 +5,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { serve } from "@hono/node-server";
-import { createClient, type OpenConnectClient } from "@open-connect/client";
-import { memoryStorage, type Principal, type ProviderOverrides, Refusal } from "@open-connect/core";
+import { createClient, type OpenConnectClient } from "@dholliday3/open-connect-client";
+import {
+  memoryStorage,
+  type Principal,
+  type ProviderOverrides,
+  Refusal,
+} from "@dholliday3/open-connect-core";
 import {
   CLIENT_ID,
   CLIENT_SECRET,
@@ -16,8 +20,9 @@ import {
   GITHUB_APP_ID,
   startFakeGitHub,
   startFakeProvider,
-} from "@open-connect/fake-provider";
-import { migrate, postgresStorage } from "@open-connect/postgres";
+} from "@dholliday3/open-connect-fake-provider";
+import { migrate, postgresStorage } from "@dholliday3/open-connect-postgres";
+import { serve } from "@hono/node-server";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkConfig, withCatalogEnv } from "../src/config.ts";

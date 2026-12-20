@@ -15,7 +15,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 ## 1. Install
 
 ```sh
-pnpm add @open-connect/eve
+pnpm add @dholliday3/open-connect-eve
 ```
 
 `eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`core`, `postgres` and `eve`).
@@ -24,7 +24,7 @@ pnpm add @open-connect/eve
 
 ```ts
 // agent/extensions/connect.ts
-import connect from "@open-connect/eve";
+import connect from "@dholliday3/open-connect-eve";
 
 export default connect({
   databaseUrl: process.env.OPEN_CONNECT_DATABASE_URL,
@@ -180,7 +180,7 @@ The default mapping, `evePrincipal`:
 If your access list holds bare Slack user ids (`U0456`), pass a `principal` mapping in the mount that turns eve's caller into that id. Read the id from eve's principal id, never from `attributes.user_id` (any authenticator can set that), and only for your own workspace:
 
 ```ts
-import { type EveCaller, evePrincipal } from "@open-connect/eve/runtime";
+import { type EveCaller, evePrincipal } from "@dholliday3/open-connect-eve/runtime";
 
 const team = process.env.SLACK_TEAM_ID; // the workspace the agent is installed in
 
@@ -247,11 +247,11 @@ A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connect
 
 ## Wiring it by hand
 
-`@open-connect/eve/runtime` is the adapter the extension is built on, for an agent that wants its own files (a provider that needs a header instead of `Authorization`, a connection with eve options the mount doesn't pass). Give it a getter, so nothing is built while `eve build` runs:
+`@dholliday3/open-connect-eve/runtime` is the adapter the extension is built on, for an agent that wants its own files (a provider that needs a header instead of `Authorization`, a connection with eve options the mount doesn't pass). Give it a getter, so nothing is built while `eve build` runs:
 
 ```ts
 // agent/connections/linear.ts
-import { openConnectAuth } from "@open-connect/eve/runtime";
+import { openConnectAuth } from "@dholliday3/open-connect-eve/runtime";
 import { defineMcpClientConnection } from "eve/connections";
 import { getConnect } from "../lib/open-connect.js"; // () => OpenConnect, built on first call
 

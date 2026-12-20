@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { type OpenConnectOptions, openConnect, type Principal, Refusal } from "@open-connect/core";
+import { type OpenConnectOptions, openConnect, type Principal, Refusal } from "@dholliday3/open-connect-core";
 import {
   CLIENT_ID,
   type FakeProvider,
   startFakeMcpServer,
   startFakeProvider,
-} from "@open-connect/fake-provider";
-import { storageConformance } from "@open-connect/storage-conformance";
+} from "@dholliday3/open-connect-fake-provider";
+import { storageConformance } from "@dholliday3/open-connect-storage-conformance";
 import pg from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { main } from "../src/cli.js";

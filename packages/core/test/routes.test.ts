@@ -4,7 +4,7 @@ import {
   type Quirks,
   startFakeMcpServer,
   startFakeProvider,
-} from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";

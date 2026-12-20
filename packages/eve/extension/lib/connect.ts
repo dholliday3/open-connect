@@ -1,5 +1,5 @@
-import { type OpenConnect, OpenConnectError, openConnect } from "@open-connect/core";
-import { migrate, postgresStorage } from "@open-connect/postgres";
+import { type OpenConnect, OpenConnectError, openConnect } from "@dholliday3/open-connect-core";
+import { migrate, postgresStorage } from "@dholliday3/open-connect-postgres";
 import pg from "pg";
 import extension from "../extension.js";
 import type { ConnectExtensionConfig } from "./config.js";

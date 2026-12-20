@@ -12,8 +12,8 @@ import {
   openConnect,
   type Principal,
   type Storage,
-} from "@open-connect/core";
-import { type FakeMcpServer, startFakeMcpServer } from "@open-connect/fake-provider";
+} from "@dholliday3/open-connect-core";
+import { type FakeMcpServer, startFakeMcpServer } from "@dholliday3/open-connect-fake-provider";
 import {
   type AuthorizationDefinition,
   type ConnectionAuthResolver,

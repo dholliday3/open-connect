@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/storage-conformance",
+  "name": "@dholliday3/open-connect-storage-conformance",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -7,6 +7,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@open-connect/core": "workspace:*"
+    "@dholliday3/open-connect-core": "workspace:*"
   }
 }

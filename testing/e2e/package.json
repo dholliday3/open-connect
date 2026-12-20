@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/e2e",
+  "name": "@dholliday3/open-connect-e2e",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -8,13 +8,13 @@
   },
   "dependencies": {
     "@hono/node-server": "2.1.13",
-    "@open-connect/client": "workspace:*",
-    "@open-connect/core": "workspace:*",
-    "@open-connect/fake-provider": "workspace:*",
+    "@dholliday3/open-connect-client": "workspace:*",
+    "@dholliday3/open-connect-core": "workspace:*",
+    "@dholliday3/open-connect-fake-provider": "workspace:*",
     "hono": "5.0.3"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0",
-    "@open-connect/server": "workspace:*"
+    "@dholliday3/open-connect-server": "workspace:*"
   }
 }

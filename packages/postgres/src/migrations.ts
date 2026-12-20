@@ -1,4 +1,4 @@
-import { OpenConnectError } from "@open-connect/core";
+import { OpenConnectError } from "@dholliday3/open-connect-core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
 

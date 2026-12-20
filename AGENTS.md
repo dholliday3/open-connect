@@ -6,12 +6,12 @@ open-connect gives AI agents and apps connections to third-party tools. It is a 
 
 open-connect installs into an eve agent the way Better Auth installs into an app: add one package, mount it in one file with config, set env vars, deploy. Judge every change against that.
 
-- **One install, one mount.** `pnpm add @open-connect/eve`, then `agent/extensions/connect.ts` with config. The eve extension brings the connect routes and one connection per configured tool, works out eve's sign-in callback origin itself, and creates its tables on first use where the database role allows it. An adopter writes no channel, connection or origin code.
+- **One install, one mount.** `pnpm add @dholliday3/open-connect-eve`, then `agent/extensions/connect.ts` with config. The eve extension brings the connect routes and one connection per configured tool, works out eve's sign-in callback origin itself, and creates its tables on first use where the database role allows it. An adopter writes no channel, connection or origin code.
 - **Both eve hosts, both tested.** Self-hosted eve (one long-running Node process: Dokku, a VM, a container) and eve on Vercel (functions freeze after the response, many warm instances, transaction-mode poolers). Credential locks stay lease rows, nothing runs on a background timer, and pools stay small.
 - **Builds without secrets.** `eve build` and `next build` load the mount with no env vars set. The engine is built when first used, and a missing key or URL is a `config_error` at that point, not a crash at load.
 - **Published, with one copy of eve.** Packages install from npm by name, with eve and `pg` as peers.
 - **Other agents through adapters.** `core` is a Web `Request → Response` handler plus `token()`, so any framework can host it (Hono and Next examples). eve is first; another framework gets its own small adapter package, never a change to `core`.
-- **Also a service.** The same engine runs as `@open-connect/server` for apps that don't want it in-process. Both stay one engine.
+- **Also a service.** The same engine runs as `@dholliday3/open-connect-server` for apps that don't want it in-process. Both stay one engine.
 - **Glue lives here.** When an adopter needs code to wire it in, that code belongs in this repo as an option or an adapter, and the adopter's part stays a config object.
 
 ## Read first

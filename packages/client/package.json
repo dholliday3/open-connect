@@ -1,5 +1,5 @@
 {
-  "name": "@open-connect/client",
+  "name": "@dholliday3/open-connect-client",
   "version": "0.1.0",
   "description": "HTTP client for the open-connect service: token(), listTools(), connectUrl() and connections, over the service's /v1 API.",
   "type": "module",
@@ -29,7 +29,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@open-connect/core": "workspace:*"
+    "@dholliday3/open-connect-core": "workspace:*"
   },
   "scripts": {
     "prepublishOnly": "pnpm -w run build"
