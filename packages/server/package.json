@@ -37,16 +37,14 @@
     "prepublishOnly": "pnpm -w run build"
   },
   "dependencies": {
+    "@dholliday3/open-connect": "workspace:*",
     "@hono/node-server": "2.1.13",
-    "@dholliday3/open-connect-core": "workspace:*",
-    "@dholliday3/open-connect-postgres": "workspace:*",
     "hono": "5.0.3",
     "pg": "8.23.1"
   },
   "devDependencies": {
-    "@nangohq/providers": "0.72.10",
-    "@dholliday3/open-connect-client": "workspace:*",
     "@dholliday3/open-connect-fake-provider": "workspace:*",
+    "@nangohq/providers": "0.72.10",
     "@types/pg": "8.23.1"
   }
 }

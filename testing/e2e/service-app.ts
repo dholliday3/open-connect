@@ -1,11 +1,11 @@
-import { createClient } from "@dholliday3/open-connect-client";
-import { isRefusal, type Principal } from "@dholliday3/open-connect-core";
+import { isRefusal, type Principal } from "@dholliday3/open-connect";
+import { createClient } from "@dholliday3/open-connect/client";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { setCookie } from "hono/cookie";
 
 // A tiny app for the browser run against the open-connect service: the same pages as the Hono
-// example, but every token, link and list goes through @dholliday3/open-connect-client to the service.
+// example, but every token, link and list goes through @dholliday3/open-connect/client to the service.
 const publicUrl = process.env.PUBLIC_URL ?? "http://localhost:4303";
 const client = createClient({ url: process.env.SERVICE_URL!, token: process.env.SERVICE_TOKEN! });
 const connections = ["linear", "posthog"];

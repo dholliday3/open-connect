@@ -97,6 +97,8 @@ Where the role can't create a schema, or you'd rather migrate in a deploy step, 
 OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-connect migrate
 ```
 
+The `open-connect` CLI comes with `@dholliday3/open-connect`, which the extension depends on. Add it to the agent's own dependencies (`pnpm add @dholliday3/open-connect`) so `pnpm exec` finds it.
+
 ## 5. Register the OAuth app
 
 In Linear: Settings → API → OAuth applications. Set the callback URL to:

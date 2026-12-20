@@ -1,6 +1,6 @@
 # @dholliday3/open-connect-server
 
-The open-connect engine as a standalone service: the same token checks, refresh and connect routes as the library, behind HTTP, with its own Postgres. Backends call it with `@dholliday3/open-connect-client` and a service token. The endpoints, status codes and the auth model are in [docs/design.md §7](../../docs/design.md#7-service-api).
+The open-connect engine as a standalone service: the same token checks, refresh and connect routes as the library, behind HTTP, with its own Postgres. Backends call it with `@dholliday3/open-connect/client` and a service token. The endpoints, status codes and the auth model are in [docs/design.md §7](../../docs/design.md#7-service-api).
 
 ## Run it
 
@@ -58,7 +58,7 @@ The binary embeds the provider catalog.
 ## Call it
 
 ```ts
-import { createClient } from "@dholliday3/open-connect-client";
+import { createClient } from "@dholliday3/open-connect/client";
 
 const connect = createClient({ url: "https://connect.internal.example.com", token: process.env.OPEN_CONNECT_SERVICE_TOKEN! });
 

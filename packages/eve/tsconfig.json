@@ -11,5 +11,5 @@
     "customConditions": []
   },
   "include": ["extension"],
-  "references": [{ "path": "../core" }, { "path": "../postgres" }]
+  "references": [{ "path": "../open-connect" }]
 }

@@ -1,5 +1,6 @@
 {
   "name": "@dholliday3/open-connect-core",
+  "private": true,
   "version": "0.1.0",
   "description": "Per-user and per-agent OAuth and API-key credentials for AI agent tools: connect, store sealed, refresh and hand out narrowed tokens.",
   "type": "module",
@@ -21,13 +22,6 @@
       "default": "./dist/index.js"
     }
   },
-  "files": [
-    "dist",
-    "src"
-  ],
-  "publishConfig": {
-    "access": "public"
-  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@nangohq/providers": "0.72.10",
@@ -37,8 +31,5 @@
   "devDependencies": {
     "@dholliday3/open-connect-fake-provider": "workspace:*",
     "@dholliday3/open-connect-storage-conformance": "workspace:*"
-  },
-  "scripts": {
-    "prepublishOnly": "pnpm -w run build"
   }
 }

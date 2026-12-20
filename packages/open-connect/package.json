@@ -1,0 +1,77 @@
+{
+  "name": "@dholliday3/open-connect",
+  "version": "0.1.0",
+  "description": "Per-user and per-agent OAuth and API-key credentials for AI agent tools: connect, store sealed, refresh and hand out narrowed tokens. The engine, Postgres storage, the service's client and the open-connect CLI.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dholliday3/open-connect.git",
+    "directory": "packages/open-connect"
+  },
+  "homepage": "https://github.com/dholliday3/open-connect#readme",
+  "bugs": {
+    "url": "https://github.com/dholliday3/open-connect/issues"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "open-connect-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./postgres": {
+      "open-connect-source": "./src/postgres.ts",
+      "types": "./dist/postgres.d.ts",
+      "default": "./dist/postgres.js"
+    },
+    "./client": {
+      "open-connect-source": "./src/client.ts",
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./_internal/*": "./dist/_internal/*"
+  },
+  "bin": {
+    "open-connect": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepublishOnly": "pnpm -w run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@nangohq/providers": "0.72.10",
+    "undici": "7.30.5",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@types/pg": "^8.0.0",
+    "pg": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@types/pg": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@dholliday3/open-connect-client": "workspace:*",
+    "@dholliday3/open-connect-core": "workspace:*",
+    "@dholliday3/open-connect-fake-provider": "workspace:*",
+    "@dholliday3/open-connect-postgres": "workspace:*",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1"
+  }
+}

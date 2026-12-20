@@ -2,7 +2,7 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet, but they are ready to publish: `pnpm pack:all` writes the five tarballs to `dist-pack/`, and [setup.md](docs/setup.md#1-install) says how to install them and how to publish.
+**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet, but they are ready to publish: `pnpm pack:all` writes the three tarballs to `dist-pack/`, and [setup.md](docs/setup.md#1-install) says how to install them and how to publish.
 
 - [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
 - [docs/eve.md](docs/eve.md): add it to an eve agent: one package, one mount file.
@@ -45,30 +45,28 @@ export default connect({
 
 The extension serves the connect routes, gives the agent the `connect__linear` connection, works out where eve sends sign-ins back, and creates its tables on first use. `eve build` needs none of the env vars. It is built for self-hosted eve and for eve on Vercel (pooled Postgres URLs, nothing on a timer); neither has been deployed with it yet.
 
-Outside eve, `openConnect({ storage, encryptionKeys, baseUrl, connections, tools, grants })` from `@dholliday3/open-connect-core` is the same engine: mount `connect.handler` (a Web `Request → Response` handler) in any framework, and a tool calls `connect.token({ connection, principal, tool })` to get `{ token, headers, expiresAt? }`, or a `Refusal` that says why and what to do. The [Hono and Next examples](examples) do that.
+Outside eve, `openConnect({ storage, encryptionKeys, baseUrl, connections, tools, grants })` from `@dholliday3/open-connect` is the same engine: mount `connect.handler` (a Web `Request → Response` handler) in any framework, and a tool calls `connect.token({ connection, principal, tool })` to get `{ token, headers, expiresAt? }`, or a `Refusal` that says why and what to do. The [Hono and Next examples](examples) do that.
 
 ## Install
 
 | Package | What it is |
 |---|---|
-| `@dholliday3/open-connect-core` | the engine: `openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage |
-| `@dholliday3/open-connect-postgres` | Postgres storage, `migrate()`, and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`) |
+| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage) and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`); `@dholliday3/open-connect/postgres` has Postgres storage and `migrate()`, and `@dholliday3/open-connect/client` the service's HTTP client, with the same `token()` |
 | `@dholliday3/open-connect-eve` | an eve extension: one mount file with config; `@dholliday3/open-connect-eve/runtime` has the low-level adapter (`openConnectAuth()`, `groupsFromAccess()`) |
 | `@dholliday3/open-connect-server` | the standalone service: HTTP API, service tokens, Docker image, Bun binary |
-| `@dholliday3/open-connect-client` | the service's HTTP client, with the same `token()` |
 
 ```sh
-pnpm add @dholliday3/open-connect-core @dholliday3/open-connect-postgres pg   # the library
-pnpm add @dholliday3/open-connect-eve                              # for an eve agent (pg comes as a peer)
-pnpm add @dholliday3/open-connect-client                           # to call the service
+pnpm add @dholliday3/open-connect pg         # the library
+pnpm add @dholliday3/open-connect-eve        # for an eve agent (pg comes as a peer)
+pnpm add @dholliday3/open-connect            # to call the service, with @dholliday3/open-connect/client
 ```
 
 None of these are published yet. Until they are, build them from this repository: [setup.md, step 1](docs/setup.md#1-install).
 
 ## Pick a shape
 
-- **Library in your app** (the default). Import `@dholliday3/open-connect-core` and `@dholliday3/open-connect-postgres`, mount the connect routes in your web framework, and call `connect.token()` in your tools. Tables live in your app's Postgres. With an `authenticate` hook, a connect link only works for the signed-in person it was made for. [docs/setup.md](docs/setup.md).
-- **Standalone service plus client.** Run `@dholliday3/open-connect-server` (Node, Docker or one Bun binary) with its own Postgres, and call it from any backend with `@dholliday3/open-connect-client` and a service token scoped to named connections. Use it when the caller can't import TypeScript, or several apps share one set of connections. Its connect links are bearer links. [docs/setup.md, the service](docs/setup.md#13-run-it-as-a-service).
+- **Library in your app** (the default). Import `@dholliday3/open-connect` and `@dholliday3/open-connect/postgres`, mount the connect routes in your web framework, and call `connect.token()` in your tools. Tables live in your app's Postgres. With an `authenticate` hook, a connect link only works for the signed-in person it was made for. [docs/setup.md](docs/setup.md).
+- **Standalone service plus client.** Run `@dholliday3/open-connect-server` (Node, Docker or one Bun binary) with its own Postgres, and call it from any backend with `@dholliday3/open-connect/client` and a service token scoped to named connections. Use it when the caller can't import TypeScript, or several apps share one set of connections. Its connect links are bearer links. [docs/setup.md, the service](docs/setup.md#13-run-it-as-a-service).
 - **An eve agent.** `@dholliday3/open-connect-eve` and one mount file; it brings the library and its Postgres storage. [docs/eve.md](docs/eve.md).
 
 Connections, tools and grants live in code. Admins can also add MCP and catalog connectors at runtime, stored in Postgres with client secrets encrypted; code wins on a name clash, and personal connectors are off by default. [docs/self-serve.md](docs/self-serve.md).

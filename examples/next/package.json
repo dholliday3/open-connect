@@ -9,8 +9,7 @@
     "start": "next start"
   },
   "dependencies": {
-    "@dholliday3/open-connect-core": "workspace:*",
-    "@dholliday3/open-connect-postgres": "workspace:*",
+    "@dholliday3/open-connect": "workspace:*",
     "next": "16.5.3",
     "pg": "8.23.1",
     "react": "19.3.1",

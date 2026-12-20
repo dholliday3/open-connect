@@ -1,4 +1,4 @@
-import { OpenConnectError } from "@dholliday3/open-connect-core";
+import { OpenConnectError } from "@dholliday3/open-connect";
 import {
   type DynamicConnectionDefinition,
   defineDynamic,

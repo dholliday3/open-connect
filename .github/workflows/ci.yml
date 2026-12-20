@@ -42,6 +42,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+      - name: Published packages need no private package
+        run: node scripts/check-pack.mjs
       - name: PgBouncer in transaction mode, like Neon's -pooler URL or Supabase on 6543
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq pgbouncer

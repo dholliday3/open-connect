@@ -1,6 +1,6 @@
 "use server";
 
-import { isRefusal } from "@dholliday3/open-connect-core";
+import { isRefusal } from "@dholliday3/open-connect";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { getConnect, SESSION_COOKIE, signedIn } from "../lib/connect";

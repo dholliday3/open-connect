@@ -1,5 +1,6 @@
 {
   "name": "@dholliday3/open-connect-postgres",
+  "private": true,
   "version": "0.1.0",
   "description": "Postgres storage and migrations for open-connect, and the open-connect CLI (migrate, rotate-key).",
   "type": "module",
@@ -19,17 +20,12 @@
       "open-connect-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./cli": {
+      "open-connect-source": "./src/cli.ts",
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
     }
-  },
-  "bin": {
-    "open-connect": "./dist/cli.js"
-  },
-  "files": [
-    "dist",
-    "src"
-  ],
-  "publishConfig": {
-    "access": "public"
   },
   "dependencies": {
     "@dholliday3/open-connect-core": "workspace:*"
@@ -42,8 +38,5 @@
     "@types/pg": "8.23.1",
     "pg": "8.23.1",
     "@dholliday3/open-connect-storage-conformance": "workspace:*"
-  },
-  "scripts": {
-    "prepublishOnly": "pnpm -w run build"
   }
 }
