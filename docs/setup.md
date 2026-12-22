@@ -133,9 +133,14 @@ import pg from "pg";
 declare function sessionPrincipal(request: Request): Promise<Principal | null>;
 declare function groupsOf(principal: Principal): Promise<string[]>;
 
+// The open_connect role from step 3.
+const pool = new pg.Pool({ connectionString: process.env.OPEN_CONNECT_DATABASE_URL });
+// Without a listener, one idle connection dropped by the database ends the process.
+pool.on("error", (error) => console.error("Lost an idle database connection:", error.message));
+
 export const connect = openConnect({
-  // The open_connect role from step 3. Pass { schema } if you changed it.
-  storage: postgresStorage(new pg.Pool({ connectionString: process.env.OPEN_CONNECT_DATABASE_URL })),
+  // Pass { schema } if you changed it.
+  storage: postgresStorage(pool),
   encryptionKeys: { current: "k1", keys: { k1: process.env.OPEN_CONNECT_KEY! } },
   // The public URL the connect routes are mounted at (step 6).
   baseUrl: "https://app.example.com/connect",

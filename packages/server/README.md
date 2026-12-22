@@ -23,7 +23,7 @@ The open-connect engine as a standalone service: the same token checks, refresh 
 
 4. **The provider's callback URL** is `${PUBLIC_URL}/connect/callback`. Register it in each OAuth app.
 
-`serve` (the default command) checks the config and every connection's provider, applies pending migrations, then listens. It stops cleanly on SIGTERM.
+`serve` (the default command) checks the config and every connection's provider, applies pending migrations, then listens. On SIGTERM it takes no new calls, finishes the ones in flight and exits. One of those may be a token refresh, where a provider has already replaced the stored refresh token, so give it more than the 30 seconds a provider call may take before it is killed: Docker waits only 10 by default (`docker stop -t 60`, or `stop_grace_period: 60s` in Compose).
 
 ### With Node (22.18 or later)
 

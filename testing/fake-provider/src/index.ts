@@ -40,6 +40,8 @@ export interface Quirks {
   omitScope?: boolean;
   /** Wait this long before answering the token endpoint, so concurrent callers overlap. */
   tokenDelayMs?: number;
+  /** Runs when a token request arrives, before the answer, to act while a call is in flight. */
+  onTokenRequest?: () => Promise<void>;
   /** Extra top-level fields in token responses, like Slack's `incoming_webhook`. */
   extraTokenFields?: Record<string, unknown>;
   /**
@@ -379,6 +381,7 @@ export async function startFakeProvider(
         return response.end();
       }
       if (request.method === "POST" && url.pathname === "/token") {
+        await q.onTokenRequest?.();
         if (q.tokenDelayMs) await new Promise((resolve) => setTimeout(resolve, q.tokenDelayMs));
         return handleToken(request, response);
       }

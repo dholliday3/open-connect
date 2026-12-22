@@ -133,6 +133,10 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
     const keys = encryptionKeys(env);
     const listenPort = port(env);
     const pool = new pg.Pool({ connectionString: databaseUrl(env), ...connectTimeout(env) });
+    // pg emits a dropped idle connection as an error, which exits the process when nobody listens.
+    pool.on("error", (error) =>
+      process.stderr.write(`open-connect: lost an idle database connection: ${error.message}\n`),
+    );
     try {
       const service = createService({
         ...config,
@@ -152,9 +156,9 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
         process.exitCode = 1;
         void pool.end();
       });
+      // Calls in flight finish first: one may hold a refresh token the provider has just replaced.
       const stop = () => {
-        server.close();
-        void pool.end();
+        server.close(() => void pool.end());
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);

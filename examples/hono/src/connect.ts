@@ -27,6 +27,8 @@ export async function buildConnect(env: NodeJS.ProcessEnv = process.env, basePat
   if (env.DATABASE_URL) {
     if (!key) throw new Error("Set OPEN_CONNECT_KEY (openssl rand -base64 32) when DATABASE_URL is set.");
     const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+    // Without a listener, one idle connection dropped by the database ends the process.
+    pool.on("error", (error) => console.error("Lost an idle database connection:", error.message));
     await migrate(pool);
     storage = postgresStorage(pool);
   } else {
