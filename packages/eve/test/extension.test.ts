@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { memoryStorage } from "@dholliday3/open-connect";
 import pg from "pg";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectExtensionConfig } from "../extension/lib/config.ts";
@@ -164,6 +165,25 @@ describe("building on first use", () => {
     });
     await expect(ready()).rejects.toMatchObject({ code: "config_error", message: /needs publicUrl/ });
     vi.unstubAllEnvs();
+  });
+
+  it("opens a connect link when publicUrl has a path, which a proxy strips before eve", async () => {
+    const { ready } = await mount({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      connections: { sybill: { provider: "sybill" } },
+      tools: { "linear.read": { connection: "sybill", token: "user", capability: "calls" } },
+      publicUrl: "https://agent.example.com/bot",
+      allowBearerLinks: true,
+    });
+    const connect = await ready();
+    const link = await connect.connectUrl({ connection: "sybill", principal: { type: "user", id: "alice" } });
+    expect(link).toMatch(/^https:\/\/agent\.example\.com\/bot\/eve\/v1\/open-connect\/sybill\?session=/);
+    const { routes } = (await import("../extension/channels/routes.ts")).default as unknown as {
+      routes: { handler: (request: Request, ctx: unknown) => Promise<Response> }[];
+    };
+    const request = new Request(link.replace("/bot/", "/"));
+    expect((await routes[0]!.handler(request, { params: { path: "sybill" } })).status).toBe(200);
   });
 
   it.skipIf(!url)("creates its tables on first use, once, and serves the connect routes", async () => {
