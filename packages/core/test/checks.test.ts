@@ -444,6 +444,45 @@ describe("client credentials when the tools change", () => {
   });
 });
 
+describe("a connection in code that changes provider", () => {
+  it("never uses, refreshes or revokes a credential the earlier provider issued", async () => {
+    const shared = { storage: memoryStorage(), encryptionKeys: { current: "k1", keys: { k1: key() } } };
+    const before = await setup({}, shared);
+    await before.consent(alice);
+    await fake!.close();
+    const after = await setup(
+      {},
+      {
+        ...shared,
+        connections: {
+          linear: {
+            provider: "notion",
+            clientId: CLIENT_ID,
+            clientSecret: CLIENT_SECRET,
+            get overrides() {
+              return fakeOverrides(fake!);
+            },
+          },
+        },
+      },
+    );
+    const refused = await refusal(after.connect.token(search(alice)));
+    expect(refused.code).toBe("reconsent_required");
+    expect(refused.connectUrl).toBeDefined();
+    after.clock.now += 3_600_000;
+    expect((await refusal(after.connect.token(search(alice)))).code).toBe("reconsent_required");
+    expect(await after.connect.listTools(alice)).toEqual([]);
+    expect(fake!.calls.refresh_token).toBe(0);
+    // Kept, so naming the first provider again brings it back.
+    expect((await after.storage.getCredential("linear", alice))?.status).toBe("active");
+    expect(await after.connect.connections.revoke("linear", alice)).toEqual({
+      deleted: true,
+      revokedAtProvider: false,
+    });
+    expect(fake!.calls.revoke).toBe(0);
+  });
+});
+
 describe("configuration is checked at startup", () => {
   const base = () => ({
     storage: memoryStorage(),

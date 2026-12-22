@@ -442,14 +442,17 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       tool.connection,
       clientCredentials ? APP_PRINCIPAL : owner(tool, principal),
     );
-    // A row made for another connector id is deleted on use, so it counts as none.
-    if (!row || !engine.rowBelongs(tool.connection, row)) {
+    const stale = row !== null && engine.madeForAnother(provider, row) !== undefined;
+    // A row made for another connector id is deleted on use, so it counts as none. Client credentials
+    // replace one made for another provider.
+    if (!row || !engine.rowBelongs(tool.connection, row) || (stale && clientCredentials)) {
       return { status: clientCredentials ? "connected" : "not_connected" };
     }
     let usable = false;
     try {
       usable =
         row.status === "active" &&
+        !stale &&
         (isGitHubApp(provider)
           ? github.missingPermissions(tool, row).length === 0
           : (engine.asksForMore(tool.connection, row) || missingScopes(tool, row).length === 0) &&

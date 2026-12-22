@@ -138,7 +138,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 **The credential** keeps the server URL, resource, issuer, client id and client authentication method in its metadata (`metadata.mcp`). The client secret is sealed inside the credential's secret, so a refresh never depends on a registration made later.
 
-**Config binding.** A credential is used only while its `metadata.mcp.serverUrl` matches (normalised) the MCP server URL the connection names now. When the config names another server, `token()` refuses with `reconsent_required` and doesn't refresh against the old issuer.
+**Config binding.** Like any credential, an MCP one is used only while its connection names the provider it was made with ("Token request", step 2). It is also used only while its `metadata.mcp.serverUrl` matches (normalised) the MCP server URL the connection names now. When the config names another server, `token()` refuses with `reconsent_required` and doesn't refresh against the old issuer.
 
 **Refresh** fetches the authorization-server metadata again from the issuer and runs the same checks (issuer, S256, host rules), then refreshes with the same `resource`, under the credential's lock like any refresh.
 - `invalid_grant`: the credential is revoked, as for any provider.
@@ -155,7 +155,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 ### Token request
 
 1. The grant check.
-2. Load the credential for `(connection, principal)`. If there isn't one: refusal `not_connected`, with a connect URL.
+2. Load the credential for `(connection, principal)`. If there isn't one: refusal `not_connected`, with a connect URL. If it was made with another provider than the connection names now (the config was changed): refusal `reconsent_required`. Its tokens never go to the new provider, for a call, a refresh or a revoke, and the row is kept until someone connects again, so changing the config back restores it. Client credentials just mint a new token.
 3. The scope check.
 4. If the access token expires within the catalog's `token_expiration_buffer` (or, when the catalog sets none, within half the token's lifetime), refresh it under the credential's lock (a lease row in Postgres). A second caller waits for the lock and then reads the refreshed token.
 5. Narrow the token if the provider allows it.

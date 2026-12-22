@@ -370,8 +370,13 @@ export function createGitHub(engine: Engine) {
   ): Promise<TokenResult> {
     const permissions = requestedPermissions(request, tool);
     const found = await storage.getCredential(request.connection, owner);
-    // A link made for a connector that was since re-created or repointed isn't this one's.
-    const row = found && engine.rowBelongs(request.connection, found) ? found : null;
+    // A link made for a connector that was since re-created or repointed isn't this one's, nor is
+    // another provider's credential, left when the connection was switched to GitHub.
+    const ours =
+      found &&
+      engine.rowBelongs(request.connection, found) &&
+      !engine.madeForAnother(engine.providerFor(request.connection), found);
+    const row = ours ? found : null;
     const shared = owner.type === "app";
     if (!row) {
       throw new Refusal(

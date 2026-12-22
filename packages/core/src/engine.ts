@@ -1465,7 +1465,9 @@ export function createEngine(options: OpenConnectOptions) {
       if (isGoogleOAuth(provider)) {
         const existing = await storage.getCredential(session.connection, session.principal);
         const account =
-          existing?.status === "active" && openSecret(existing).refreshToken
+          existing?.status === "active" &&
+          !madeForAnother(provider, existing) &&
+          openSecret(existing).refreshToken
             ? googleAccountOf(existing)
             : undefined;
         incremental = account !== undefined;
@@ -1811,6 +1813,7 @@ export function createEngine(options: OpenConnectOptions) {
         other !== undefined &&
         other.provider === def.provider &&
         other.clientId === def.clientId &&
+        row.provider === other.provider &&
         rowBelongs(row.connection, row)
       );
     });
@@ -2869,24 +2872,19 @@ export function createEngine(options: OpenConnectOptions) {
     return { binding: current, clientSecret: def.clientSecret };
   }
 
-  /** An MCP credential is used only with the server URL it was made for; the config may since name another. */
-  async function checkMcpServer(
-    connection: string,
-    principal: Principal,
-    provider: ResolvedProvider,
-    row: CredentialRow,
-    links: boolean,
-  ): Promise<void> {
-    if (!MCP_MODES.has(provider.auth_mode)) return;
+  /**
+   * Why a credential isn't for the provider its connection names now, or undefined when it is. A
+   * connection in code can since name another provider, or another MCP server URL; the credential's
+   * tokens must never go there. The row is kept: naming the first one again brings it back.
+   */
+  function madeForAnother(provider: ResolvedProvider, row: CredentialRow): string | undefined {
+    if (row.provider !== provider.name)
+      return `The credential stored for this connection was made for another provider than ${provider.display_name}, which it names now.`;
+    if (!MCP_MODES.has(provider.auth_mode)) return undefined;
     const binding = mcpBinding(row.metadata);
-    if (!binding || !mcpServerMatches(binding, provider)) {
-      throw await reconsentRefusal(
-        connection,
-        principal,
-        `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`,
-        links,
-      );
-    }
+    return binding && mcpServerMatches(binding, provider)
+      ? undefined
+      : `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`;
   }
 
   async function refresh(
@@ -2898,7 +2896,6 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     if (CREDENTIAL_MODES.has(provider.auth_mode))
       return rederive(connection, principal, provider, row, links);
-    await checkMcpServer(connection, principal, provider, row, links);
     const def = definition(connection);
     const secret = openSecret(row);
     const rowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
@@ -3227,9 +3224,14 @@ export function createEngine(options: OpenConnectOptions) {
       SIGNING_MODES.has(provider.auth_mode) ||
       (CREDENTIAL_MODES.has(provider.auth_mode) && headersPerRequest(provider));
     const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
-    let row = await storage.getCredential(connection, owner);
-    if (!row && provider.auth_mode !== "OAUTH2_CC")
-      throw await notConnectedRefusal(connection, provider, owner, links);
+    /** The stored row, or null when there is none to use and client credentials can mint one. */
+    const load = async (): Promise<CredentialRow | null> => {
+      const found = await storage.getCredential(connection, owner);
+      if (provider.auth_mode === "OAUTH2_CC") return found && !madeForAnother(provider, found) ? found : null;
+      if (!found) throw await notConnectedRefusal(connection, provider, owner, links);
+      return found;
+    };
+    let row = await load();
     if (row?.status === "revoked") {
       throw await reconsentRefusal(
         connection,
@@ -3241,7 +3243,8 @@ export function createEngine(options: OpenConnectOptions) {
     if (row && !rowBelongs(connection, row)) {
       throw await orphanRefusal(connection, owner, provider, links, false);
     }
-    if (row) await checkMcpServer(connection, owner, provider, row, links);
+    const another = row ? madeForAnother(provider, row) : undefined;
+    if (another) throw await reconsentRefusal(connection, owner, another, links);
     /** Runs the caller's check; true when only another client-credentials token could pass it. */
     const needsMint = async (found: CredentialRow): Promise<boolean> => {
       try {
@@ -3258,7 +3261,8 @@ export function createEngine(options: OpenConnectOptions) {
     if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
     if (!row || mint || dueForRefresh(provider, row) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
-        const current = await storage.getCredential(connection, owner);
+        // Disconnected while we waited for the lock: load() refuses, or only client credentials go on.
+        const current = await load();
         if (current?.status === "revoked") {
           throw await reconsentRefusal(
             connection,
@@ -3270,10 +3274,9 @@ export function createEngine(options: OpenConnectOptions) {
         if (current && !rowBelongs(connection, current)) {
           throw await orphanRefusal(connection, owner, provider, links, true);
         }
+        const replaced = current ? madeForAnother(provider, current) : undefined;
+        if (replaced) throw await reconsentRefusal(connection, owner, replaced, links);
         if (!current) {
-          // Disconnected while we waited for the lock: only client credentials can mint a new one.
-          if (provider.auth_mode !== "OAUTH2_CC")
-            throw await notConnectedRefusal(connection, provider, owner, links);
           const fresh = await clientCredentials(connection, provider, null);
           if (beforeUse) await beforeUse(fresh);
           return fresh;
@@ -3353,17 +3356,18 @@ export function createEngine(options: OpenConnectOptions) {
       const row = await storage.getCredential(connection, principal);
       if (!row) return { deleted: false, revokedAtProvider: false };
       let revokedAtProvider = false;
-      // A row made for another connector id is only deleted: this connector's client and revoke URL
-      // may belong to another provider than the one that issued its token. Nor is a token revoked
+      const ours = rowBelongs(connection, row) && !madeForAnother(provider, row);
+      // A row made for another connector id or provider is only deleted: this connection's client and
+      // revoke URL may belong to another provider than the one that issued its token. Nor is a token revoked
       // while the principal holds another credential on the same provider and client, whose grant the
       // revoke could end (Google revokes every scope the account gave the client).
       // A revoke URL built from a learned value is filled from this row; one that can't be is skipped.
       const revokeUrl =
         provider.revoke_url ??
-        (rowBelongs(connection, row)
+        (ours
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
-      if (revokeUrl && rowBelongs(connection, row) && !(await holdsSharedGrant(def, principal, connection))) {
+      if (revokeUrl && ours && !(await holdsSharedGrant(def, principal, connection))) {
         const secret = openSecret(row);
         const token = secret.refreshToken ?? secret.accessToken;
         if (token) {
@@ -3431,6 +3435,7 @@ export function createEngine(options: OpenConnectOptions) {
     remoteOperations,
     connectorIdOf,
     rowBelongs,
+    madeForAnother,
     isStatic,
     asksForMore,
     /** Connections in code and active connectors, as of the last ensureDefinitions. */
