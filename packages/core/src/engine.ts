@@ -158,6 +158,13 @@ export const REJECTED_MIN_AGE_MS = 60_000;
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
+
+/**
+ * Our choice (design.md §4): the waits before a fresh token's write is tried again, long enough for a
+ * pooler to reconnect. A provider that rotates refresh tokens has already dropped the stored one.
+ */
+const SAVE_RETRY_MS = [100, 500, 2000];
+
 /** OAUTH2_CC: the metadata key that holds the scopes the stored token was asked with. */
 const ASKED_SCOPES_KEY = "askedScopes";
 
@@ -1184,8 +1191,36 @@ export function createEngine(options: OpenConnectOptions) {
     ) as CredentialSecret;
   }
 
+  /** openSecret for a caller that can go on without it: a row whose key was dropped is reported. */
+  function secretIfReadable(row: CredentialRow): CredentialSecret | undefined {
+    try {
+      return openSecret(row);
+    } catch (error) {
+      report(error);
+      return undefined;
+    }
+  }
+
   async function audit(event: Omit<AuditEvent, "at">): Promise<void> {
     await storage.appendAudit({ at: now(), ...event });
+  }
+
+  /** The audit row of a change already stored: a failed write is reported, not turned into a failed call. */
+  async function auditDone(event: Omit<AuditEvent, "at" | "decision">): Promise<void> {
+    await audit({ ...event, decision: "allowed" }).catch(report);
+  }
+
+  /** Stores a token the provider just issued. Trying again is safe: an upsert only the lock's holder can make. */
+  async function saveIssued(row: CredentialRow): Promise<void> {
+    for (const wait of SAVE_RETRY_MS) {
+      try {
+        return await storage.saveCredential(row);
+      } catch (error) {
+        report(error);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
+    await storage.saveCredential(row);
   }
 
   function checkReturnTo(returnTo: string | undefined): string | undefined {
@@ -1472,7 +1507,7 @@ export function createEngine(options: OpenConnectOptions) {
         const account =
           existing?.status === "active" &&
           !madeForAnother(provider, existing) &&
-          openSecret(existing).refreshToken
+          secretIfReadable(existing)?.refreshToken
             ? googleAccountOf(existing)
             : undefined;
         incremental = account !== undefined;
@@ -1751,7 +1786,7 @@ export function createEngine(options: OpenConnectOptions) {
       updatedAt: at,
       refreshedAt: previous ? at : null,
     };
-    await storage.saveCredential(row);
+    await saveIssued(row);
     return row;
   }
 
@@ -2128,14 +2163,7 @@ export function createEngine(options: OpenConnectOptions) {
             },
           );
         });
-        await audit({
-          action: "connect",
-          decision: "allowed",
-          connection: flow.connection,
-          principal: flow.principal,
-        }).catch((error: unknown) => {
-          if (error instanceof Error) options.onError?.(error);
-        });
+        await auditDone({ action: "connect", connection: flow.connection, principal: flow.principal });
         return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
       }
       const def = definition(flow.connection);
@@ -2322,15 +2350,7 @@ export function createEngine(options: OpenConnectOptions) {
         ...(denial ? { reason: denial } : {}),
       });
     }
-    // The credential is stored; a failed audit write is reported, not turned into a failed connect.
-    await audit({
-      action: "connect",
-      decision: "allowed",
-      connection: flow.connection,
-      principal: flow.principal,
-    }).catch((error: unknown) => {
-      if (error instanceof Error) options.onError?.(error);
-    });
+    await auditDone({ action: "connect", connection: flow.connection, principal: flow.principal });
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
   }
 
@@ -2483,7 +2503,7 @@ export function createEngine(options: OpenConnectOptions) {
       updatedAt: at,
       refreshedAt: at,
     };
-    await storage.saveCredential(saved);
+    await saveIssued(saved);
     await audit({ action: "refresh", decision: "allowed", connection, principal });
     return saved;
   }
@@ -2547,12 +2567,7 @@ export function createEngine(options: OpenConnectOptions) {
         refreshedAt: made.expiresAt !== null ? at : null,
       });
     });
-    await audit({
-      action: "connect",
-      decision: "allowed",
-      connection: input.connection,
-      principal: input.principal,
-    });
+    await auditDone({ action: "connect", connection: input.connection, principal: input.principal });
   }
 
   /** Stores the credentials a connect form posted, using its single-use form session. */
@@ -3384,15 +3399,15 @@ export function createEngine(options: OpenConnectOptions) {
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
       if (revokeUrl && ours && !(await holdsSharedGrant(def, principal, connection))) {
-        const secret = openSecret(row);
-        const token = secret.refreshToken ?? secret.accessToken;
+        const secret = secretIfReadable(row);
+        const token = secret?.refreshToken ?? secret?.accessToken;
         if (token) {
           try {
             await postTokenEndpoint(
               fetchFor(connection),
               provider,
               revokeUrl,
-              { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
+              { token, token_type_hint: secret?.refreshToken ? "refresh_token" : "access_token" },
               client(def),
               tokenVars(def),
             );
@@ -3405,7 +3420,7 @@ export function createEngine(options: OpenConnectOptions) {
       const deleted = await storage.deleteCredential(connection, principal);
       return { deleted, revokedAtProvider };
     });
-    if (result.deleted) await audit({ action: "disconnect", decision: "allowed", connection, principal });
+    if (result.deleted) await auditDone({ action: "disconnect", connection, principal });
     return result;
   }
 
