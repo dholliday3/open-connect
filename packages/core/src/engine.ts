@@ -3415,7 +3415,8 @@ export function createEngine(options: OpenConnectOptions) {
             );
             revokedAtProvider = true;
           } catch (error) {
-            if (!(error instanceof ProviderCallError)) throw error;
+            // Whatever stopped the revoke (an address that no longer resolves too), the delete goes on.
+            if (!(error instanceof ProviderCallError)) report(error);
           }
         }
       }

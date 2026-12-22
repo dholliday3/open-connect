@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keyring } from "../src/crypto.js";
 import { createEngine, REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createGuardedFetch } from "../src/net.js";
 import { PROVIDER_TIMEOUT_MS } from "../src/provider-http.js";
 import { memoryStorage } from "../src/storage.js";
 import { APP_PRINCIPAL } from "../src/types.js";
@@ -241,6 +242,27 @@ describe("disconnect with the catalog's own revoke URL", () => {
     } finally {
       await fake.close();
     }
+  });
+});
+
+describe("a revoke that can't be sent", () => {
+  it("doesn't stop a disconnect when the revoke URL's name no longer resolves", async () => {
+    const errors: Error[] = [];
+    let gone = false;
+    h = await harness(
+      {},
+      {
+        // As a self-serve connector's fetch does.
+        fetch: (input, init) =>
+          gone ? createGuardedFetch()("https://auth.nowhere.invalid/revoke", init) : fetch(input, init),
+        onError: (error) => errors.push(error),
+      },
+    );
+    await h.connect();
+    gone = true;
+    expect(await h.engine.disconnect("linear", alice)).toEqual({ deleted: true, revokedAtProvider: false });
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+    expect(errors.map((error) => error.message)).toEqual([expect.stringContaining("didn't resolve")]);
   });
 });
 
