@@ -394,6 +394,56 @@ describe("shared credentials (bot and app tokens)", () => {
   });
 });
 
+describe("client credentials when the tools change", () => {
+  const service = (cc: FakeProvider, scopes: string[], shared: { storage: Storage; keys: string }) =>
+    setup(
+      {},
+      {
+        storage: shared.storage,
+        encryptionKeys: { current: "k1", keys: { k1: shared.keys } },
+        connections: {
+          service: {
+            provider: "linear",
+            clientId: CLIENT_ID,
+            clientSecret: CLIENT_SECRET,
+            overrides: { ...fakeOverrides(cc), auth_mode: "OAUTH2_CC" },
+          },
+        },
+        tools: { "service.use": { connection: "service", scopes, token: "app", capability: "svc" } },
+        grants: { svc: ["user:alice"] },
+      },
+    );
+  const use: TokenRequest = { connection: "service", principal: alice, tool: "service.use" };
+
+  it("mints a token with a scope a tool gained, and asks once for one the provider doesn't grant", async () => {
+    const cc = await startFakeProvider();
+    try {
+      const shared = { storage: memoryStorage(), keys: key() };
+      const before = await service(cc, ["read"], shared);
+      const first = await before.connect.token(use);
+      await fake!.close();
+      const after = await service(cc, ["read", "write"], shared);
+      expect(await after.connect.listTools(alice)).toEqual(["service.use"]);
+      expect((await after.connect.token(use)).token).not.toBe(first.token);
+      expect(cc.calls.client_credentials).toBe(2);
+
+      cc.quirks.grantOnly = ["read", "write"];
+      await fake!.close();
+      const denied = await service(cc, ["read", "write", "admin"], shared);
+      for (let i = 0; i < 2; i++) {
+        const refused = await refusal(denied.connect.token(use));
+        expect(refused).toMatchObject({ code: "missing_scope", missingScopes: ["admin"] });
+        // There is no connect flow to send an admin to.
+        expect(refused.message).not.toContain("connect the shared connection");
+      }
+      expect(cc.calls.client_credentials).toBe(3);
+      expect(await denied.connect.listTools(alice)).toEqual([]);
+    } finally {
+      await cc.close();
+    }
+  });
+});
+
 describe("configuration is checked at startup", () => {
   const base = () => ({
     storage: memoryStorage(),

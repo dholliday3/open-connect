@@ -272,7 +272,9 @@ export async function startFakeProvider(
     }
     if (params.grant_type === "client_credentials") {
       calls.client_credentials++;
-      return send(response, 200, issue((params.scope ?? "").split(q.scopeSeparator).filter(Boolean), false));
+      const asked = (params.scope ?? "").split(q.scopeSeparator).filter(Boolean);
+      const scopes = asked.filter((scope) => !q.grantOnly || q.grantOnly.includes(scope));
+      return send(response, 200, issue(scopes, false));
     }
     return error(response, 400, "unsupported_grant_type");
   }

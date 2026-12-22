@@ -179,6 +179,9 @@ function isPassing(error: unknown): boolean {
   );
 }
 
+/** OAUTH2_CC: the metadata key that holds the scopes the stored token was asked with. */
+const ASKED_SCOPES_KEY = "askedScopes";
+
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
 export const FORM_MODES: ReadonlySet<AuthMode> = new Set([
@@ -3064,6 +3067,18 @@ export function createEngine(options: OpenConnectOptions) {
     }
   }
 
+  /**
+   * OAUTH2_CC: whether the connection asks for a scope now that it didn't when this token was minted
+   * (a tool gained one), so another token may carry it. Asked, not granted: a provider that grants
+   * fewer isn't asked again on every call.
+   */
+  function asksForMore(connection: string, row: CredentialRow): boolean {
+    const provider = providerFor(connection);
+    if (provider.auth_mode !== "OAUTH2_CC") return false;
+    const asked = stringList(row.metadata[ASKED_SCOPES_KEY]) ?? row.scopes;
+    return consentScopes(connection, provider).some((scope) => !asked.includes(scope));
+  }
+
   /** OAUTH2_CC: fetches a token with the client credentials grant and keeps it as the app's credential. */
   async function clientCredentials(
     connection: string,
@@ -3110,7 +3125,9 @@ export function createEngine(options: OpenConnectOptions) {
     }
     const tokens = parseTokenResponse(provider, body, now());
     if (!tokens) throw new Refusal("provider_error", `${provider.display_name} answered without a token.`);
-    return storeTokens(connection, APP_PRINCIPAL, provider, tokens, scopes, previous);
+    return storeTokens(connection, APP_PRINCIPAL, provider, tokens, scopes, previous, undefined, {
+      metadata: { [ASKED_SCOPES_KEY]: scopes },
+    });
   }
 
   /**
@@ -3225,11 +3242,21 @@ export function createEngine(options: OpenConnectOptions) {
       throw await orphanRefusal(connection, owner, provider, links, false);
     }
     if (row) await checkMcpServer(connection, owner, provider, row, links);
+    /** Runs the caller's check; true when only another client-credentials token could pass it. */
+    const needsMint = async (found: CredentialRow): Promise<boolean> => {
+      try {
+        await beforeUse?.(found);
+        return false;
+      } catch (error) {
+        if (isRefusal(error) && error.code === "missing_scope" && asksForMore(connection, found)) return true;
+        throw error;
+      }
+    };
     // The check runs before any refresh, so a refusal never spends one.
-    if (row && beforeUse) await beforeUse(row);
+    const mint = row !== null && (await needsMint(row));
     // So does the signed request's: a call without one never spends a refresh or a login.
     if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
-    if (!row || dueForRefresh(provider, row) || turnedDown(provider, row, rejected)) {
+    if (!row || mint || dueForRefresh(provider, row) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
         if (current?.status === "revoked") {
@@ -3252,7 +3279,11 @@ export function createEngine(options: OpenConnectOptions) {
           return fresh;
         }
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
-        if (beforeUse) await beforeUse(current);
+        if (await needsMint(current)) {
+          const minted = await clientCredentials(connection, provider, current);
+          await beforeUse?.(minted);
+          return minted;
+        }
         // Checked again on the row as it is now: if another caller already replaced the token, it's used.
         if (!dueForRefresh(provider, current) && !turnedDown(provider, current, rejected)) return current;
         return renew(connection, owner, provider, current, links, rejected);
@@ -3401,6 +3432,7 @@ export function createEngine(options: OpenConnectOptions) {
     connectorIdOf,
     rowBelongs,
     isStatic,
+    asksForMore,
     /** Connections in code and active connectors, as of the last ensureDefinitions. */
     connectionNames: () => Object.keys(snapshot.connections),
     hasConnection: (connection: string) => Object.hasOwn(snapshot.connections, connection),

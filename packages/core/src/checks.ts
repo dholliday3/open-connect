@@ -290,11 +290,14 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       const missing = missingScopes(tool, row);
       if (missing.length === 0) return;
       const shared = row.principal.type === "app";
+      const hint = !shared
+        ? "Connect it again to grant them."
+        : engine.hasConnectFlow(request.connection)
+          ? "Ask an admin to connect the shared connection again."
+          : "Ask an admin to allow them for the connection's client at the provider.";
       throw new Refusal(
         "missing_scope",
-        `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${
-          shared ? "Ask an admin to connect the shared connection again." : "Connect it again to grant them."
-        }`,
+        `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${hint}`,
         {
           missingScopes: missing,
           // No link for the shared credential: see refusalLink in engine.ts.
@@ -419,7 +422,10 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       const credentialOwner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : owner(tool, principal);
       const row = await engine.storage.getCredential(tool.connection, credentialOwner);
       // Client credentials mint a token on demand, with the consent scopes that cover every tool.
-      if (provider.auth_mode === "OAUTH2_CC" && (!row || !engine.rowBelongs(tool.connection, row))) {
+      if (
+        provider.auth_mode === "OAUTH2_CC" &&
+        (!row || !engine.rowBelongs(tool.connection, row) || engine.asksForMore(tool.connection, row))
+      ) {
         names.push(name);
         continue;
       }
@@ -479,7 +485,8 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       row.status === "active" &&
       (isGitHubApp(provider)
         ? github.missingPermissions(tool, row).length === 0
-        : missingScopes(tool, row).length === 0 && !deadEnd(row));
+        : (engine.asksForMore(tool.connection, row) || missingScopes(tool, row).length === 0) &&
+          !deadEnd(row));
     return { status: usable ? "connected" : "reconsent_required", row };
   }
 
