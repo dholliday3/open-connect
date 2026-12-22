@@ -45,8 +45,20 @@ export interface EveServiceCaller {
   readonly attributes: Readonly<Record<string, string | readonly string[]>>;
 }
 
-/** Who is asking: eve's user, eve's app (a turn with no caller, or eve's own app identity), or another caller. */
-export type EveCaller = ConnectionPrincipal | EveServiceCaller;
+type SessionContext = Parameters<ConnectionAuthResolver>[0];
+type SessionAuthContext = NonNullable<SessionContext["session"]["auth"]["current"]>;
+
+/** The login eve authenticated for the turn. A directory of people finds the person by all of it, not by the id alone. */
+export type EveLogin = Pick<
+  SessionAuthContext,
+  "authenticator" | "issuer" | "principalId" | "principalType" | "attributes"
+>;
+
+/**
+ * Who is asking: eve's user, eve's app (a turn with no caller, or eve's own app identity), or another
+ * caller. `login` is there for a user and any other caller, not for the app.
+ */
+export type EveCaller = (ConnectionPrincipal | EveServiceCaller) & { readonly login?: EveLogin };
 
 /** Maps eve's caller to the open-connect principal that holds grants and credentials. `null` refuses. */
 export type PrincipalMapper = (caller: EveCaller) => Principal | null | Promise<Principal | null>;
@@ -70,9 +82,6 @@ export function evePrincipal(caller: EveCaller): Principal | null {
   return null;
 }
 
-type SessionContext = Parameters<ConnectionAuthResolver>[0];
-type SessionAuthContext = NonNullable<SessionContext["session"]["auth"]["current"]>;
-
 /** eve's own app identity, `appAuth`, that schedules run as; the fields `isScheduleAuth` in eve/schedules checks. */
 function isEveApp(auth: SessionAuthContext): boolean {
   return auth.authenticator === "app" && auth.principalId === "eve:app" && auth.principalType === "runtime";
@@ -89,6 +98,7 @@ function caller(ctx: { session: { auth: SessionContext["session"]["auth"] } }): 
       id: current.principalId,
       ...(issuer ? { issuer } : {}),
       attributes: current.attributes,
+      login: current,
     };
   }
   return {
@@ -98,7 +108,17 @@ function caller(ctx: { session: { auth: SessionContext["session"]["auth"] } }): 
     authenticator: current.authenticator,
     ...(current.issuer ? { issuer: current.issuer } : {}),
     attributes: current.attributes,
+    login: current,
   };
+}
+
+/** The person eve asks a token for, with the turn's login when it is theirs. */
+function withLogin(principal: ConnectionPrincipal, current: SessionAuthContext | null): EveCaller {
+  const theirs =
+    principal.type === "user" &&
+    current?.principalId === principal.id &&
+    (current.issuer ?? current.authenticator) === principal.issuer;
+  return theirs ? { ...principal, login: current } : principal;
 }
 
 const RETRYABLE = new Set(["provider_error", "unavailable"]);
@@ -267,12 +287,12 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
     };
   }
 
-  const interactive: InteractiveAuthorizationDefinition = {
+  const interactive = (current: SessionAuthContext | null): InteractiveAuthorizationDefinition => ({
     principalType: "user",
     displayName,
-    getToken: async ({ principal }) => token(await principalFor(principal, true), "user"),
+    getToken: async ({ principal }) => token(await principalFor(withLogin(principal, current), true), "user"),
     async startAuthorization({ principal, callbackUrl }) {
-      const who = await principalFor(principal, true);
+      const who = await principalFor(withLogin(principal, current), true);
       if (!connect.engine.hasConnectFlow(connection)) {
         throw failed(
           "config_error",
@@ -305,10 +325,11 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
         const reason = ERROR_CODE.test(code) ? code : "provider_error";
         throw failed(reason, `${displayName} wasn't connected (${reason}). Ask again for a new link.`);
       }
-      return token(await principalFor(principal, true), "complete");
+      return token(await principalFor(withLogin(principal, current), true), "complete");
     },
-  };
-  return interactive;
+  });
+  // Only a mapping of the host's own can read the login, which eve gives a resolver.
+  return map === evePrincipal ? interactive(null) : (ctx) => interactive(ctx.session.auth.current);
 }
 
 /**

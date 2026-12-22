@@ -100,14 +100,17 @@ async function setup(quirks: Partial<Quirks> = {}, extra: Partial<OpenConnectOpt
   return { connect: openConnect(options), storage, provider, clock, access, options };
 }
 
+/** The interactive auth, resolved for a turn `current` started. */
 function userAuth(
   connect: OpenConnect,
   tool = "linear.read",
   principal?: PrincipalMapper,
+  current: ConnectionPrincipal | AuthContext = alice,
 ): InteractiveAuthorizationDefinition {
   const auth = openConnectAuth(connect, { connection: "linear", tool, ...(principal ? { principal } : {}) });
-  if (typeof auth === "function" || !auth.startAuthorization) throw new Error("expected interactive auth");
-  return auth as InteractiveAuthorizationDefinition;
+  const resolved = typeof auth === "function" ? auth(session(current)) : auth;
+  if (!("startAuthorization" in resolved)) throw new Error("expected interactive auth");
+  return resolved as InteractiveAuthorizationDefinition;
 }
 
 type AuthContext = NonNullable<Parameters<ConnectionAuthResolver>[0]["session"]["auth"]["current"]>;
@@ -387,6 +390,58 @@ describe("refusals", () => {
       reason: "principal_required",
       retryable: false,
     });
+  });
+
+  it("hands the mapping the login eve authenticated, so one person's logins share a connection", async () => {
+    const s = await setup();
+    s.access.support = ["ana"];
+    const slack: AuthContext = {
+      attributes: { user_name: "ana" },
+      authenticator: "slack-webhook",
+      issuer: "slack:T1",
+      principalId: "slack:T1:U1",
+      principalType: "user",
+    };
+    const web: AuthContext = { ...slack, authenticator: "oidc", issuer: "https://id.example.com" };
+    // A directory finds people by the whole login: the same id from another sign-in is someone else.
+    const byLogin: PrincipalMapper = ({ login }) => {
+      const known = [slack, web].some(
+        (one) =>
+          one.authenticator === login?.authenticator &&
+          one.issuer === login.issuer &&
+          one.principalId === login.principalId &&
+          one.attributes === login.attributes,
+      );
+      return known ? { type: "user", id: "ana" } : null;
+    };
+    const principalOf = (login: AuthContext): ConnectionPrincipal => ({
+      type: "user",
+      id: login.principalId,
+      issuer: login.issuer!,
+      attributes: login.attributes,
+    });
+    const fromSlack = userAuth(s.connect, "linear.read", byLogin, slack);
+    await (await connectThroughEve(s, fromSlack, principalOf(slack))).complete();
+    const fromWeb = userAuth(s.connect, "linear.read", byLogin, web);
+    expect((await fromWeb.getToken({ principal: principalOf(web), connection: MCP })).token).toBeTruthy();
+    expect(await s.connect.connections.list()).toMatchObject([{ principal: { type: "user", id: "ana" } }]);
+
+    // eve asks for another person than the turn's: this login isn't theirs, so it isn't passed.
+    const other = fromSlack.getToken({ principal: principalOf(web), connection: MCP });
+    expect(await thrown(other)).toMatchObject({ reason: "principal_required" });
+
+    // The shared token's caller comes with it too, a person or not.
+    await connectApp(s);
+    const seen: unknown[] = [];
+    const record: PrincipalMapper = (who) => {
+      seen.push(who.login);
+      return byLogin(who);
+    };
+    for (const current of [slack, slackBot]) {
+      const auth = await appAuth(s.connect, current, false, record);
+      await auth.getToken({ principal: { type: "app" }, connection: MCP }).catch(() => undefined);
+    }
+    expect(seen).toEqual([slack, slackBot]);
   });
 
   it("never mints a sign-in link that binds a person's account to a principal that isn't a user", async () => {

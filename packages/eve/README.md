@@ -77,7 +77,7 @@ eve's caller becomes an open-connect principal through `principal`, which defaul
 | no caller, or eve's `appAuth`: `{ type: "app" }` | `{ type: "app", id: "app" }` |
 | anything else, `{ type: "service", principalType, id, authenticator, issuer?, attributes }` (Slack bot: `slack:<team>:bot:<id>`) | refused (`principal_required`) |
 
-Pass your own `principal` to use another id, or to name a bot or service caller, for example `{ type: "agent", id: "triage-bot" }`. Return `null` to refuse. On a `user` tool the mapping must return a `user`: the person connects their own account to it, so an `app` or `agent` principal is refused with `principal_required` and no link is made. A mapping that throws fails closed as `unavailable`; its error goes to `onError`, never to the model.
+A person or other caller also carries `login`, the login eve authenticated, whole (`EveLogin`), so a directory can map several logins to one person ([docs/eve.md](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#people-who-sign-in-more-than-one-way)). Pass your own `principal` to use another id, or to name a bot or service caller, for example `{ type: "agent", id: "triage-bot" }`. Return `null` to refuse. On a `user` tool the mapping must return a `user`: the person connects their own account to it, so an `app` or `agent` principal is refused with `principal_required` and no link is made. A mapping that throws fails closed as `unavailable`; its error goes to `onError`, never to the model.
 
 Refusals become eve's errors. Messages are open-connect's own: they say what to do and never carry a token or secret.
 
@@ -101,7 +101,7 @@ For an agent that writes its own connection files, or a host that builds its own
 - `openConnectAuth(connect | () => connect, { connection, tool, principal? })`: eve's connection `auth`. Pass a getter so `eve build` needs no secrets; a getter that throws becomes a `config_error` or `unavailable` refusal on the token request.
 - `connectorConnections(connect | () => connect, ctx, { principal?, includePersonal?, filter?, connectionName?, mounted?, reserved? })`: for a `defineDynamic` in `eve/connections`.
 - `connectorConnection`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn`, `toolFilterFor`: the pieces. `mounted` reads eve's tool names under an extension mount's prefix (`<mount>__<connection>__<tool>`).
-- `evePrincipal`, `groupsFromAccess`, `eveCallbackOrigins()`, `evePublicUrl()`, `connectRoutePath()`, `EVE_CONNECTION_NAME`, and the types `EveCaller`, `PrincipalMapper`, `ConnectSource`.
+- `evePrincipal`, `groupsFromAccess`, `eveCallbackOrigins()`, `evePublicUrl()`, `connectRoutePath()`, `EVE_CONNECTION_NAME`, and the types `EveCaller`, `EveLogin`, `PrincipalMapper`, `ConnectSource`.
 
 ## Limits
 
