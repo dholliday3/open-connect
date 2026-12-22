@@ -18,7 +18,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 pnpm add @dholliday3/open-connect-eve
 ```
 
-`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`core`, `postgres` and `eve`).
+`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`open-connect` and `open-connect-eve`).
 
 ## 2. Mount it
 

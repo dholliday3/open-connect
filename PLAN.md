@@ -4,6 +4,8 @@ What gets built, in what order, and how each step is proven. For how it works an
 
 Started 2026-12-16, from an internal design note on scopes in code and a survey of Nango, Arcade, Composio, Auth0 Token Vault and Vercel Connect.
 
+**Status, 22 December 2026:** M0 to M9 are built. What is left of each is its manual check against real accounts, listed in [docs/setup.md](docs/setup.md#not-yet-run-against-real-providers). The milestones stay below as the record of what was proven and by which test.
+
 ## 1. Goal
 
 A TypeScript library that any agent or app imports to connect to third-party tools. It needs no second service and keeps its tables in the app's own Postgres. It:
@@ -94,7 +96,7 @@ Also:
 
 ### M3. Postgres storage (about 3 days)
 - Migrations for the `open_connect` schema.
-- An advisory lock per credential around refresh.
+- A lock per credential around refresh: a lease row, so it works behind a transaction-mode pooler.
 - CLI: `open-connect migrate`, `open-connect rotate-key`.
 - The same storage conformance suite as in-memory storage.
 
@@ -121,7 +123,7 @@ Also:
 - Manual check: real consent with Notion's and Linear's MCP servers, then a tool call through eve.
 
 ### M6. eve adapter and the first agent (about 3 days)
-- `packages/eve`: `openConnectAuth(connect, { connection, tool, principal? })`, built against eve 1.9.0. A `user` tool is an interactive eve connection whose sign-in link is open-connect's; a `bot` or `app` tool is app-scoped and checks the turn's caller.
+- `packages/eve`: `openConnectAuth(connect, { connection, tool, principal? })`, built with eve 1.0.0, the oldest release supported. A `user` tool is an interactive eve connection whose sign-in link is open-connect's; a `bot` or `app` tool is app-scoped and checks the turn's caller.
 - `groupsFromAccess(access)`: an app's access groups feed the group resolver.
 - The first agent moves Linear to open-connect. Its `config/access.ts` groups feed the group resolver. The steps are in `docs/eve.md`.
 - Since then (the drop-in goal in AGENTS.md): `@dholliday3/open-connect-eve` is an eve extension, mounted in one file with config; the adapter above moved to `@dholliday3/open-connect-eve/runtime` and takes a getter. `examples/eve-minimal` is built with no env vars in CI and its built server is checked through PgBouncer.
@@ -133,7 +135,7 @@ Also:
 ### M7. Slack and GitHub (about 4 days)
 - `slack.manifest()` and `slack.syncManifest()`, the configuration token kept as a credential, and the install storing the bot and user tokens.
 - GitHub App: a signed app JWT, and installation tokens narrowed per tool's permissions and the repositories each request names.
-- Decided while building (design §5): the admin's app install stores the bot token and each person's consent stores only their user token; the GitHub private key stays in config, never in the database; installation tokens aren't cached; Slack's incoming webhook URL is sealed with the token; the sync edits the live manifest (export, then update); a Slack connection is pinned to one workspace; GitHub App tools act as the app only and must name repositories unless they declare `allRepositories`.
+- Decided while building (design §5): the admin's app install stores the bot token and each person's consent stores only their user token; the GitHub private key stays in config, never in the database; installation tokens are kept in memory for half their hour, never in the database; Slack's incoming webhook URL is sealed with the token; the sync edits the live manifest (export, then update); a Slack connection is pinned to one workspace; GitHub App tools act as the app only and must name repositories unless they declare `allRepositories`.
 
 *Done when:*
 - The manifest's scopes equal the union of the enabled tools.
@@ -159,7 +161,7 @@ Also:
 
 *Done when:* each provider has a test against the fake provider or a recorded response, plus a manual check when we have an account.
 
-*Built (M9):* tests in `packages/core/test/google.test.ts`, `signed.test.ts`, `hubspot.test.ts` and `api-keys.test.ts`, all against the fake provider. GrowthBook and Sybill aren't in the pinned catalog, so their specs live in `packages/core/src/providers/extra.ts`. No manual check yet: no account for any of them.
+*Built (M9):* tests in `packages/core/test/google.test.ts`, `signed.test.ts`, `hubspot.test.ts` and `api-keys.test.ts`, all against the fake provider. GrowthBook and Sybill are in open-connect's own catalog (`packages/core/src/providers/catalog/`). No manual check yet: no account for any of them.
 
 **Total:** roughly 5 to 6 weeks of focused work. The estimates are guesses, to be replaced with measured times as milestones land.
 
@@ -186,7 +188,7 @@ Also:
 | Risk | What we do |
 |---|---|
 | The catalog changes shape between versions | Pin exactly. Upgrade by pull request with the provider tests. Type only the fields we use |
-| ELv2 on the catalog blocks publishing under MIT | Decide the license before publishing; until then, keep the repo private |
+| Nango's catalog is under ELv2 | open-connect is MIT with its own catalog; Nango's is an optional fallback an operator can turn off |
 | Provider quirks the catalog doesn't capture | Overrides in config. A hook only for a provider we support, with a test |
 | Slack's configuration token needs a manual click and expires | Store it with its refresh token as a credential. Show a clear refusal when it lapses |
 | Refresh storms or races | A lease per credential; expiry buffer from the catalog |
@@ -194,8 +196,7 @@ Also:
 
 ## 7. Open questions
 
-1. **License:** MIT, Apache-2.0 or ELv2, given the catalog dependency.
-2. **Groups in service mode:** M8 reads them from the service's config (a resolver or a map). An identity-provider sync or a signed claim from the caller is still open.
-3. **Proxy mode,** where tokens never leave the service: only if a caller needs it, after M8.
-4. **Publishing:** an npm scope, and when.
-5. **Shared access config with open-memory:** both read the same `groups(principal)` resolver and grants format. Decide after open-memory's M3 whether that becomes a tiny shared package; until then, a shared fixture keeps the formats in step.
+1. **Groups in service mode:** M8 reads them from the service's config (a resolver or a map). An identity-provider sync or a signed claim from the caller is still open.
+2. **Proxy mode,** where tokens never leave the service: only if a caller needs it, after M8.
+3. **Publishing:** when. The packages are ready under `@dholliday3`.
+4. **Shared access config with open-memory:** both read the same `groups(principal)` resolver and grants format. Decide after open-memory's M3 whether that becomes a tiny shared package; until then, a shared fixture keeps the formats in step.

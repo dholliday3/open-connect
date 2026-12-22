@@ -73,7 +73,7 @@ Connections, tools and grants live in code. Admins can also add MCP and catalog 
 
 ## Providers
 
-Provider settings come from open-connect's own catalog of about 150 providers, each written from the provider's docs with its sources recorded ([docs/providers.md](docs/providers.md)). For a name it lacks, Nango's `@nangohq/providers` catalog is a fallback, on by default. That package's repo is under the Elastic License 2.0: if you sell a managed service, review it, and turn the fallback off with `catalog: { nangoFallback: false }` (service: `OPEN_CONNECT_NANGO_FALLBACK=false`). See [design.md §10](docs/design.md#10-the-provider-catalogs).
+Provider settings come from open-connect's own catalog of 160 providers, each written from the provider's docs with its sources recorded ([docs/providers.md](docs/providers.md)). For a name it lacks, Nango's `@nangohq/providers` catalog is a fallback, on by default. That package's repo is under the Elastic License 2.0: if you sell a managed service, review it, and turn the fallback off with `catalog: { nangoFallback: false }` (service: `OPEN_CONNECT_NANGO_FALLBACK=false`). See [design.md §10](docs/design.md#10-the-provider-catalogs).
 
 Every row is tested only against `testing/fake-provider`, which follows each provider's docs. None has been run against the real API. See [what to check first](docs/setup.md#not-yet-run-against-real-providers).
 
@@ -95,7 +95,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | `TWO_STEP`, `JWT`, `SIGNATURE`, `BILL` catalog entries (AgencyZoom, Tableau, Epic, Ghost, Emarsys, Bill: 88 of Nango's entries) | the catalog's declared token request or JWT | connect form, token from the declared request (follow-up steps, JWT assertions, cookies), made again when it expires | a fake login, JWT-bearer endpoint and API | not run |
 | OAuth 1.0a (`twitter`, `garmin`), NetSuite TBA (`netsuite-tba`) | signed requests | three-legged sign-in (OAuth 1.0a), and an `Authorization` header signed for each request the caller names; the secrets stay in open-connect | a fake OAuth 1.0a provider | not run |
 
-Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; catalog token requests with an XML body or a SAML assertion, credentials in the API query string, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes, which Google's refresh request has no documented parameter for (give a tool its own connection instead).
+Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; OAuth clients that authenticate with a signed assertion or a client certificate; catalog token requests with an XML body or a SAML assertion, credentials in the API query string, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes, which Google's refresh request has no documented parameter for (give a tool its own connection instead).
 
 ## License
 
