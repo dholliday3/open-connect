@@ -6,6 +6,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createGuardedFetch } from "../src/net.js";
 import { rotateKeys } from "../src/rotate.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
 import type { ConnectionDefinition, EncryptionKeys, OpenConnectOptions, Principal } from "../src/types.js";
@@ -425,6 +426,34 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     servers.length = 0;
     s.clock.now = expiresAt! - 1000;
     expect((await s.engine.access("linear", alice)).token).toBe(token);
+  });
+
+  it("uses the token in hand while the server's name doesn't resolve, or its answer is cut off", async () => {
+    const server = await mcpServer();
+    let outage: "none" | "dns" | "cut off" = "none";
+    const cutOff = () =>
+      new ReadableStream({
+        start: (controller) => controller.error(new Error("reset")),
+      });
+    const s = setup(
+      { linear: linear(server) },
+      {
+        fetch: async (input, init) => {
+          if (outage === "dns") return createGuardedFetch()("https://auth.nowhere.invalid/", init);
+          const response = await fetch(input, init);
+          return outage === "cut off" && init?.method === "POST" ? new Response(cutOff()) : response;
+        },
+      },
+    );
+    await connect(s, server);
+    const { token, expiresAt } = await s.engine.access("linear", alice);
+    s.clock.now = expiresAt! - 120_000;
+    outage = "dns";
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+    s.clock.now += 60_000;
+    outage = "cut off";
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+    expect((await s.storage.listAudit()).filter((e) => e.action === "refresh")).toHaveLength(2);
   });
 
   it("reads a pre-registered client secret from the connection at refresh, and drops one an older credential kept", async () => {

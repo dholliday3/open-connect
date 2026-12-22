@@ -2,6 +2,7 @@ import type { Quirks } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createGuardedFetch } from "../src/net.js";
 import { memoryStorage } from "../src/storage.js";
 import { alice, bob, type Harness, harness, key } from "./helpers.js";
 
@@ -185,6 +186,34 @@ describe("refresh failures", () => {
     h.clock.now += 60_000;
     h.fake.quirks.failRefresh = false;
     expect((await h.engine.access("linear", alice)).token).not.toBe(token);
+  });
+
+  const outages: [string, typeof fetch][] = [
+    [
+      "the provider's name doesn't resolve",
+      (_input, init) => createGuardedFetch()("https://auth.nowhere.invalid/token", init),
+    ],
+    [
+      "its answer is cut off",
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"access_token":'));
+              controller.error(new Error("reset"));
+            },
+          }),
+        ),
+    ],
+  ];
+  it.each(outages)("uses the token in hand while %s", async (_why, outage) => {
+    let down = false;
+    h = await harness({}, { fetch: (input, init) => (down ? outage(input, init) : fetch(input, init)) });
+    await h.connect();
+    const { token } = await h.engine.access("linear", alice);
+    h.clock.now += 31 * 60_000;
+    down = true;
+    expect((await h.engine.access("linear", alice)).token).toBe(token);
   });
 });
 

@@ -116,7 +116,10 @@ export async function postTokenEndpoint(
     if (isRefusal(error)) throw error;
     throw new ProviderCallError(0, undefined);
   }
-  const parsed = parseBody(await response.text().catch(() => ""));
+  const text = await response.text().catch(() => undefined);
+  // An answer cut off before its end is no answer; a failure keeps its status.
+  if (text === undefined && response.ok) throw new ProviderCallError(0, undefined);
+  const parsed = parseBody(text ?? "");
   // Slack answers 200 with `ok: false` for a failed exchange.
   if (!response.ok || parsed.ok === false) throw new ProviderCallError(response.status, errorCode(parsed));
   return parsed;

@@ -60,6 +60,7 @@ import {
   sameUrl,
 } from "./mcp.js";
 import {
+  BlockedUrl,
   checkedFetch,
   type HostAllowance,
   hostAllowance,
@@ -169,6 +170,7 @@ const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "sl
 
 /** A provider failure that may pass by itself: no answer, a 429, a 5xx, or an error code that says so. */
 function isPassing(error: unknown): boolean {
+  if (error instanceof BlockedUrl) return error.unresolved;
   if (!isRefusal(error) || error.code !== "provider_error") return false;
   const { providerStatus: status, providerError } = error;
   return (

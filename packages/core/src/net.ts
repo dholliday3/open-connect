@@ -52,6 +52,7 @@ for (const [net, bits] of INTERNAL_V4) INTERNAL.addSubnet(net, bits, "ipv4");
 for (const [net, bits] of INTERNAL_V6) INTERNAL.addSubnet(net, bits, "ipv6");
 
 const INTERNAL_REASON = "is a loopback, private or link-local address";
+const UNRESOLVED = "didn't resolve";
 const RESOLVES_INTERNAL = "resolves to a loopback, private or link-local address";
 
 /** A URL's host, lower-cased, without IPv6 brackets or a trailing root dot. */
@@ -205,9 +206,9 @@ export async function unsafeAddress(url: string, allow: HostAllowance): Promise<
   try {
     addresses = await lookup(host, { all: true, verbatim: true });
   } catch {
-    return "didn't resolve";
+    return UNRESOLVED;
   }
-  if (addresses.length === 0) return "didn't resolve";
+  if (addresses.length === 0) return UNRESOLVED;
   return addresses.some(({ address }) => inList(INTERNAL, address) && !allow.address(address, host))
     ? RESOLVES_INTERNAL
     : undefined;
@@ -216,9 +217,14 @@ export async function unsafeAddress(url: string, allow: HostAllowance): Promise<
 /** A refused fetch. `reason` completes "it …" and never names the URL, a header or a query. */
 export class BlockedUrl extends Refusal {
   readonly reason: string;
-  constructor(reason: string) {
-    super("provider_error", `open-connect won't fetch this URL: it ${reason}.`);
+  constructor(reason: string, message = `open-connect won't fetch this URL: it ${reason}.`) {
+    super("provider_error", message);
     this.reason = reason;
+  }
+
+  /** The name didn't resolve: a DNS outage looks like this, so it may pass. Every other reason is a rule. */
+  get unresolved(): boolean {
+    return this.reason === UNRESOLVED;
   }
 }
 
@@ -284,13 +290,13 @@ function pinnedLookup(allow: HostAllowance): LookupFunction {
               : 0;
         const usable = addresses.filter((a) => family === 0 || a.family === family);
         if (usable.length === 0) {
-          callback(new BlockedUrl("didn't resolve"), "", 0);
+          callback(new BlockedUrl(UNRESOLVED), "", 0);
           return;
         }
         if (options.all) callback(null, usable);
         else callback(null, usable[0]!.address, usable[0]!.family);
       },
-      () => callback(new BlockedUrl("didn't resolve"), "", 0),
+      () => callback(new BlockedUrl(UNRESOLVED), "", 0),
     );
   };
 }
