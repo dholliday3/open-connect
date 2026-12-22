@@ -486,7 +486,7 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 
 - `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url`, `/v1/tools/list` and `/v1/connectors/available` at its largest at once, with the larger of the configured scopes and a connector's. With `open-connect.example.json` that is 144,058 bytes, almost all of it the probe's `url` (8000 characters at 6 bytes each), `repositories`, `rejectedToken`, a connector's scopes and `returnTo`.
 - `PUT /v1/connectors/:slug`: the largest connector `CONNECTOR_LIMITS` allows, with its actor and a revision, 943,996 bytes ([self-serve.md](self-serve.md#service-api)).
-- `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and, for API-key and basic-auth connections, the credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists). Our pages post URL-encoded forms. With only OAuth connections the limit is 51 bytes.
+- `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and the largest credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists) of any provider in the catalog, since an admin can add a connector for one at runtime, or of any connection in the config. Our pages post URL-encoded forms. With Nango's catalog on that is 245,897 bytes (five fields); with it off, 147,547 (three).
 
 **Groups** come from the config: a resolver function in a JS or TS config, or a map of principal to groups in JSON (`{ "user:alice": ["engineering"] }`). A caller can't claim groups for a principal.
 

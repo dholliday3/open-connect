@@ -1355,7 +1355,7 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   /** The credential fields a person fills in, from the catalog's credentials schema. */
-  function credentialSchema(provider: ResolvedProvider): [string, FieldSchema][] {
+  function credentialSchema(provider: ProviderSpec): [string, FieldSchema][] {
     if (CREDENTIAL_MODES.has(provider.auth_mode) || provider.auth_mode === "TBA") {
       return Object.entries(enteredFields(provider));
     }
@@ -1366,7 +1366,7 @@ export function createEngine(options: OpenConnectOptions) {
     return Object.entries(provider.credentials ?? fallback);
   }
 
-  function formFields(provider: ResolvedProvider): FormField[] {
+  function formFields(provider: ProviderSpec): FormField[] {
     return credentialSchema(provider)
       .filter(([, schema]) => !schema.hidden)
       .map(([name, schema]) => ({
@@ -3479,6 +3479,11 @@ export function createEngine(options: OpenConnectOptions) {
     providerNames: () => catalog.names(),
     /** A provider's own catalog entry, templates unfilled; undefined when this engine's catalog lacks it. */
     providerSpec: (name: string) => catalog.spec(name),
+    /** The fields people type for this entry in a connect form; none for a provider that has no form. */
+    providerFormFields: (name: string): FormField[] => {
+      const spec = catalog.spec(name);
+      return spec && FORM_MODES.has(spec.auth_mode) ? formFields(spec) : [];
+    },
     /**
      * The MCP servers and OpenAPI specs a connector for this provider could use, best first, from the
      * committed tool-source index (docs/self-serve.md, "Tool sources"). Empty for an unknown provider.

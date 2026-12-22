@@ -131,6 +131,33 @@ describe("connectors through the service and the client", () => {
     }
   });
 
+  it("takes a person's API key for a connector, though no connection in the config has a form", async () => {
+    await web.connectors.save(
+      notes({
+        slug: "calls",
+        protocol: "openapi",
+        provider: "sybill",
+        specUrl: "https://api.sybill.ai/openapi.json",
+        url: undefined,
+      }),
+      root,
+    );
+    const session = new URL(await web.connectUrl({ connection: "calls", principal: alice })).search.slice(1);
+    const post = (path: string, body: string) =>
+      service.fetch(
+        new Request(`${ORIGIN}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN },
+          body,
+        }),
+      );
+    const form = /name="form" value="([^"]+)"/.exec(await (await post("/connect/calls", session)).text())![1];
+    const saved = await post("/connect/form", `form=${form}&field.apiKey=sk_live_${"a".repeat(40)}`);
+    expect(saved.status).toBe(200);
+    expect(await web.connections.list({ principal: alice })).toMatchObject([{ connection: "calls" }]);
+    await web.connectors.delete("calls", root);
+  });
+
   it("serves the providers and their tool sources to admins only", async () => {
     for (const call of [() => bot.providers.list(root), () => bot.providers.toolSources("linear", root)]) {
       const refused = await refusal(call());
