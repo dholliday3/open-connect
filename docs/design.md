@@ -142,7 +142,8 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 **Refresh** fetches the authorization-server metadata again from the issuer and runs the same checks (issuer, S256, host rules), then refreshes with the same `resource`, under the credential's lock like any refresh.
 - `invalid_grant`: the credential is revoked, as for any provider.
-- `invalid_client`, at refresh or at the code exchange: the server no longer knows the client. open-connect deletes that registration, so the next connect registers again, and the person must connect again.
+- `invalid_client`, at refresh or at the code exchange, for a client open-connect registered: the server no longer knows it. open-connect deletes that registration, so the next connect registers again, and the person must connect again.
+- `invalid_client` for a client registered ahead of time: the connection's `clientId` or `clientSecret` is wrong, not the person's grant. The refusal is `provider_error`, saying to check them, and the credential is kept, so putting the right secret back is enough. If the connection now names another `clientId` than the credential was made with, the refusal is `reconsent_required`, and the credential is still kept.
 
 **Why the SDK's lower-level functions, not its `auth()`:** `auth()` expects a client provider that keeps its own state, PKCE verifier and tokens, and redirects by itself. open-connect already has those (single-use state, the browser cookie, the sealed verifier, credential locks). `auth()` also lets through what open-connect refuses: a server with no protected-resource metadata, or one that doesn't list S256.
 

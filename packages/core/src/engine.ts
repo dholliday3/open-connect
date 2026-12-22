@@ -2169,7 +2169,12 @@ export function createEngine(options: OpenConnectOptions) {
           });
         }
         // The server no longer knows this client: drop the registration so the next connect registers again.
-        if (binding && error instanceof ProviderCallError && error.errorCode === DEAD_CLIENT_ERROR) {
+        if (
+          binding &&
+          !binding.preRegistered &&
+          error instanceof ProviderCallError &&
+          error.errorCode === DEAD_CLIENT_ERROR
+        ) {
           await storage.deleteRegistration(flow.connection, binding.issuer, binding.clientId);
         }
         if (error instanceof ProviderCallError) {
@@ -2916,7 +2921,8 @@ export function createEngine(options: OpenConnectOptions) {
         throw error;
       }
       if (!(error instanceof ProviderCallError)) throw error;
-      const deadClient = binding !== undefined && error.errorCode === DEAD_CLIENT_ERROR;
+      const unknownClient = error.errorCode === DEAD_CLIENT_ERROR;
+      const deadClient = binding !== undefined && !binding.preRegistered && unknownClient;
       if (
         error.errorCode &&
         (REVOKED_REFRESH_ERRORS.has(error.errorCode) || deadClient) &&
@@ -2938,10 +2944,29 @@ export function createEngine(options: OpenConnectOptions) {
           links,
         );
       }
+      // A client registered ahead of time is the operator's to fix, and the grant is still good: the row stays.
+      if (binding?.preRegistered && unknownClient && binding.clientId !== def.clientId) {
+        await audit({
+          action: "refresh",
+          decision: "refused",
+          connection,
+          principal,
+          code: "reconsent_required",
+        });
+        throw await reconsentRefusal(
+          connection,
+          principal,
+          `The ${provider.display_name} connection was made with another OAuth client than the one configured now.`,
+          links,
+        );
+      }
       await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
+      const next = unknownClient
+        ? "Ask an admin to check the connection's clientId and clientSecret."
+        : "Try again.";
       throw new Refusal(
         "provider_error",
-        `${provider.display_name} failed to refresh the token. ${error.message} Try again.`,
+        `${provider.display_name} failed to refresh the token. ${error.message} ${next}`,
         {
           providerStatus: error.status,
           ...(error.errorCode ? { providerError: error.errorCode } : {}),

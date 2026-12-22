@@ -329,6 +329,33 @@ describe("MCP client registrations", () => {
     expect(await call(server, (await s.engine.access("linear", alice)).token)).toBe(200);
   });
 
+  it("keeps everyone connected through a wrong secret on a client registered ahead of time", async () => {
+    const server = await mcpServer();
+    server.clients.set("pre", {
+      authMethod: "client_secret_basic",
+      secret: "right",
+      redirectUris: [`${BASE}/callback`],
+    });
+    const shared = { storage: memoryStorage(), keys: { current: "k1", keys: { k1: key() } } };
+    const deploy = (clientId: string, clientSecret: string) =>
+      setup({ linear: linear(server, { clientId, clientSecret }) }, shared);
+    const right = deploy("pre", "right");
+    await connect(right, server);
+    right.clock.now = (await right.engine.access("linear", alice)).expiresAt! + 1;
+    for (const [clientId, code] of [
+      ["pre", "provider_error"],
+      // The grant belongs to the client it was made with, so another one means a new consent.
+      ["other", "reconsent_required"],
+    ] as const) {
+      const wrong = deploy(clientId, "typo");
+      wrong.clock.now = right.clock.now;
+      const refused = (await wrong.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+      expect(refused.code).toBe(code);
+      expect(refused.message).not.toContain("typo");
+    }
+    expect(await call(server, (await right.engine.access("linear", alice)).token)).toBe(200);
+  });
+
   it("registers again when the stored registration doesn't name this app's callback", async () => {
     const server = await mcpServer();
     const storage = memoryStorage();
