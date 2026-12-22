@@ -456,6 +456,17 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect((await s.storage.listAudit()).filter((e) => e.action === "refresh")).toHaveLength(2);
   });
 
+  it("keeps a credential when its connection moves to another catalog name for the same server", async () => {
+    const server = await mcpServer();
+    const shared = { storage: memoryStorage(), keys: { current: "k1", keys: { k1: key() } } };
+    const generic = { provider: "mcp-generic", connectionConfig: { mcp_server_url: server.serverUrl } };
+    const before = setup({ linear: linear(server, generic) }, shared);
+    await connect(before, server);
+    const after = setup({ linear: linear(server) }, shared);
+    after.clock.now = (await before.engine.access("linear", alice)).expiresAt! + 1;
+    expect(await call(server, (await after.engine.access("linear", alice)).token)).toBe(200);
+  });
+
   it("reads a pre-registered client secret from the connection at refresh, and drops one an older credential kept", async () => {
     const server = await mcpServer();
     server.clients.set("pre", {

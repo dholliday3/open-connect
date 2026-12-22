@@ -351,7 +351,7 @@ export function createHandler(
             return {
               connection,
               provider: engine.definition(connection).provider,
-              connected: row?.status === "active" && row.provider === engine.definition(connection).provider,
+              connected: row?.status === "active" && engine.fits(row),
               ...(row
                 ? {
                     status: row.status,

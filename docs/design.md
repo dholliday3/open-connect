@@ -140,7 +140,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 
 **The credential** keeps the server URL, resource, issuer, client id and client authentication method in its metadata (`metadata.mcp`). The client secret is sealed inside the credential's secret, so a refresh never depends on a registration made later.
 
-**Config binding.** Like any credential, an MCP one is used only while its connection names the provider it was made with ("Token request", step 2). It is also used only while its `metadata.mcp.serverUrl` matches (normalised) the MCP server URL the connection names now. When the config names another server, `token()` refuses with `reconsent_required` and doesn't refresh against the old issuer.
+**Config binding.** An MCP credential is used only while its `metadata.mcp.serverUrl` matches (normalised) the MCP server URL the connection names now. That binding stands in for the provider name ("Token request", step 2), so moving a connection from `mcp-generic` to the catalog's own name for the same server keeps people connected. When the config names another server, `token()` refuses with `reconsent_required` and doesn't refresh against the old issuer.
 
 **Refresh** fetches the authorization-server metadata again from the issuer and runs the same checks (issuer, S256, host rules), then refreshes with the same `resource`, under the credential's lock like any refresh.
 - `invalid_grant`: the credential is revoked, as for any provider.

@@ -2880,16 +2880,26 @@ export function createEngine(options: OpenConnectOptions) {
   /**
    * Why a credential isn't for the provider its connection names now, or undefined when it is. A
    * connection in code can since name another provider, or another MCP server URL; the credential's
-   * tokens must never go there. The row is kept: naming the first one again brings it back.
+   * tokens must never go there. The row is kept: naming the first one again brings it back. An MCP
+   * credential is bound to its server and issuer, so another catalog name for that server still fits.
    */
   function madeForAnother(provider: ResolvedProvider, row: CredentialRow): string | undefined {
+    const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
+    if (binding && mcpServerMatches(binding, provider)) return undefined;
     if (row.provider !== provider.name)
       return `The credential stored for this connection was made for another provider than ${provider.display_name}, which it names now.`;
-    if (!MCP_MODES.has(provider.auth_mode)) return undefined;
-    const binding = mcpBinding(row.metadata);
-    return binding && mcpServerMatches(binding, provider)
-      ? undefined
-      : `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`;
+    return MCP_MODES.has(provider.auth_mode)
+      ? `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`
+      : undefined;
+  }
+
+  /** Whether a stored row is for the provider its connection names now; false when that can't be resolved. */
+  function fits(row: CredentialRow): boolean {
+    try {
+      return madeForAnother(providerFor(row.connection), row) === undefined;
+    } catch {
+      return false;
+    }
   }
 
   async function refresh(
@@ -3442,6 +3452,7 @@ export function createEngine(options: OpenConnectOptions) {
     connectorIdOf,
     rowBelongs,
     madeForAnother,
+    fits,
     isStatic,
     asksForMore,
     /** Connections in code and active connectors, as of the last ensureDefinitions. */
