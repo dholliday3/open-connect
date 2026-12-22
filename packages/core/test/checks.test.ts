@@ -556,6 +556,37 @@ describe("races and edge cases", () => {
     expect(audit[0]).toMatchObject({ decision: "refused", code: "unavailable" });
   });
 
+  it("leaves out of listTools only the tool whose row or configuration can't be read, and reports it", async () => {
+    const errors: Error[] = [];
+    const s = await setup(
+      {},
+      {
+        connections: { broken: { provider: "metabase" }, open: { provider: "growthbook" } },
+        tools: {
+          "broken.use": { connection: "broken", token: "user", capability: "linear:read" },
+          "open.use": { connection: "open", token: "user", capability: "linear:read" },
+        },
+        onError: (error) => errors.push(error),
+      },
+    );
+    await s.consent(alice);
+    await s.connect.engine.saveCredentials({
+      connection: "open",
+      principal: alice,
+      credentials: { apiKey: "secret_abc" },
+    });
+    // An expired credential sealed with a key that was dropped.
+    const row = (await s.storage.getCredential("linear", alice))!;
+    await s.storage.saveCredential({ ...row, secret: { ...row.secret, keyId: "gone" }, expiresAt: 1 });
+    expect(await s.connect.listTools(alice)).toEqual(["open.use"]);
+    expect(errors.map((error) => error.message).join("\n")).toMatch(/hostname[\s\S]*"gone"/);
+
+    s.storage.getCredential = async () => {
+      throw new Error("storage is down");
+    };
+    expect((await refusal(s.connect.listTools(alice))).code).toBe("unavailable");
+  });
+
   it("refuses requests whose tool or connection isn't a string", async () => {
     const s = await setup();
     await s.consent(alice);
