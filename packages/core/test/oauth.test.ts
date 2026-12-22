@@ -132,6 +132,22 @@ describe("catalog fields that change how the sign-in runs", () => {
   });
 });
 
+describe("token metadata", () => {
+  it("lasts through a refresh, and goes when another account connects", async () => {
+    h = await harness({ extraTokenFields: { tenant: "one" } });
+    const linear = h.engine.definition("linear");
+    linear.overrides = { ...linear.overrides, token_response_metadata: ["tenant"] };
+    await h.connect();
+    h.fake.quirks.extraTokenFields = {};
+    const { expiresAt } = await h.engine.access("linear", alice);
+    h.clock.now = expiresAt! - 1000;
+    const refreshed = await h.engine.access("linear", alice);
+    expect(refreshed.row.metadata).toMatchObject({ tenant: "one" });
+    await h.connect();
+    expect((await h.engine.access("linear", alice)).row.metadata).not.toHaveProperty("tenant");
+  });
+});
+
 describe("refresh failures", () => {
   it("marks the credential revoked when the provider rejects the refresh", async () => {
     h = await harness({ rejectRefresh: true });

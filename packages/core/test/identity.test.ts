@@ -58,7 +58,8 @@ async function setup(
         overrides,
         ...drive,
       },
-      wide: { provider: "google-drive", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, overrides },
+      // Another catalog name for the same Google: one account's grant to the client covers both.
+      wide: { provider: "google-calendar", clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, overrides },
     },
     tools: {
       "drive.read": { connection: "drive", scopes: [READONLY], token: "user", capability: "drive" },
@@ -450,7 +451,7 @@ describe("exactScopes", () => {
 });
 
 describe("revoking a grant the principal still uses elsewhere", () => {
-  it("doesn't revoke a refused token while the principal holds a credential on the same provider and client", async () => {
+  it("doesn't revoke a refused token while the principal holds another Google credential on the same client", async () => {
     const s = await setup({ exactScopes: true }, {}, { extraGrantedScopes: ["https://mail.google.com/"] });
     await connectAs(s, "alice", "wide");
     expect((await s.storage.getCredential("wide", alice))?.status).toBe("active");

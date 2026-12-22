@@ -1758,13 +1758,11 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     const at = now();
     const refreshToken = tokens.refreshToken ?? keepRefresh;
-    const metadata: Record<string, unknown> = { ...(previous?.metadata ?? {}), ...tokens.metadata };
+    // A refresh keeps the metadata (its response often has none); a reconnect, maybe of another account, replaces it.
+    const kept = keepRefresh !== undefined ? previous : null;
+    const metadata: Record<string, unknown> = { ...kept?.metadata, ...tokens.metadata };
     for (const key of SECRET_METADATA) delete metadata[key];
-    // A refresh keeps the sealed metadata (a refresh response has none); a reconnect replaces it.
-    const secretMetadata = {
-      ...(previous && keepRefresh !== undefined ? openSecret(previous).metadata : undefined),
-      ...tokens.secretMetadata,
-    };
+    const secretMetadata = { ...(kept ? openSecret(kept).metadata : undefined), ...tokens.secretMetadata };
     const row: CredentialRow = {
       id: previous?.id ?? randomToken(16),
       connection,
@@ -1833,14 +1831,25 @@ export function createEngine(options: OpenConnectOptions) {
     return hubId;
   }
 
+  /** A connection's token endpoint; undefined for one that can't be resolved, or that fills it per credential. */
+  function tokenUrlOf(connection: string): string | undefined {
+    try {
+      return providerFor(connection).token_url;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Whether the principal holds a stored credential, on another connection than `except`, for the
-   * same provider and OAuth client as `def`. Some providers revoke the whole grant a client holds for
+   * same OAuth client at the same provider: by name, or by token endpoint, since google-drive and
+   * google-calendar are one Google. Some providers revoke the whole grant a client holds for
    * an account (Google ends every scope), and many hand back the same grant on a second consent, so
    * revoking a token there would end that working credential too.
    */
   async function holdsSharedGrant(
     def: ConnectionDefinition,
+    tokenUrl: string | undefined,
     principal: Principal,
     except?: string,
   ): Promise<boolean> {
@@ -1849,12 +1858,10 @@ export function createEngine(options: OpenConnectOptions) {
       if (row.status !== "active" || row.connection === except) return false;
       if (!Object.hasOwn(snapshot.connections, row.connection)) return false;
       const other = snapshot.connections[row.connection];
+      if (!other || other.clientId !== def.clientId) return false;
+      if (row.provider !== other.provider || !rowBelongs(row.connection, row)) return false;
       return (
-        other !== undefined &&
-        other.provider === def.provider &&
-        other.clientId === def.clientId &&
-        row.provider === other.provider &&
-        rowBelongs(row.connection, row)
+        other.provider === def.provider || (tokenUrl !== undefined && tokenUrl === tokenUrlOf(row.connection))
       );
     });
   }
@@ -1875,7 +1882,7 @@ export function createEngine(options: OpenConnectOptions) {
     const token = tokens.refreshToken ?? tokens.accessToken;
     if (!provider.revoke_url || !token) return;
     try {
-      if (await holdsSharedGrant(def, principal, except)) return;
+      if (await holdsSharedGrant(def, provider.token_url, principal, except)) return;
     } catch (error) {
       // Can't tell whether a grant is shared: leave the token rather than risk a working credential.
       report(error);
@@ -3398,7 +3405,7 @@ export function createEngine(options: OpenConnectOptions) {
         (ours
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
-      if (revokeUrl && ours && !(await holdsSharedGrant(def, principal, connection))) {
+      if (revokeUrl && ours && !(await holdsSharedGrant(def, provider.token_url, principal, connection))) {
         const secret = secretIfReadable(row);
         const token = secret?.refreshToken ?? secret?.accessToken;
         if (token) {
