@@ -402,9 +402,28 @@ function connectRuleProblem(
   return undefined;
 }
 
+/** Why an OAuth 2.0 entry's sign-in or token request can't run as declared, or undefined. */
+function oauth2Problem(spec: ProviderSpec): string | undefined {
+  const method = spec.token_request_auth_method;
+  if (method === "custom" || method === "private_key_jwt") {
+    return `its token_request_auth_method ${method} isn't supported: open-connect authenticates an OAuth client with its secret, or not at all.`;
+  }
+  if (spec.require_client_certificate === true) {
+    return "it sets require_client_certificate, and open-connect makes no mutual TLS calls.";
+  }
+  if (spec.authorization_code_param_in_callback === "tenant") {
+    return "its authorization_code_param_in_callback is a tenant id, not a code open-connect could exchange for a token.";
+  }
+  if (Object.hasOwn(spec.authorization_url_replacements ?? {}, "state=")) {
+    return "its authorization_url_replacements rename state, so the callback couldn't be matched to the sign-in that started it.";
+  }
+  return undefined;
+}
+
 /**
  * Why open-connect can't run this entry's auth as declared, or undefined: the credentialed modes'
- * shapes (credentialed.ts) and OAuth 1.0a's signature method. Signed providers run their own code.
+ * shapes (credentialed.ts), OAuth 2.0's variations and OAuth 1.0a's signature method. Signed
+ * providers run their own code.
  */
 function authShapeProblem(
   spec: ProviderSpec,
@@ -413,6 +432,7 @@ function authShapeProblem(
 ): string | undefined {
   if (isSignedProvider(provider)) return undefined;
   if (CREDENTIAL_MODES.has(spec.auth_mode)) return credentialedProblem(spec, config);
+  if (spec.auth_mode === "OAUTH2" || spec.auth_mode === "OAUTH2_CC") return oauth2Problem(spec);
   if (spec.auth_mode === "OAUTH1") {
     try {
       oauth1Method(provider, spec.signature_method);
@@ -1305,8 +1325,12 @@ export function createEngine(options: OpenConnectOptions) {
       redirect_uri: callbackUrl,
       state,
     });
-    if (scopes.length > 0)
-      params.set(slackScopeParam(provider, principal), scopes.join(provider.scope_separator ?? " "));
+    if (scopes.length > 0) {
+      // An unescaped `+` between scopes is a form-encoded space, which is how URLSearchParams writes one.
+      const raw = provider.authorization_url_skip_encode?.includes("scopes");
+      const separator = raw && provider.scope_separator === "+" ? " " : (provider.scope_separator ?? " ");
+      params.set(slackScopeParam(provider, principal), scopes.join(separator));
+    }
     if (challenge) {
       params.set("code_challenge", challenge);
       params.set("code_challenge_method", "S256");
@@ -1325,7 +1349,9 @@ export function createEngine(options: OpenConnectOptions) {
       if (from.endsWith("=")) query = query.replace(new RegExp(`(^|&)${from}`), `$1${to}`);
     }
     const url = new URL(provider.authorization_url);
-    return `${url.origin}${url.pathname}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
+    const fragment = provider.authorization_url_fragment;
+    const route = fragment ? `#/${fragment.replace(/^\//, "")}` : "";
+    return `${url.origin}${url.pathname}${route}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
   }
 
   /** The credential fields a person fills in, from the catalog's credentials schema. */
@@ -2133,11 +2159,11 @@ export function createEngine(options: OpenConnectOptions) {
         });
         return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
       }
-      const code = query.get("code");
-      if (!code)
-        throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
       const def = definition(flow.connection);
       const provider = providerFor(flow.connection);
+      const code = query.get(provider.authorization_code_param_in_callback ?? "code");
+      if (!code)
+        throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
       const sealedVerifier = sealedValue(flow.data.verifier);
       const verifier = sealedVerifier ? keyring.open(sealedVerifier, `state\u0000${flow.id}`) : undefined;
       const flowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(flow.data) : undefined;

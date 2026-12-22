@@ -99,6 +99,14 @@ export interface ProviderSpec {
   authorization_url?: string;
   authorization_params?: Record<string, string>;
   authorization_url_replacements?: Record<string, string>;
+  /** The authorize page's route in a single-page app: the query goes after `#/<fragment>`. */
+  authorization_url_fragment?: string;
+  /** Parts of the authorize URL written as they are; `scopes` with separator `+` means `scope=a+b`. */
+  authorization_url_skip_encode?: string[];
+  /** The callback parameter that carries the authorization code, when it isn't `code`. */
+  authorization_code_param_in_callback?: string;
+  /** The token endpoint needs mutual TLS, which open-connect doesn't do. */
+  require_client_certificate?: boolean;
   token_url?: string;
   token_params?: Record<string, string>;
   token_headers?: Record<string, string>;
