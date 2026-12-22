@@ -1,4 +1,7 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { type OpenConnectOptions, openConnect, type Principal, Refusal } from "@dholliday3/open-connect-core";
 import {
   CLIENT_ID,
@@ -958,6 +961,18 @@ describe.skipIf(!url)("postgres", () => {
     expect((await p.query(`SELECT 1 FROM "${schema}".connector_definitions`)).rows).toEqual([]);
     const audit = await p.query(`SELECT decision, code FROM "${schema}".audit_events`);
     expect(audit.rows).toEqual(Array(3).fill({ decision: "refused", code: "bad_request" }));
+  });
+
+  it("outlives a connection dropped in the middle of a migration or a connector write", async () => {
+    const schema = `oc_test_${randomBytes(6).toString("hex")}`;
+    schemas.push(schema);
+    // Needs the built package, as pnpm type-check leaves it.
+    const script = fileURLToPath(new URL("./dropped-connection.mjs", import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [script, url!, schema]);
+    expect(stdout.trim().split("\n")).toEqual([
+      "migrate failed, then worked",
+      "connector write failed, then worked",
+    ]);
   });
 
   it("rejects a schema name that isn't a plain identifier", () => {

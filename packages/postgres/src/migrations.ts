@@ -1,6 +1,7 @@
 import { OpenConnectError } from "@dholliday3/open-connect-core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
+import { transaction } from "./transaction.js";
 
 /**
  * Migrations in order. Never edit one that has shipped; add a new one. `$schema` is the quoted schema.
@@ -225,81 +226,56 @@ async function closeSchema(client: PoolClient, schemaName: string, schema: strin
 export async function migrate(pool: Pool, options: { schema?: string } = {}): Promise<number[]> {
   const schemaName = options.schema ?? DEFAULT_SCHEMA;
   const schema = quoteSchema(schemaName);
-  const client = await pool.connect();
-  const applied: number[] = [];
-  let failed = false;
-  try {
-    await inTransaction(client, async () => {
-      // A transaction-scoped lock ends with the transaction, so it is safe behind a
-      // transaction-mode pooler; a second migrate waits here, then finds the work done.
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
-      // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
-      const existing = await client.query<{ mine: boolean; owner: string }>(
-        "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS mine, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1",
-        [schemaName],
-      );
-      if (existing.rowCount === 0) {
-        try {
-          await client.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
-        } catch (error) {
-          if ((error as { code?: string }).code === "42501") {
-            throw new OpenConnectError(
-              "config_error",
-              `Schema "${schemaName}" doesn't exist and this role can't create it. Grant it CREATE on the database, or create the schema for it (CREATE SCHEMA ${schemaName} AUTHORIZATION <role>).`,
-            );
-          }
-          throw error;
+  return transaction(pool, async (client) => {
+    const applied: number[] = [];
+    // A transaction-scoped lock ends with the transaction, so it is safe behind a
+    // transaction-mode pooler; a second migrate waits here, then finds the work done.
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [MIGRATION_LOCK]);
+    // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
+    const existing = await client.query<{ mine: boolean; owner: string }>(
+      "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS mine, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1",
+      [schemaName],
+    );
+    if (existing.rowCount === 0) {
+      try {
+        await client.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+      } catch (error) {
+        if ((error as { code?: string }).code === "42501") {
+          throw new OpenConnectError(
+            "config_error",
+            `Schema "${schemaName}" doesn't exist and this role can't create it. Grant it CREATE on the database, or create the schema for it (CREATE SCHEMA ${schemaName} AUTHORIZATION <role>).`,
+          );
         }
-      } else if (!existing.rows[0]?.mine) {
-        // Touch nothing in a schema another role owns: closeSchema would refuse it after the fact.
-        throw new OpenConnectError(
-          "config_error",
-          `Schema "${schemaName}" is owned by ${existing.rows[0]?.owner}, not the role running migrate. Run migrate as its owner, the role used only by open-connect.`,
-        );
+        throw error;
       }
-      await client.query(
-        `CREATE TABLE IF NOT EXISTS ${schema}.schema_migrations (version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`,
+    } else if (!existing.rows[0]?.mine) {
+      // Touch nothing in a schema another role owns: closeSchema would refuse it after the fact.
+      throw new OpenConnectError(
+        "config_error",
+        `Schema "${schemaName}" is owned by ${existing.rows[0]?.owner}, not the role running migrate. Run migrate as its owner, the role used only by open-connect.`,
       );
-      const done = new Set(
-        (
-          await client.query<{ version: string }>(
-            `SELECT version::text AS version FROM ${schema}.schema_migrations`,
-          )
-        ).rows.map((row) => Number(row.version)),
-      );
-      for (const migration of MIGRATIONS) {
-        if (done.has(migration.version)) continue;
-        await client.query(migration.sql.replaceAll("$schema", schema));
-        await client.query(`INSERT INTO ${schema}.schema_migrations (version, name) VALUES ($1, $2)`, [
-          migration.version,
-          migration.name,
-        ]);
-        applied.push(migration.version);
-      }
-      // Close it before COMMIT, so default privileges never open a new table even for a moment.
-      await closeSchema(client, schemaName, schema);
-    });
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
-    // A client whose ROLLBACK may have failed could be mid-transaction: destroy it, never pool it.
-    client.release(failed);
-  }
-  return applied;
-}
-
-async function inTransaction(client: PoolClient, fn: () => Promise<void>): Promise<void> {
-  await client.query("BEGIN");
-  try {
-    await fn();
-    await client.query("COMMIT");
-  } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch {
-      // Keep the original error. A client that can't roll back is destroyed by the caller.
     }
-    throw error;
-  }
+    await client.query(
+      `CREATE TABLE IF NOT EXISTS ${schema}.schema_migrations (version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`,
+    );
+    const done = new Set(
+      (
+        await client.query<{ version: string }>(
+          `SELECT version::text AS version FROM ${schema}.schema_migrations`,
+        )
+      ).rows.map((row) => Number(row.version)),
+    );
+    for (const migration of MIGRATIONS) {
+      if (done.has(migration.version)) continue;
+      await client.query(migration.sql.replaceAll("$schema", schema));
+      await client.query(`INSERT INTO ${schema}.schema_migrations (version, name) VALUES ($1, $2)`, [
+        migration.version,
+        migration.name,
+      ]);
+      applied.push(migration.version);
+    }
+    // Close it before COMMIT, so default privileges never open a new table even for a moment.
+    await closeSchema(client, schemaName, schema);
+    return { commit: true, result: applied };
+  });
 }

@@ -19,6 +19,7 @@ import {
 } from "@dholliday3/open-connect-core";
 import type { Pool, PoolClient } from "pg";
 import { DEFAULT_SCHEMA, quoteSchema } from "./schema.js";
+import { transaction } from "./transaction.js";
 
 /** setTimeout's longest delay; the heartbeat runs every third of the lease. */
 const MAX_LEASE_MS = 3 * (2 ** 31 - 1);
@@ -248,39 +249,17 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
   async function connectorWrite<R>(
     fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
   ): Promise<R> {
-    return onDefinitions(() => connectorTransaction(fn));
-  }
-
-  async function connectorTransaction<R>(
-    fn: (client: PoolClient, revision: number) => Promise<{ commit: boolean; result: R }>,
-  ): Promise<R> {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-    } catch (error) {
-      client.release(true);
-      throw error;
-    }
-    // A client whose ROLLBACK failed may still be mid-transaction: destroy it, never pool it.
-    let broken = false;
-    try {
-      const { rows } = await client.query<{ revision: string }>(
-        `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row FOR UPDATE`,
-      );
-      if (!rows[0]) {
-        throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");
-      }
-      const { commit, result } = await fn(client, Number(rows[0].revision));
-      await client.query(commit ? "COMMIT" : "ROLLBACK");
-      return result;
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {
-        broken = true;
-      });
-      throw error;
-    } finally {
-      client.release(broken);
-    }
+    return onDefinitions(() =>
+      transaction(pool, async (client) => {
+        const { rows } = await client.query<{ revision: string }>(
+          `SELECT revision::text AS revision FROM ${schema}.connector_revision WHERE only_row FOR UPDATE`,
+        );
+        if (!rows[0]) {
+          throw new OpenConnectError("config_error", "The connector revision row is missing. Run migrate.");
+        }
+        return fn(client, Number(rows[0].revision));
+      }),
+    );
   }
 
   /** The lease this call chain holds on (connection, principal), if any. */
