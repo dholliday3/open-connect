@@ -40,10 +40,6 @@ jobs:
         run: pnpm pkg set "pnpm.overrides.eve=${{ matrix.eve }}" && pnpm install --no-frozen-lockfile
       - run: pnpm type-check
       - run: pnpm lint
-      - run: pnpm test
-      - run: pnpm build
-      - name: Published packages need no private package
-        run: node scripts/check-pack.mjs
       - name: PgBouncer in transaction mode, like Neon's -pooler URL or Supabase on 6543
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq pgbouncer
@@ -53,6 +49,17 @@ jobs:
           printf '[databases]\npostgres = host=127.0.0.1 port=5432 dbname=postgres user=postgres password=postgres\n[pgbouncer]\nlisten_addr = 127.0.0.1\nlisten_port = 6433\nauth_type = trust\nauth_file = /tmp/pgb/users.txt\npool_mode = transaction\ndefault_pool_size = 5\nmax_client_conn = 200\nlogfile = /tmp/pgb/pgb.log\npidfile = /tmp/pgb/pgb.pid\n' > /tmp/pgb/pgbouncer.ini
           pgbouncer -d /tmp/pgb/pgbouncer.ini
           sleep 1 && PGPASSWORD=postgres psql -h 127.0.0.1 -p 6433 -U postgres -c 'select 1'
+      - run: pnpm test
+      - name: The storage, lease and service tests again, through PgBouncer
+        run: pnpm exec vitest run packages/postgres packages/server
+        env:
+          OPEN_CONNECT_TEST_DIRECT_URL: ${{ env.OPEN_CONNECT_TEST_DATABASE_URL }}
+          OPEN_CONNECT_TEST_DATABASE_URL: ${{ env.OPEN_CONNECT_TEST_POOLER_URL }}
+      - run: pnpm build
+      - name: The minimal eve agent type-checks against the built packages
+        run: pnpm type-check:example
+      - name: Published packages need no private package
+        run: node scripts/check-pack.mjs
       - name: The minimal eve agent builds with no env vars, then serves the connect routes through PgBouncer
         working-directory: examples/eve-minimal
         run: |

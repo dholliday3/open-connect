@@ -2,7 +2,7 @@ name: publish
 
 # Publishes every package that isn't private to npm under @dholliday3, in dependency order. pnpm skips a
 # version that is already on npm and turns workspace: ranges into real versions. Run it by hand from main
-# (Actions > publish > Run workflow). Needs the NPM_TOKEN repo secret: a granular npm token that can publish
+# (Actions > publish > Run workflow); a run from another branch does nothing. Needs the NPM_TOKEN repo secret: a granular npm token that can publish
 # to @dholliday3.
 on:
   workflow_dispatch:
@@ -13,7 +13,17 @@ permissions:
 
 jobs:
   publish:
+    # A manual run can pick any branch; only main is published.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -23,7 +33,13 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
+      - run: pnpm type-check
+      - run: pnpm lint
+      - run: pnpm test
+        env:
+          OPEN_CONNECT_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       - run: pnpm build
+      - run: node scripts/check-pack.mjs
       - name: Publish
         run: pnpm -r publish --access public --no-git-checks
         env:
