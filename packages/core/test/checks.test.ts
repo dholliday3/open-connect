@@ -438,6 +438,12 @@ describe("client credentials when the tools change", () => {
       }
       expect(cc.calls.client_credentials).toBe(3);
       expect(await denied.connect.listTools(alice)).toEqual([]);
+
+      // An admin allows it at the provider: the token's next renewal finds out, though this is the only tool.
+      delete cc.quirks.grantOnly;
+      denied.clock.now += 3_600_000;
+      expect(await denied.connect.listTools(alice)).toEqual(["service.use"]);
+      expect((await denied.connect.token(use)).token).toBeTruthy();
     } finally {
       await cc.close();
     }

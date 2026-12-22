@@ -3070,13 +3070,14 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   /**
-   * OAUTH2_CC: whether the connection asks for a scope now that it didn't when this token was minted
-   * (a tool gained one), so another token may carry it. Asked, not granted: a provider that grants
-   * fewer isn't asked again on every call.
+   * OAUTH2_CC: whether another token may carry a scope this one lacks: the connection asks for one now
+   * that it didn't when this token was minted (a tool gained one), or the token is due for another anyway.
+   * Asked, not granted: a provider that grants fewer isn't asked again on every call.
    */
   function asksForMore(connection: string, row: CredentialRow): boolean {
     const provider = providerFor(connection);
     if (provider.auth_mode !== "OAUTH2_CC") return false;
+    if (needsRefresh(provider, row, now())) return true;
     const asked = stringList(row.metadata[ASKED_SCOPES_KEY]) ?? row.scopes;
     return consentScopes(connection, provider).some((scope) => !asked.includes(scope));
   }
