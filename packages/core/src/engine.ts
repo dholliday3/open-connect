@@ -60,7 +60,6 @@ import {
   sameUrl,
 } from "./mcp.js";
 import {
-  BlockedUrl,
   checkedFetch,
   type HostAllowance,
   hostAllowance,
@@ -70,6 +69,7 @@ import {
   unsafeUrl,
 } from "./net.js";
 import { type OAuth1Keys, oauth1Header, oauth1Method, oauth1TokenCall } from "./oauth1.js";
+import { isPassing, REFRESH_RETRY_MS, TRANSIENT_ERRORS } from "./outage.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -154,33 +154,10 @@ export const FLOW_TTL_MS = 10 * 60 * 1000;
  */
 export const REJECTED_MIN_AGE_MS = 60_000;
 
-/**
- * Our choice (design.md §4): after a refresh fails for a passing reason, callers use the token in
- * hand for a minute before the provider is asked again, so an outage costs one wait a minute, not one a call.
- */
-const REFRESH_RETRY_MS = 60_000;
-
 // RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
-// Error codes that say a refused request may work later: RFC 6749 §4.1.2.1 (server_error,
-// temporarily_unavailable) and RFC 8628 §3.5 (slow_down).
-const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "slow_down"]);
-
-/** A provider failure that may pass by itself: no answer, a 429, a 5xx, or an error code that says so. */
-function isPassing(error: unknown): boolean {
-  if (error instanceof BlockedUrl) return error.unresolved;
-  if (!isRefusal(error) || error.code !== "provider_error") return false;
-  const { providerStatus: status, providerError } = error;
-  return (
-    status === 0 ||
-    status === 429 ||
-    (status !== undefined && status >= 500) ||
-    (providerError !== undefined && TRANSIENT_ERRORS.has(providerError))
-  );
-}
-
 /** OAUTH2_CC: the metadata key that holds the scopes the stored token was asked with. */
 const ASKED_SCOPES_KEY = "askedScopes";
 

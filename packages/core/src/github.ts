@@ -3,6 +3,7 @@ import type { ResolvedProvider } from "./catalog.js";
 import { randomToken, safeEqual } from "./crypto.js";
 import { type Engine, REJECTED_MIN_AGE_MS } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { type Held, holdOver, holds } from "./outage.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { CredentialRow } from "./storage.js";
 import {
@@ -78,11 +79,9 @@ function grantedPermissions(row: CredentialRow): Record<string, PermissionLevel>
   return permissionsOf(row.metadata.permissions) ?? {};
 }
 
-/** A minted installation token and when it was made, for the cache. */
-interface Minted {
+/** A minted installation token, for the cache. */
+interface Minted extends Held {
   token: string;
-  expiresAt: number;
-  issuedAt: number;
 }
 
 /** GitHub App installations linked per principal, and installation tokens narrowed per tool (design §5). */
@@ -431,8 +430,7 @@ export function createGitHub(engine: Engine) {
       now - cached.issuedAt >= REJECTED_MIN_AGE_MS
     )
       cache.delete(cacheKey);
-    else if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2)
-      return resultOf(cached);
+    else if (cached && holds(cached, now)) return resultOf(cached);
     const running = inflight.get(cacheKey);
     if (running) return resultOf(await running);
     const work = (async () => {
@@ -445,7 +443,7 @@ export function createGitHub(engine: Engine) {
         key,
         permissions,
         repositories,
-      );
+      ).catch((error: unknown) => holdOver(error, cache.get(cacheKey), engine.now()));
       sweep(engine.now());
       cache.set(cacheKey, minted);
       return minted;

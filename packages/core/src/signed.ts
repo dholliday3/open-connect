@@ -2,6 +2,7 @@ import type { KeyObject } from "node:crypto";
 import type { ResolvedProvider } from "./catalog.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { loadRsaKey, publicKeyFingerprint, signRs256 } from "./jwt.js";
+import { type Held, holdOver, holds } from "./outage.js";
 import { ProviderCallError, parseTokenResponse, postTokenEndpoint } from "./provider-http.js";
 import { GOOGLE_ASSERTION_MAX_S } from "./providers/google.js";
 import { SNOWFLAKE_JWT_MAX_S, snowflakeAccount, snowflakeUser } from "./providers/snowflake.js";
@@ -24,10 +25,8 @@ export function isSignedProvider(name: string): boolean {
 // A pragmatic check: one @, no spaces, a dot in the domain. Google rejects anything else it can't map.
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export interface Minted {
+export interface Minted extends Held {
   accessToken: string;
-  expiresAt: number;
-  issuedAt: number;
 }
 
 interface Prepared {
@@ -223,7 +222,7 @@ export function createSigned(deps: SignedDeps) {
     const now = deps.now();
     sweep(now);
     const cached = cache.get(cacheKey);
-    if (cached && cached.expiresAt - now > (cached.expiresAt - cached.issuedAt) / 2) return cached;
+    if (cached && holds(cached, now)) return cached;
     const running = inflight.get(cacheKey);
     if (running) return running;
     const ready = preparedFor(connection);
@@ -231,7 +230,9 @@ export function createSigned(deps: SignedDeps) {
       const minted =
         provider.name === "snowflake-jwt"
           ? snowflakeToken(connection)
-          : await googleToken(connection, sub, wanted);
+          : await googleToken(connection, sub, wanted).catch((error: unknown) =>
+              holdOver(error, cache.get(cacheKey), deps.now()),
+            );
       sweep(deps.now());
       // A token minted with a key that was replaced meanwhile (a connector edited) isn't kept.
       if (prepared.get(connection) === ready) cache.set(cacheKey, minted);
