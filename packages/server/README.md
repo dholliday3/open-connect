@@ -5,9 +5,11 @@ The open-connect engine as a standalone service: the same token checks, refresh 
 ## Run it
 
 1. **A config file.** Start from [`open-connect.example.json`](open-connect.example.json): connections, tools, grants, groups, the origins a connect link may return to, and the callers. `{ "$env": "NAME" }` reads a value from the environment, so the file holds no secrets. A JS or TS module whose default export is the config works too, and can give `groups` as a function.
-2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers` (only use a hash that `new-token` printed: the service can't check the length of a token from its hash), with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "TRIAGE_BOT_SERVICE_TOKEN" }`; it must be at least as long as one `new-token` makes (46 characters). Two flags per caller, both off by default:
+2. **A service token per caller.** `open-connect-server new-token` prints a token and its sha256. Give the token to the caller as a secret; put `"tokenSha256"` in its entry under `callers` (only use a hash that `new-token` printed: the service can't check the length of a token from its hash), with the connections it may use. Or read the token itself from the environment: `"token": { "$env": "TRIAGE_BOT_SERVICE_TOKEN" }`; it must be at least as long as one `new-token` makes (46 characters). Four flags per caller, all off by default:
    - `"refusalLinks": true` puts a connect link in this caller's `not_connected`, `reconsent_required` and `missing_scope` refusals, and audits each one. Leave it off if refusals can reach a model or a shared channel; mint links for the signed-in person with `connectUrl()` instead.
    - `"manageShared": true` lets this caller make links for, and revoke, the shared app credential (`app:app`). Give it only to an admin backend.
+   - `"connectors": true` lets this caller use [self-serve connectors](../../docs/self-serve.md) and list the ones a principal may use.
+   - `"manageConnectors": true` lets it call the connector admin routes. The principal it names must still hold `open-connect:admin` from the config's grants.
 3. **The environment:**
 
    | Variable | |
@@ -20,6 +22,7 @@ The open-connect engine as a standalone service: the same token checks, refresh 
    | `PORT` | default 3000 |
    | `OPEN_CONNECT_SCHEMA` | default `open_connect` |
    | `DATABASE_CONNECT_TIMEOUT_MS` | how long to wait for a new Postgres connection. Unset: pg waits forever. Set it from your network |
+   | `OPEN_CONNECT_NANGO_FALLBACK` | `false` looks providers up in open-connect's own catalog only. Default `true` |
 
 4. **The provider's callback URL** is `${PUBLIC_URL}/connect/callback`. Register it in each OAuth app.
 
@@ -71,7 +74,7 @@ const { headers } = await connect.token(
 
 A connect link from `connect.connectUrl(...)` (or a refusal, with `refusalLinks`) is a bearer link: whoever opens it within 10 minutes connects their account to the principal it names. Send it only to that person, in a private message.
 
-The client never follows redirects, and a cancelled call, a timeout (`timeoutMs` in the client options, or a per-call `signal`) or a redirect is an `unavailable` refusal. There is no default timeout; see design §7.
+The client never follows redirects, and a cancelled call, a timeout (`timeoutMs` in the client options, or a per-call `signal`) or a redirect is an `unavailable` refusal. The default timeout is 2 minutes, and `0` turns it off; see design §7.
 
 ## Commands
 

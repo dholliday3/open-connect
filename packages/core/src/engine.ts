@@ -26,6 +26,7 @@ import {
   type ConnectorFields,
   connectorCapability,
   openApiAuthProblem,
+  RESERVED_NAMES,
   synthesize,
 } from "./connectors.js";
 import {
@@ -111,6 +112,7 @@ import {
   principalKey,
   type TokenOwner,
   type ToolDefinition,
+  validPrincipal,
 } from "./types.js";
 
 /** The secret part of a credential. Stored only as ciphertext. */
@@ -158,6 +160,13 @@ export const REJECTED_MIN_AGE_MS = 60_000;
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
+
+/**
+ * Our choice (design.md §4): the waits before a fresh token's write is tried again, long enough for a
+ * pooler to reconnect. A provider that rotates refresh tokens has already dropped the stored one.
+ */
+const SAVE_RETRY_MS = [100, 500, 2000];
+
 /** OAUTH2_CC: the metadata key that holds the scopes the stored token was asked with. */
 const ASKED_SCOPES_KEY = "askedScopes";
 
@@ -245,12 +254,7 @@ export interface AccessResult {
 }
 
 function checkPrincipal(principal: Principal): void {
-  const ok =
-    principal &&
-    (principal.type === "user" || principal.type === "agent" || principal.type === "app") &&
-    typeof principal.id === "string" &&
-    principal.id !== "";
-  if (!ok)
+  if (!validPrincipal(principal))
     throw new OpenConnectError("bad_request", "A principal needs a type (user, agent or app) and an id.");
 }
 
@@ -266,8 +270,6 @@ function sealedValue(value: unknown): Sealed | undefined {
 
 /** A connection's name is a path segment of the connect routes. */
 const CONNECTION_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-/** Paths the connect routes use under baseUrl, so no connection may take them. */
-export const RESERVED_NAMES: ReadonlySet<string> = new Set(["callback", "form", "connections"]);
 
 /** Names the browser cookie that ties an OAuth state to the browser that started it. */
 export function stateCookieKey(state: string): string {
@@ -300,7 +302,6 @@ function flowExpired(row: FlowRow, now: number): boolean {
   return row.expiresAt <= now;
 }
 
-/** The engine behind every entry point. The library, the service and the adapters call it. */
 /**
  * The metadata keys token() returns. Catalog token_response_metadata can hold secrets (Slack's
  * incoming_webhook.url, an id_token), so a key is added here only with a reason.
@@ -453,6 +454,7 @@ function originOf(value: unknown, option: string): string {
   return url.origin;
 }
 
+/** The engine behind every entry point. The library, the service and the adapters call it. */
 export function createEngine(options: OpenConnectOptions) {
   if (!options.storage) {
     throw new OpenConnectError("config_error", "storage is required, for example postgresStorage(pool).");
@@ -1184,8 +1186,36 @@ export function createEngine(options: OpenConnectOptions) {
     ) as CredentialSecret;
   }
 
+  /** openSecret for a caller that can go on without it: a row whose key was dropped is reported. */
+  function secretIfReadable(row: CredentialRow): CredentialSecret | undefined {
+    try {
+      return openSecret(row);
+    } catch (error) {
+      report(error);
+      return undefined;
+    }
+  }
+
   async function audit(event: Omit<AuditEvent, "at">): Promise<void> {
     await storage.appendAudit({ at: now(), ...event });
+  }
+
+  /** The audit row of a change already stored: a failed write is reported, not turned into a failed call. */
+  async function auditDone(event: Omit<AuditEvent, "at" | "decision">): Promise<void> {
+    await audit({ ...event, decision: "allowed" }).catch(report);
+  }
+
+  /** Stores a token the provider just issued. Trying again is safe: an upsert only the lock's holder can make. */
+  async function saveIssued(row: CredentialRow): Promise<void> {
+    for (const wait of SAVE_RETRY_MS) {
+      try {
+        return await storage.saveCredential(row);
+      } catch (error) {
+        report(error);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
+    await storage.saveCredential(row);
   }
 
   function checkReturnTo(returnTo: string | undefined): string | undefined {
@@ -1472,7 +1502,7 @@ export function createEngine(options: OpenConnectOptions) {
         const account =
           existing?.status === "active" &&
           !madeForAnother(provider, existing) &&
-          openSecret(existing).refreshToken
+          secretIfReadable(existing)?.refreshToken
             ? googleAccountOf(existing)
             : undefined;
         incremental = account !== undefined;
@@ -1723,13 +1753,11 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     const at = now();
     const refreshToken = tokens.refreshToken ?? keepRefresh;
-    const metadata: Record<string, unknown> = { ...(previous?.metadata ?? {}), ...tokens.metadata };
+    // A refresh keeps the metadata (its response often has none); a reconnect, maybe of another account, replaces it.
+    const kept = keepRefresh !== undefined ? previous : null;
+    const metadata: Record<string, unknown> = { ...kept?.metadata, ...tokens.metadata };
     for (const key of SECRET_METADATA) delete metadata[key];
-    // A refresh keeps the sealed metadata (a refresh response has none); a reconnect replaces it.
-    const secretMetadata = {
-      ...(previous && keepRefresh !== undefined ? openSecret(previous).metadata : undefined),
-      ...tokens.secretMetadata,
-    };
+    const secretMetadata = { ...(kept ? openSecret(kept).metadata : undefined), ...tokens.secretMetadata };
     const row: CredentialRow = {
       id: previous?.id ?? randomToken(16),
       connection,
@@ -1751,7 +1779,7 @@ export function createEngine(options: OpenConnectOptions) {
       updatedAt: at,
       refreshedAt: previous ? at : null,
     };
-    await storage.saveCredential(row);
+    await saveIssued(row);
     return row;
   }
 
@@ -1798,14 +1826,25 @@ export function createEngine(options: OpenConnectOptions) {
     return hubId;
   }
 
+  /** A connection's token endpoint; undefined for one that can't be resolved, or that fills it per credential. */
+  function tokenUrlOf(connection: string): string | undefined {
+    try {
+      return providerFor(connection).token_url;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Whether the principal holds a stored credential, on another connection than `except`, for the
-   * same provider and OAuth client as `def`. Some providers revoke the whole grant a client holds for
+   * same OAuth client at the same provider: by name, or by token endpoint, since google-drive and
+   * google-calendar are one Google. Some providers revoke the whole grant a client holds for
    * an account (Google ends every scope), and many hand back the same grant on a second consent, so
    * revoking a token there would end that working credential too.
    */
   async function holdsSharedGrant(
     def: ConnectionDefinition,
+    tokenUrl: string | undefined,
     principal: Principal,
     except?: string,
   ): Promise<boolean> {
@@ -1814,12 +1853,10 @@ export function createEngine(options: OpenConnectOptions) {
       if (row.status !== "active" || row.connection === except) return false;
       if (!Object.hasOwn(snapshot.connections, row.connection)) return false;
       const other = snapshot.connections[row.connection];
+      if (!other || other.clientId !== def.clientId) return false;
+      if (row.provider !== other.provider || !rowBelongs(row.connection, row)) return false;
       return (
-        other !== undefined &&
-        other.provider === def.provider &&
-        other.clientId === def.clientId &&
-        row.provider === other.provider &&
-        rowBelongs(row.connection, row)
+        other.provider === def.provider || (tokenUrl !== undefined && tokenUrl === tokenUrlOf(row.connection))
       );
     });
   }
@@ -1840,7 +1877,7 @@ export function createEngine(options: OpenConnectOptions) {
     const token = tokens.refreshToken ?? tokens.accessToken;
     if (!provider.revoke_url || !token) return;
     try {
-      if (await holdsSharedGrant(def, principal, except)) return;
+      if (await holdsSharedGrant(def, provider.token_url, principal, except)) return;
     } catch (error) {
       // Can't tell whether a grant is shared: leave the token rather than risk a working credential.
       report(error);
@@ -2128,14 +2165,7 @@ export function createEngine(options: OpenConnectOptions) {
             },
           );
         });
-        await audit({
-          action: "connect",
-          decision: "allowed",
-          connection: flow.connection,
-          principal: flow.principal,
-        }).catch((error: unknown) => {
-          if (error instanceof Error) options.onError?.(error);
-        });
+        await auditDone({ action: "connect", connection: flow.connection, principal: flow.principal });
         return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
       }
       const def = definition(flow.connection);
@@ -2322,15 +2352,7 @@ export function createEngine(options: OpenConnectOptions) {
         ...(denial ? { reason: denial } : {}),
       });
     }
-    // The credential is stored; a failed audit write is reported, not turned into a failed connect.
-    await audit({
-      action: "connect",
-      decision: "allowed",
-      connection: flow.connection,
-      principal: flow.principal,
-    }).catch((error: unknown) => {
-      if (error instanceof Error) options.onError?.(error);
-    });
+    await auditDone({ action: "connect", connection: flow.connection, principal: flow.principal });
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
   }
 
@@ -2483,7 +2505,7 @@ export function createEngine(options: OpenConnectOptions) {
       updatedAt: at,
       refreshedAt: at,
     };
-    await storage.saveCredential(saved);
+    await saveIssued(saved);
     await audit({ action: "refresh", decision: "allowed", connection, principal });
     return saved;
   }
@@ -2547,12 +2569,7 @@ export function createEngine(options: OpenConnectOptions) {
         refreshedAt: made.expiresAt !== null ? at : null,
       });
     });
-    await audit({
-      action: "connect",
-      decision: "allowed",
-      connection: input.connection,
-      principal: input.principal,
-    });
+    await auditDone({ action: "connect", connection: input.connection, principal: input.principal });
   }
 
   /** Stores the credentials a connect form posted, using its single-use form session. */
@@ -3243,7 +3260,9 @@ export function createEngine(options: OpenConnectOptions) {
     /** The stored row, or null when there is none to use and client credentials can mint one. */
     const load = async (): Promise<CredentialRow | null> => {
       const found = await storage.getCredential(connection, owner);
-      if (provider.auth_mode === "OAUTH2_CC") return found && !madeForAnother(provider, found) ? found : null;
+      if (provider.auth_mode === "OAUTH2_CC") {
+        return found && !madeForAnother(provider, found) && secretIfReadable(found) ? found : null;
+      }
       if (!found) throw await notConnectedRefusal(connection, provider, owner, links);
       return found;
     };
@@ -3383,29 +3402,30 @@ export function createEngine(options: OpenConnectOptions) {
         (ours
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
-      if (revokeUrl && ours && !(await holdsSharedGrant(def, principal, connection))) {
-        const secret = openSecret(row);
-        const token = secret.refreshToken ?? secret.accessToken;
+      if (revokeUrl && ours && !(await holdsSharedGrant(def, provider.token_url, principal, connection))) {
+        const secret = secretIfReadable(row);
+        const token = secret?.refreshToken ?? secret?.accessToken;
         if (token) {
           try {
             await postTokenEndpoint(
               fetchFor(connection),
               provider,
               revokeUrl,
-              { token, token_type_hint: secret.refreshToken ? "refresh_token" : "access_token" },
+              { token, token_type_hint: secret?.refreshToken ? "refresh_token" : "access_token" },
               client(def),
               tokenVars(def),
             );
             revokedAtProvider = true;
           } catch (error) {
-            if (!(error instanceof ProviderCallError)) throw error;
+            // Whatever stopped the revoke (an address that no longer resolves too), the delete goes on.
+            if (!(error instanceof ProviderCallError)) report(error);
           }
         }
       }
       const deleted = await storage.deleteCredential(connection, principal);
       return { deleted, revokedAtProvider };
     });
-    if (result.deleted) await audit({ action: "disconnect", decision: "allowed", connection, principal });
+    if (result.deleted) await auditDone({ action: "disconnect", connection, principal });
     return result;
   }
 

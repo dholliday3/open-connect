@@ -34,6 +34,8 @@ import {
 import { jsonBodyLimit } from "../src/limits.ts";
 
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
+// When url is a pooler: Postgres itself, to terminate the service's own backends.
+const directUrl = process.env.OPEN_CONNECT_TEST_DIRECT_URL ?? url;
 const alice: Principal = { type: "user", id: "alice" };
 const bob: Principal = { type: "user", id: "bob" };
 const triageBot: Principal = { type: "agent", id: "triage-bot" };
@@ -881,7 +883,7 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
 
     it("keeps serving when its idle connections drop, and finishes and stores a call in flight on SIGTERM", async () => {
       const name = `oc_test_${randomBytes(6).toString("hex")}`;
-      const named = new URL(url!);
+      const named = new URL(directUrl!);
       named.searchParams.set("application_name", name);
       const { remote, schema, ...run } = await startServing(named.href);
       const [db] = pools;

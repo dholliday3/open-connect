@@ -66,8 +66,8 @@ async function setup(
     tools?: Record<string, ToolDefinition>;
     connection?: Partial<ConnectionDefinition>;
     fetch?: typeof fetch;
-    /** Pass the key with literal "\\n" for line breaks, as an env var often carries it. */
-    escapeKey?: boolean;
+    /** What the key's line breaks became on the way through an env var. */
+    lineBreaks?: string;
   } = {},
 ): Promise<Setup> {
   const clock = { now: Date.parse("2026-12-17T00:00:00Z") };
@@ -111,7 +111,7 @@ async function setup(
     baseUrl: "https://app.example.com/connect",
     connections: {
       github: connectionFor(github, {
-        ...(options.escapeKey ? { privateKey: github.privateKey.replaceAll("\n", "\\n") } : {}),
+        ...(options.lineBreaks ? { privateKey: github.privateKey.replaceAll("\n", options.lineBreaks) } : {}),
         ...options.connection,
       }),
     },
@@ -341,13 +341,15 @@ describe("GitHub App tokens", () => {
     expect(fake!.calls.accessTokens).toBe(2);
   });
 
-  it("reads a private key whose line breaks came through an env var as literal \\n", async () => {
-    const s = await linked({ escapeKey: true });
-    expect(s.oc).toBeTruthy();
-    expect(
-      (await s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] })).token,
-    ).toBeTruthy();
-  });
+  it.each(["\\n", " "])(
+    "reads a private key whose line breaks became %j in an env var",
+    async (lineBreaks) => {
+      const s = await linked({ lineBreaks });
+      expect(
+        (await s.token({ principal: alice, tool: "gh.issues.write", repositories: ["web"] })).token,
+      ).toBeTruthy();
+    },
+  );
 
   it("links installations by id, org or user, and lists only the tools they cover", async () => {
     const s = await setup();

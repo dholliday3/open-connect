@@ -27,7 +27,7 @@ import {
   toolSourceSummary,
   toolSourcesSnapshot,
 } from "./tool-sources.js";
-import { type Principal, principalKey } from "./types.js";
+import { type Principal, principalKey, validPrincipal } from "./types.js";
 
 type Checks = ReturnType<typeof createChecks>;
 
@@ -165,7 +165,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
 
   /** A principal storage can record as it is (as createdBy, or in the audit log). */
   function storable(actor: Principal): boolean {
-    return checks.validPrincipal(actor) && storableText(actor.id);
+    return validPrincipal(actor) && storableText(actor.id);
   }
 
   function checkActor(actor: Principal): void {

@@ -190,7 +190,7 @@ export function createClient(options: ClientOptions) {
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
     async token(
-      request: Omit<TokenRequest, "caller" | "refusalLinks">,
+      request: Omit<TokenRequest, "caller" | "refusalLinks" | "toolFilterEnforced">,
       callOptions: CallOptions = {},
     ): Promise<TokenResult> {
       const body = await call(

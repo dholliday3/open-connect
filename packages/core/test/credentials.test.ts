@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keyring } from "../src/crypto.js";
 import { createEngine, REJECTED_MIN_AGE_MS } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createGuardedFetch } from "../src/net.js";
 import { PROVIDER_TIMEOUT_MS } from "../src/provider-http.js";
 import { memoryStorage } from "../src/storage.js";
 import { APP_PRINCIPAL } from "../src/types.js";
@@ -244,6 +245,111 @@ describe("disconnect with the catalog's own revoke URL", () => {
   });
 });
 
+describe("a revoke that can't be sent", () => {
+  it("doesn't stop a disconnect when the revoke URL's name no longer resolves", async () => {
+    const errors: Error[] = [];
+    let gone = false;
+    h = await harness(
+      {},
+      {
+        // As a self-serve connector's fetch does.
+        fetch: (input, init) =>
+          gone ? createGuardedFetch()("https://auth.nowhere.invalid/revoke", init) : fetch(input, init),
+        onError: (error) => errors.push(error),
+      },
+    );
+    await h.connect();
+    gone = true;
+    expect(await h.engine.disconnect("linear", alice)).toEqual({ deleted: true, revokedAtProvider: false });
+    expect(await h.storage.getCredential("linear", alice)).toBeNull();
+    expect(errors.map((error) => error.message)).toEqual([expect.stringContaining("didn't resolve")]);
+  });
+});
+
+describe("a dropped encryption key", () => {
+  it("doesn't stop a person disconnecting, or connecting a Google account again", async () => {
+    h = await harness();
+    await h.connect();
+    const errors: Error[] = [];
+    const engine = createEngine({
+      ...h.engine.options,
+      encryptionKeys: { current: "k2", keys: { k2: key() } },
+      connections: {
+        ...h.engine.options.connections,
+        google: { provider: "google", clientId: CLIENT_ID, clientSecret: "s" },
+      },
+      onError: (error) => errors.push(error),
+    });
+    const row = (await h.storage.getCredential("linear", alice))!;
+    await h.storage.saveCredential({ ...row, connection: "google", provider: "google" });
+    const link = await engine.connectUrl({ connection: "google", principal: alice });
+    const begun = await engine.beginConnect(new URL(link).searchParams.get("session")!);
+    expect(begun.kind).toBe("redirect");
+
+    expect(await engine.disconnect("linear", alice)).toEqual({ deleted: true, revokedAtProvider: false });
+    expect(errors.map((error) => error.message)).toEqual([
+      expect.stringContaining('key "k1"'),
+      expect.stringContaining('key "k1"'),
+    ]);
+  });
+});
+
+describe("a client-credentials token sealed with a dropped key", () => {
+  it("is replaced by another, since the connection's own client can mint one", async () => {
+    h = await harness();
+    const linear = h.engine.definition("linear");
+    const service = (id: string) =>
+      createEngine({
+        ...h!.engine.options,
+        encryptionKeys: { current: id, keys: { [id]: key() } },
+        connections: { linear: { ...linear, overrides: { ...linear.overrides, auth_mode: "OAUTH2_CC" } } },
+      });
+    await service("k1").access("linear", APP_PRINCIPAL);
+    const after = service("k2");
+    const minted = await after.access("linear", APP_PRINCIPAL);
+    expect((await after.access("linear", APP_PRINCIPAL)).token).toBe(minted.token);
+    expect(h.fake.calls.client_credentials).toBe(2);
+  });
+});
+
+describe("a database write that fails once", () => {
+  it("doesn't lose the refresh token the provider just replaced", async () => {
+    h = await harness();
+    await h.connect();
+    const { expiresAt } = await h.engine.access("linear", alice);
+    h.clock.now = expiresAt! + 1;
+    const save = h.storage.saveCredential.bind(h.storage);
+    let failures = 1;
+    h.storage.saveCredential = async (row) => {
+      if (failures-- > 0) throw new Error("Connection terminated unexpectedly");
+      return save(row);
+    };
+    expect((await h.engine.access("linear", alice)).token).toBeTruthy();
+    expect(h.fake.calls.refresh_token).toBe(1);
+  });
+
+  it("doesn't turn a saved key or a disconnect into an error when only its audit row fails", async () => {
+    const errors: Error[] = [];
+    h = await harness(
+      {},
+      {
+        connections: { sybill: { provider: "sybill" } },
+        onError: (error) => errors.push(error),
+      },
+    );
+    h.storage.appendAudit = async () => {
+      throw new Error("audit is down");
+    };
+    await h.engine.saveCredentials({
+      connection: "sybill",
+      principal: alice,
+      credentials: { apiKey: "sk_live_abc" },
+    });
+    expect(await h.engine.disconnect("sybill", alice)).toMatchObject({ deleted: true });
+    expect(errors.map((error) => error.message)).toEqual(["audit is down", "audit is down"]);
+  });
+});
+
 describe("credential locks", () => {
   it("gives up on a refresh the provider never answers, as provider_error, and frees the lock", async () => {
     h = await harness();
@@ -251,11 +357,11 @@ describe("credential locks", () => {
     // The provider timeout, shortened for the test: the code asks for PROVIDER_TIMEOUT_MS.
     const timeout = AbortSignal.timeout.bind(AbortSignal);
     const asked: number[] = [];
+    let hang = true;
     const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
       asked.push(ms);
-      return timeout(ms === PROVIDER_TIMEOUT_MS ? 30 : ms);
+      return timeout(hang && ms === PROVIDER_TIMEOUT_MS ? 30 : ms);
     });
-    let hang = true;
     const engine = createEngine({
       ...h.engine.options,
       fetch: (url, init) => {

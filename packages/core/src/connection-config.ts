@@ -211,7 +211,7 @@ export interface ConfigKey {
 }
 
 /** Every connectionConfig key the provider's templates (or, for a signed provider, its code) read. */
-export function configKeys(spec: ProviderSpec, provider: string): Map<string, ConfigKey> {
+export function configKeyUses(spec: ProviderSpec, provider: string): Map<string, ConfigKey> {
   const keys = new Map<string, ConfigKey>();
   const add = (key: string, position: ConfigPosition, field: string, credentialUse?: string) => {
     const entry = keys.get(key) ?? {
@@ -266,7 +266,7 @@ function secretReason(spec: ProviderSpec, key: string, rule: ConfigKey | undefin
  */
 export function secretConfigKeys(spec: ProviderSpec, provider: string): Set<string> {
   const out = new Set<string>();
-  for (const [key, rule] of configKeys(spec, provider)) {
+  for (const [key, rule] of configKeyUses(spec, provider)) {
     if (secretReason(spec, key, rule) !== undefined) out.add(key);
   }
   return out;
@@ -364,7 +364,7 @@ export function connectionConfigProblem(
   provider: string,
   config: Record<string, string>,
 ): string | undefined {
-  const keys = configKeys(spec, provider);
+  const keys = configKeyUses(spec, provider);
   const unknown = Object.keys(config).filter((key) => !keys.has(key));
   if (unknown.length > 0) {
     return keys.size === 0
@@ -603,6 +603,6 @@ export function learnedValueProblem(
   key: string,
   value: string,
 ): string | undefined {
-  const rule = configKeys(spec, provider).get(key);
+  const rule = configKeyUses(spec, provider).get(key);
   return rule ? valueProblem(key, value, rule, provider) : undefined;
 }

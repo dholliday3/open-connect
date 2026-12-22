@@ -62,8 +62,8 @@ The three tarballs were checked by installing them with npm into an empty projec
 **Publishing** (the maintainer starts it: Actions > publish > Run workflow, from main). Each published package has `files`, `exports`, `license`, `repository` and `publishConfig.access: "public"`, and all three share one version. To release:
 
 1. Set the same `version` in `packages/open-connect`, `packages/eve` and `packages/server` (eve and server depend on the main package at exactly that version once packed). Keep the private packages' versions in step too.
-2. `pnpm install --frozen-lockfile && pnpm check && node scripts/check-pack.mjs`, then `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
-3. Run the `publish` workflow. It builds and runs `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
+2. `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
+3. Run the `publish` workflow. It runs the type-check, lint, tests, build and `scripts/check-pack.mjs`, then `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
 4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
 
 `@dholliday3/open-connect` and `-server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
@@ -452,6 +452,7 @@ Two more flags, also off by default, cover [self-serve connectors](self-serve.md
 | `PORT` | default 3000 |
 | `OPEN_CONNECT_SCHEMA` | default `open_connect` |
 | `DATABASE_CONNECT_TIMEOUT_MS` | how long to wait for a new Postgres connection; unset means pg waits forever |
+| `OPEN_CONNECT_NANGO_FALLBACK` | `false` looks providers up in open-connect's own catalog only; default `true` |
 
 **Run it.** `serve` (the default command) checks the config and every provider, applies pending migrations, then listens. Other commands: `migrate`, `rotate-key`, `new-token`.
 
@@ -478,7 +479,7 @@ The image runs as the `node` user and checks `/healthz`. Terminate TLS in front 
 
 | Endpoint | Body or query | Answer |
 |---|---|---|
-| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }`, or a refusal |
+| `POST /v1/token` | `{ connection, principal, tool, repositories?, permissions?, remoteTool?, request?, rejectedToken? }` | `{ token, expiresAt?, headers, baseUrl?, metadata? }`, or a refusal |
 | `POST /v1/tools/list` | `{ principal }` | `{ tools }` on the caller's connections |
 | `POST /v1/connect-url` | `{ connection, principal, returnTo?, scopes? }` | `{ url }` |
 | `GET /v1/connections` | `?principal=user:alice&connection=linear`, both optional | `{ connections }`, no secrets, no metadata |
@@ -497,7 +498,7 @@ import { isRefusal } from "@dholliday3/open-connect";
 const connect = createClient({
   url: "https://connect.internal.example.com",
   token: process.env.OPEN_CONNECT_SERVICE_TOKEN!,
-  timeoutMs: 45_000, // pick from your callers; there is no default
+  timeoutMs: 45_000, // default: 2 minutes; 0 means none
 });
 
 const principal = { type: "user", id: "alice" } as const;
@@ -576,4 +577,4 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 
 **Private keys** (GitHub App, Snowflake, Google service account): read with Node's `createPrivateKey` and no passphrase, so the PEM must be unencrypted. An encrypted key (`BEGIN ENCRYPTED PRIVATE KEY`, which Snowflake's key-pair guide can produce) is a `config_error`: at startup for Snowflake and Google, and on first use for a GitHub App (`github.linkInstallation()` throws it, `token()` refuses `unavailable`). Decrypt it first, for example `openssl pkey -in rsa_key.p8 -out rsa_key.pem`. All three may carry literal `\n` in place of line breaks, as when pasted into an env var. Not checked against a key downloaded from GitHub, Snowflake or Google.
 
-**Postgres setup**: CI runs Postgres 16 in Docker. `migrate` is run there as a superuser and, in the postgres tests, as a non-superuser role with `CREATE` on the database or a schema made for it. Not checked: step 3 on a managed host (RDS, Neon, Supabase) with the admin user it gives you, or a hosted pooler. The postgres and server tests were run once by hand through a local PgBouncer 1.22 in transaction mode, and passed, before connector writes became transactions; CI doesn't run that.
+**Postgres setup**: CI runs Postgres 16 in Docker. `migrate` is run there as a superuser and, in the postgres tests, as a non-superuser role with `CREATE` on the database or a schema made for it. Not checked: step 3 on a managed host (RDS, Neon, Supabase) with the admin user it gives you, or a hosted pooler. CI also runs the postgres and server tests through PgBouncer in transaction mode.

@@ -1,0 +1,6 @@
+{
+  // As an adopter compiles it: against the built package, with exactOptionalPropertyTypes on, since env vars may be unset.
+  "extends": "../../packages/eve/tsconfig.test.json",
+  "compilerOptions": { "exactOptionalPropertyTypes": true },
+  "include": ["agent"]
+}

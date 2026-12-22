@@ -68,10 +68,10 @@ describe("client", () => {
       ...search,
       repositories: ["octo/repo"],
       permissions: { issues: "read" },
+      // @ts-expect-error Library-only: the service doesn't read it, so the type refuses it.
       toolFilterEnforced: true,
     });
     expect(sent).toMatchObject({ repositories: ["octo/repo"], permissions: { issues: "read" } });
-    // Library-only: the client never sends it.
     expect(sent).not.toHaveProperty("toolFilterEnforced");
     expect(result.baseUrl).toBe("https://api.hubapi.com");
     expect(result.metadata).toEqual({ portalId: 1234567 });

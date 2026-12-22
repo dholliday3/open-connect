@@ -25,8 +25,7 @@
     "open-connect-server": "./dist/main.js"
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "publishConfig": {
     "access": "public"

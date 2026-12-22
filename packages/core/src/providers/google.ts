@@ -111,14 +111,5 @@ export function googleClaims(
   };
 }
 
-/** The Google account (`sub`) a code exchange signed in, from the response's ID token. */
-export function googleAccount(
-  body: Record<string, unknown>,
-  clientId: string | undefined,
-  nowMs: number,
-): string | undefined {
-  return googleClaims(body, clientId, nowMs)?.sub;
-}
-
 /** developers.google.com/identity/protocols/oauth2/service-account: `exp` "has a maximum of 1 hour after the issued time". */
 export const GOOGLE_ASSERTION_MAX_S = 3600;

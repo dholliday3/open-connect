@@ -16,6 +16,8 @@ import { main } from "../src/cli.js";
 import { MIGRATIONS, migrate, postgresStorage } from "../src/index.js";
 
 const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
+// When url is a pooler: Postgres itself, for roles the pooler doesn't know and backends to terminate.
+const directUrl = process.env.OPEN_CONNECT_TEST_DIRECT_URL ?? url;
 const alice: Principal = { type: "user", id: "alice" };
 const bob: Principal = { type: "user", id: "bob" };
 const key = () => randomBytes(32).toString("base64");
@@ -273,7 +275,7 @@ describe.skipIf(!url)("postgres", () => {
       await admin.query(`GRANT CONNECT ON DATABASE "${db}" TO ${role}`);
       await admin.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
       await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role}`);
-      const as = new URL(url!);
+      const as = new URL(directUrl!);
       as.username = role;
       as.password = password;
       const reader = new pg.Client({ connectionString: as.toString() });
@@ -968,7 +970,7 @@ describe.skipIf(!url)("postgres", () => {
     schemas.push(schema);
     // Needs the built package, as pnpm type-check leaves it.
     const script = fileURLToPath(new URL("./dropped-connection.mjs", import.meta.url));
-    const { stdout } = await promisify(execFile)(process.execPath, [script, url!, schema]);
+    const { stdout } = await promisify(execFile)(process.execPath, [script, directUrl!, schema]);
     expect(stdout.trim().split("\n")).toEqual([
       "migrate failed, then worked",
       "connector write failed, then worked",
