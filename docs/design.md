@@ -361,7 +361,7 @@ snowflake: {
 
 ```ts
 const connect = openConnect({
-  storage: postgres(pool, { schema: "open_connect" }),
+  storage: postgresStorage(pool, { schema: "open_connect" }),
   encryptionKeys: { current: "k2", keys: { k1: oldKey, k2: newKey } },
   baseUrl: "https://app.example.com/connect",
   connections: {
@@ -483,9 +483,10 @@ A malformed request is `400 { error: "bad_request", message }`. Anything unexpec
 | `connection`, `tool`, `scopes` | the longest configured name; every scope any connection or tool asks for | the config |
 | A connector's `connection` and `tool`, its `scopes` | 63 characters; scopes that join to 8000 characters, as one-character scopes | `CONNECTOR_SLUG`; `CONNECTOR_LIMITS.scopesJoined`, RFC 9110's 8000 octets, since scopes travel in the authorize URL |
 | `remoteTool` | 128 characters, 6 bytes each once JSON escapes a control character | the MCP spec's tool name limit; the service doesn't check it, so it counts the worst case |
+| `request` | a URL of 8000 octets; its `form` has no bound of its own and fits in what the other fields leave | RFC 9110 §4.1, as for `returnTo` |
 | `rejectedToken` | 16 KiB | Node's `http.maxHeaderSize` default: the token went to the provider in a request header, so it is printable and fits there |
 
-- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url`, `/v1/tools/list` and `/v1/connectors/available` at its largest at once, with the larger of the configured scopes and a connector's. With `open-connect.example.json` that is 144,058 bytes, almost all of it the probe's `url` (8000 characters at 6 bytes each), `repositories`, `rejectedToken`, a connector's scopes and `returnTo`.
+- `/v1/*`: the byte length of compact JSON (what the client sends) holding every field of `/v1/token`, `/v1/connect-url`, `/v1/tools/list` and `/v1/connectors/available` at its largest at once, with the larger of the configured scopes and a connector's. With `open-connect.example.json` that is 152,108 bytes, almost all of it the probe's `url` (8000 characters at 6 bytes each), `repositories`, `rejectedToken`, a connector's scopes and `returnTo`.
 - `PUT /v1/connectors/:slug`: the largest connector `CONNECTOR_LIMITS` allows, with its actor and a revision, 943,996 bytes ([self-serve.md](self-serve.md#service-api)).
 - `/connect/*`: the larger of the Continue form (`session=` and 43 characters, 51 bytes) and the largest credentials form (`form=` and 43 characters, then `&field.<name>=` and 3 × 16 KiB per field the catalog lists) of any provider in the catalog, since an admin can add a connector for one at runtime, or of any connection in the config. Our pages post URL-encoded forms. With Nango's catalog on that is 245,897 bytes (five fields); with it off, 147,547 (three).
 

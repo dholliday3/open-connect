@@ -14,6 +14,7 @@ export const FLOW_TOKEN_CHARS = Buffer.alloc(32).toString("base64url").length;
 export const PRINCIPAL_ID_MAX = 255;
 /** RFC 9110 §4.1: senders and recipients should support URIs of at least 8000 octets. */
 export const RETURN_TO_MAX = 8000;
+export const REQUEST_URL_MAX = RETURN_TO_MAX;
 /** GitHub's REST docs for creating an installation access token: "Up to 500 repositories can be listed in this manner." */
 export const GITHUB_REPOSITORIES_MAX = 500;
 /**
@@ -78,6 +79,8 @@ export function jsonBodyLimit(
     // A token the provider turned down: it went out in a request header, so printable and within Node's limit.
     rejectedToken: "x".repeat(CREDENTIAL_VALUE_MAX),
     returnTo: "x".repeat(RETURN_TO_MAX),
+    // The call an OAuth 1.0a signature is asked for. Its form has no bound of its own: it fits in what the rest leaves.
+    request: { method: "OPTIONS", url: "x".repeat(REQUEST_URL_MAX), form: {} },
     scopes:
       Buffer.byteLength(JSON.stringify(staticScopes)) > Buffer.byteLength(JSON.stringify(connectorScopes))
         ? staticScopes
