@@ -381,6 +381,9 @@ describe("shared credentials (bot and app tokens)", () => {
         (await refusal(s.connect.token({ connection: "service", principal: bob, tool: "service.read" })))
           .code,
       ).toBe("not_granted");
+      // Expired: still listed and connected, since the next token() mints another.
+      s.clock.now = first.expiresAt! + 1;
+      expect(await s.connect.listTools(alice)).toContain("service.read");
       // Nothing for a person to connect: no link from connectUrl, none in a refusal.
       await expect(s.connect.connectUrl({ connection: "service", principal: alice })).rejects.toMatchObject({
         code: "bad_request",
@@ -388,6 +391,101 @@ describe("shared credentials (bot and app tokens)", () => {
     } finally {
       await cc.close();
     }
+  });
+});
+
+describe("client credentials when the tools change", () => {
+  const service = (cc: FakeProvider, scopes: string[], shared: { storage: Storage; keys: string }) =>
+    setup(
+      {},
+      {
+        storage: shared.storage,
+        encryptionKeys: { current: "k1", keys: { k1: shared.keys } },
+        connections: {
+          service: {
+            provider: "linear",
+            clientId: CLIENT_ID,
+            clientSecret: CLIENT_SECRET,
+            overrides: { ...fakeOverrides(cc), auth_mode: "OAUTH2_CC" },
+          },
+        },
+        tools: { "service.use": { connection: "service", scopes, token: "app", capability: "svc" } },
+        grants: { svc: ["user:alice"] },
+      },
+    );
+  const use: TokenRequest = { connection: "service", principal: alice, tool: "service.use" };
+
+  it("mints a token with a scope a tool gained, and asks once for one the provider doesn't grant", async () => {
+    const cc = await startFakeProvider();
+    try {
+      const shared = { storage: memoryStorage(), keys: key() };
+      const before = await service(cc, ["read"], shared);
+      const first = await before.connect.token(use);
+      await fake!.close();
+      const after = await service(cc, ["read", "write"], shared);
+      expect(await after.connect.listTools(alice)).toEqual(["service.use"]);
+      expect((await after.connect.token(use)).token).not.toBe(first.token);
+      expect(cc.calls.client_credentials).toBe(2);
+
+      cc.quirks.grantOnly = ["read", "write"];
+      await fake!.close();
+      const denied = await service(cc, ["read", "write", "admin"], shared);
+      for (let i = 0; i < 2; i++) {
+        const refused = await refusal(denied.connect.token(use));
+        expect(refused).toMatchObject({ code: "missing_scope", missingScopes: ["admin"] });
+        // There is no connect flow to send an admin to.
+        expect(refused.message).not.toContain("connect the shared connection");
+      }
+      expect(cc.calls.client_credentials).toBe(3);
+      expect(await denied.connect.listTools(alice)).toEqual([]);
+
+      // An admin allows it at the provider: the token's next renewal finds out, though this is the only tool.
+      delete cc.quirks.grantOnly;
+      denied.clock.now += 3_600_000;
+      expect(await denied.connect.listTools(alice)).toEqual(["service.use"]);
+      expect((await denied.connect.token(use)).token).toBeTruthy();
+    } finally {
+      await cc.close();
+    }
+  });
+});
+
+describe("a connection in code that changes provider", () => {
+  it("never uses, refreshes or revokes a credential the earlier provider issued", async () => {
+    const shared = { storage: memoryStorage(), encryptionKeys: { current: "k1", keys: { k1: key() } } };
+    const before = await setup({}, shared);
+    await before.consent(alice);
+    await fake!.close();
+    const after = await setup(
+      {},
+      {
+        ...shared,
+        connections: {
+          linear: {
+            provider: "notion",
+            clientId: CLIENT_ID,
+            clientSecret: CLIENT_SECRET,
+            get overrides() {
+              return fakeOverrides(fake!);
+            },
+          },
+        },
+      },
+    );
+    const refused = await refusal(after.connect.token(search(alice)));
+    expect(refused.code).toBe("reconsent_required");
+    expect(refused.connectUrl).toBeDefined();
+    after.clock.now += 3_600_000;
+    expect((await refusal(after.connect.token(search(alice)))).code).toBe("reconsent_required");
+    expect(await after.connect.listTools(alice)).toEqual([]);
+    expect(fake!.calls.refresh_token).toBe(0);
+    // Kept, so naming the first provider again brings it back.
+    expect((await after.storage.getCredential("linear", alice))?.status).toBe("active");
+    expect(await after.connect.connections.revoke("linear", alice)).toEqual({
+      deleted: true,
+      revokedAtProvider: false,
+    });
+    expect(fake!.calls.revoke).toBe(0);
   });
 });
 
@@ -501,6 +599,37 @@ describe("races and edge cases", () => {
     expect(seen).toHaveLength(1);
     const audit = await s.connect.audit.list({ limit: 1 });
     expect(audit[0]).toMatchObject({ decision: "refused", code: "unavailable" });
+  });
+
+  it("leaves out of listTools only the tool whose row or configuration can't be read, and reports it", async () => {
+    const errors: Error[] = [];
+    const s = await setup(
+      {},
+      {
+        connections: { broken: { provider: "metabase" }, open: { provider: "growthbook" } },
+        tools: {
+          "broken.use": { connection: "broken", token: "user", capability: "linear:read" },
+          "open.use": { connection: "open", token: "user", capability: "linear:read" },
+        },
+        onError: (error) => errors.push(error),
+      },
+    );
+    await s.consent(alice);
+    await s.connect.engine.saveCredentials({
+      connection: "open",
+      principal: alice,
+      credentials: { apiKey: "secret_abc" },
+    });
+    // An expired credential sealed with a key that was dropped.
+    const row = (await s.storage.getCredential("linear", alice))!;
+    await s.storage.saveCredential({ ...row, secret: { ...row.secret, keyId: "gone" }, expiresAt: 1 });
+    expect(await s.connect.listTools(alice)).toEqual(["open.use"]);
+    expect(errors.map((error) => error.message).join("\n")).toMatch(/hostname[\s\S]*"gone"/);
+
+    s.storage.getCredential = async () => {
+      throw new Error("storage is down");
+    };
+    expect((await refusal(s.connect.listTools(alice))).code).toBe("unavailable");
   });
 
   it("refuses requests whose tool or connection isn't a string", async () => {

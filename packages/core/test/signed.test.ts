@@ -61,6 +61,7 @@ function options(
 async function googleSetup(
   impersonate: ConnectionDefinition["impersonate"] = (principal) =>
     principal.id === "alice" ? "alice@acme.com" : null,
+  extra: Partial<OpenConnectOptions> = {},
 ) {
   fake = await startFakeProvider({ google: true });
   const pair = rsaPair();
@@ -110,6 +111,7 @@ async function googleSetup(
           "google:read": ["user:alice", "user:bob", "app:app"],
           "google:admin": ["user:alice", "app:app"],
         },
+        ...extra,
       },
     ),
   );
@@ -117,6 +119,27 @@ async function googleSetup(
 }
 
 describe("Google service account with domain-wide delegation", () => {
+  it("uses the token in hand while Google can't be reached, asking once a minute, until it expires", async () => {
+    let calls = 0;
+    let down = false;
+    const clock = { now: Date.now() };
+    const { connect } = await googleSetup(undefined, {
+      now: () => new Date(clock.now),
+      fetch: async (input, init) => {
+        calls++;
+        return down ? new Response("", { status: 503 }) : fetch(input, init);
+      },
+    });
+    const read = () => connect.token({ connection: "workspace", principal: alice, tool: "calendar.read" });
+    const first = await read();
+    clock.now += 40 * 60_000;
+    down = true;
+    expect([(await read()).token, (await read()).token]).toEqual([first.token, first.token]);
+    expect(calls).toBe(2);
+    clock.now = first.expiresAt! + 1;
+    await expect(read()).rejects.toMatchObject({ code: "provider_error", providerStatus: 503 });
+  });
+
   it("refuses a user the app has no Workspace email for, before calling Google", async () => {
     const { connect } = await googleSetup();
     const refused = (await connect

@@ -22,6 +22,7 @@ import {
   BlockedUrl,
   checkedFetch,
   DEV_ALLOWANCE,
+  GuardedFetchError,
   type HostAllowance,
   hostOf,
   isLoopbackHost,
@@ -208,15 +209,17 @@ export function createMcp(deps: {
     const guardedFetch = devMode(provider) ? devFetch : strictFetch;
     let status = 0;
     const fetchFn: typeof fetch = async (input, init) => {
+      status = 0;
       try {
         // The SDK asks for manual redirects so it can follow them; the guarded fetch follows them instead.
         const response = await guardedFetch(input, { ...init, redirect: "follow" });
         status = response.status;
         return response;
       } catch (error) {
-        if (!(error instanceof BlockedUrl)) throw error;
-        throw new Refusal(
-          "provider_error",
+        // Not a TypeError: the SDK takes one for a CORS refusal and goes on as if nothing were published.
+        if (!(error instanceof BlockedUrl)) throw new ProviderCallError(0, undefined);
+        throw new BlockedUrl(
+          error.reason,
           error.reason.startsWith("redirected")
             ? `${provider.display_name} ${error.reason}.`
             : `${provider.display_name} sent open-connect to an address it won't call: one that ${error.reason}.`,
@@ -226,10 +229,11 @@ export function createMcp(deps: {
     try {
       return await fn(fetchFn);
     } catch (error) {
-      if (isRefusal(error)) throw error;
+      if (isRefusal(error) || error instanceof ProviderCallError) throw error;
       const code = (error as { errorCode?: unknown } | null)?.errorCode;
       throw new ProviderCallError(
-        status,
+        // An answer cut off before its end, or by the timeout, is no answer.
+        error instanceof GuardedFetchError || (error as Error | null)?.name === "TimeoutError" ? 0 : status,
         typeof code === "string" && ERROR_CODE.test(code) ? code : undefined,
       );
     }

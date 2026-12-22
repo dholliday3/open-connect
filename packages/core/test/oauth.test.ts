@@ -1,7 +1,10 @@
 import type { Quirks } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
-import { alice, bob, type Harness, harness } from "./helpers.js";
+import { createGuardedFetch } from "../src/net.js";
+import { memoryStorage } from "../src/storage.js";
+import { alice, bob, type Harness, harness, key } from "./helpers.js";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -56,6 +59,79 @@ describe("OAUTH2 against the fake provider", () => {
   });
 });
 
+describe("catalog fields that change how the sign-in runs", () => {
+  const refusals: [string, string, Record<string, string> | undefined, RegExp][] = [
+    ["okta-cc", "client JWT", { subdomain: "acme" }, /token_request_auth_method private_key_jwt/],
+    ["zoominfo", "custom client auth", undefined, /token_request_auth_method custom/],
+    ["adp", "client certificate", undefined, /require_client_certificate/],
+    ["microsoft-admin", "tenant for a code", { tenantId: "t" }, /authorization_code_param_in_callback/],
+    ["shopline-oauth", "renamed state", { handle: "acme" }, /authorization_url_replacements/],
+  ];
+  it.each(refusals)("refuses %s at startup: %s", (provider, _why, connectionConfig, message) => {
+    const start = () =>
+      createEngine({
+        storage: memoryStorage(),
+        encryptionKeys: { current: "k1", keys: { k1: key() } },
+        baseUrl: "https://app.example.com/connect",
+        connections: {
+          x: {
+            provider,
+            clientId: "id",
+            clientSecret: "s",
+            ...(connectionConfig ? { connectionConfig } : {}),
+          },
+        },
+      });
+    expect(start).toThrow(message);
+  });
+
+  it("sends people to Apollo's and Conta Azul's sign-in route, and joins Pennylane's scopes unescaped", async () => {
+    const client = { clientId: "id", clientSecret: "s", scopes: ["a", "b"] };
+    h = await harness(
+      {},
+      {
+        connections: {
+          apollo: { provider: "apollo-oauth", ...client },
+          azul: { provider: "conta-azul", ...client },
+          pennylane: { provider: "pennylane", ...client },
+        },
+      },
+    );
+    const authorize = async (connection: string) => {
+      const link = await h!.engine.connectUrl({ connection, principal: alice });
+      const begun = await h!.engine.beginConnect(new URL(link).searchParams.get("session")!);
+      return begun.kind === "redirect" ? begun.url : "";
+    };
+    expect(await authorize("apollo")).toMatch(
+      /^https:\/\/app\.apollo\.io\/#\/oauth\/authorize\?.*client_id=id/,
+    );
+    expect(await authorize("azul")).toMatch(/^https:\/\/login\.contaazul\.com\/#\/oauth\/authorize\?/);
+    expect(await authorize("pennylane")).toMatch(/[?&]scope=a\+b(&|$)/);
+  });
+
+  it("reads the code from the callback parameter the catalog names", async () => {
+    h = await harness();
+    const definition = h.engine.definition("linear");
+    const engine = createEngine({
+      ...h.engine.options,
+      connections: {
+        linear: {
+          ...definition,
+          overrides: { ...definition.overrides, authorization_code_param_in_callback: "spapi_oauth_code" },
+        },
+      },
+    });
+    const link = await engine.connectUrl({ connection: "linear", principal: alice });
+    const begun = await engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const { searchParams } = new URL(await h.fake.approve(begun.url));
+    searchParams.set("spapi_oauth_code", searchParams.get("code")!);
+    searchParams.delete("code");
+    await engine.finishConnect(searchParams, begun.browserNonce);
+    expect(await caller((await engine.access("linear", alice)).token)).toBe(200);
+  });
+});
+
 describe("refresh failures", () => {
   it("marks the credential revoked when the provider rejects the refresh", async () => {
     h = await harness({ rejectRefresh: true });
@@ -84,6 +160,60 @@ describe("refresh failures", () => {
     expect(refused.code).toBe("provider_error");
     expect(refused.providerStatus).toBe(503);
     expect((await h.storage.getCredential("linear", alice))?.status).toBe("active");
+  });
+
+  it("uses the token in hand through an outage, asks again a minute later, and refuses once it's turned down", async () => {
+    h = await harness({ failRefresh: true });
+    await h.connect();
+    const { token } = await h.engine.access("linear", alice);
+    // Past half its life, so a refresh is due, with 29 minutes left.
+    h.clock.now += 31 * 60_000;
+    const refreshes = () => h!.fake.calls.refresh_token;
+    const [one, two] = await Promise.all([
+      h.engine.access("linear", alice),
+      h.engine.access("linear", alice),
+    ]);
+    expect([one.token, two.token]).toEqual([token, token]);
+    expect(refreshes()).toBe(1);
+    expect((await h.storage.listAudit()).filter((e) => e.action === "refresh")).toMatchObject([
+      { decision: "refused", code: "provider_error" },
+    ]);
+
+    const refused = await h.engine.access("linear", alice, undefined, { rejected: token }).catch((e) => e);
+    expect((refused as Refusal).code).toBe("provider_error");
+    expect(refreshes()).toBe(2);
+
+    h.clock.now += 60_000;
+    h.fake.quirks.failRefresh = false;
+    expect((await h.engine.access("linear", alice)).token).not.toBe(token);
+  });
+
+  const outages: [string, typeof fetch][] = [
+    [
+      "the provider's name doesn't resolve",
+      (_input, init) => createGuardedFetch()("https://auth.nowhere.invalid/token", init),
+    ],
+    [
+      "its answer is cut off",
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"access_token":'));
+              controller.error(new Error("reset"));
+            },
+          }),
+        ),
+    ],
+  ];
+  it.each(outages)("uses the token in hand while %s", async (_why, outage) => {
+    let down = false;
+    h = await harness({}, { fetch: (input, init) => (down ? outage(input, init) : fetch(input, init)) });
+    await h.connect();
+    const { token } = await h.engine.access("linear", alice);
+    h.clock.now += 31 * 60_000;
+    down = true;
+    expect((await h.engine.access("linear", alice)).token).toBe(token);
   });
 });
 

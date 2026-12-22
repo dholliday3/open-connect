@@ -100,18 +100,20 @@ export function adminBodyLimit(): number {
 /**
  * The largest legitimate /connect body, in bytes: the Continue form (`session`) or the credentials
  * form (`form` and one `field.<name>` per credential field), URL-encoded as our pages post them.
- * A percent-encoded byte takes 3.
+ * A percent-encoded byte takes 3. A self-serve connector can name any provider in the catalog, so the
+ * largest form there bounds it; a connection in the config can have more fields through its overrides.
  */
-export function formBodyLimit(config: Pick<ServiceConfig, "connections">, connect: OpenConnect): number {
-  const start = "session=".length + FLOW_TOKEN_CHARS;
-  let form = 0;
-  for (const name of Object.keys(config.connections)) {
-    if (!FORM_MODES.has(connect.engine.providerFor(name).auth_mode)) continue;
+export function formBodyLimit(config: Pick<ServiceConfig, "connections">, { engine }: OpenConnect): number {
+  let limit = "session=".length + FLOW_TOKEN_CHARS;
+  const count = (fields: { name: string }[]) => {
     let size = "form=".length + FLOW_TOKEN_CHARS;
-    for (const field of connect.engine.formFieldsFor(name)) {
+    for (const field of fields)
       size += `&${encodeURIComponent(`field.${field.name}`)}=`.length + 3 * CREDENTIAL_VALUE_MAX;
-    }
-    form = Math.max(form, size);
+    limit = Math.max(limit, size);
+  };
+  for (const name of engine.providerNames()) count(engine.providerFormFields(name));
+  for (const name of Object.keys(config.connections)) {
+    if (FORM_MODES.has(engine.providerFor(name).auth_mode)) count(engine.formFieldsFor(name));
   }
-  return Math.max(start, form);
+  return limit;
 }

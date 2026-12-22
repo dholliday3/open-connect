@@ -441,6 +441,22 @@ describe("GitHub App token cache", () => {
     expect((await refusal(ask(s, { rejectedToken: renewed.token }))).code).toBe("reconsent_required");
   });
 
+  it("uses the token in hand while GitHub can't be reached, but not one the caller reports turned down", async () => {
+    let down = false;
+    const s = await linked({
+      fetch: (input, init) => (down ? Promise.reject(new TypeError("fetch failed")) : fetch(input, init)),
+    });
+    const first = await ask(s);
+    s.clock.now += 40 * 60_000;
+    down = true;
+    expect((await ask(s)).token).toBe(first.token);
+    expect((await ask(s)).token).toBe(first.token);
+    expect((await refusal(ask(s, { rejectedToken: first.token }))).code).toBe("provider_error");
+    expect((await refusal(ask(s))).code).toBe("provider_error");
+    down = false;
+    expect((await ask(s)).token).not.toBe(first.token);
+  });
+
   it("reuses a token for the same installation, permissions and repositories until half its hour is gone", async () => {
     const s = await linked();
     const [a, b] = await Promise.all([ask(s), ask(s)]);

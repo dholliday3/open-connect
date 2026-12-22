@@ -290,11 +290,14 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       const missing = missingScopes(tool, row);
       if (missing.length === 0) return;
       const shared = row.principal.type === "app";
+      const hint = !shared
+        ? "Connect it again to grant them."
+        : engine.hasConnectFlow(request.connection)
+          ? "Ask an admin to connect the shared connection again."
+          : "Ask an admin to allow them for the connection's client at the provider.";
       throw new Refusal(
         "missing_scope",
-        `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${
-          shared ? "Ask an admin to connect the shared connection again." : "Connect it again to grant them."
-        }`,
+        `The connection lacks ${missing.join(", ")}, which "${request.tool}" needs. ${hint}`,
         {
           missingScopes: missing,
           // No link for the shared credential: see refusalLink in engine.ts.
@@ -363,8 +366,9 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
    */
   function deadEnd(row: CredentialRow): boolean {
     if (row.expiresAt === null || row.expiresAt > engine.now()) return false;
-    // A token made from stored fields is made again at use.
-    if (CREDENTIAL_MODES.has(engine.providerFor(row.connection).auth_mode)) return false;
+    // A token made from stored fields, or from the connection's client credentials, is made again at use.
+    const mode = engine.providerFor(row.connection).auth_mode;
+    if (mode === "OAUTH2_CC" || CREDENTIAL_MODES.has(mode)) return false;
     return !engine.openSecret(row).refreshToken;
   }
 
@@ -388,47 +392,13 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const names: string[] = [];
     for (const [name, tool] of Object.entries(engine.tools()).sort(([a], [b]) => a.localeCompare(b))) {
       if (!granted(tool, keys)) continue;
-      // Signed providers have nothing stored: usable when the principal maps to whoever the token acts as.
-      if (engine.isSigned(tool.connection)) {
-        let usable = false;
-        try {
-          usable = await engine.signedUsable(tool.connection, owner(tool, principal), tool.token);
-        } catch (error) {
-          // An impersonate function that throws leaves this tool out; the error goes to onError only.
-          if (error instanceof Error) report(error);
-        }
-        if (usable) names.push(name);
-        continue;
+      try {
+        if ((await credentialState(name, principal)).status === "connected") names.push(name);
+      } catch (error) {
+        // A connection whose configuration can't be used takes only its own tools off the list.
+        if (!(error instanceof OpenConnectError)) throw error;
+        report(error);
       }
-      const provider = engine.providerFor(tool.connection);
-      if (provider.auth_mode === "NONE") {
-        names.push(name);
-        continue;
-      }
-      if (isGitHubApp(provider)) {
-        const row = await engine.storage.getCredential(tool.connection, owner(tool, principal));
-        if (
-          row?.status === "active" &&
-          engine.rowBelongs(tool.connection, row) &&
-          github.missingPermissions(tool, row).length === 0
-        )
-          names.push(name);
-        continue;
-      }
-      const credentialOwner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : owner(tool, principal);
-      const row = await engine.storage.getCredential(tool.connection, credentialOwner);
-      // Client credentials mint a token on demand, with the consent scopes that cover every tool.
-      if (provider.auth_mode === "OAUTH2_CC" && (!row || !engine.rowBelongs(tool.connection, row))) {
-        names.push(name);
-        continue;
-      }
-      if (
-        row?.status === "active" &&
-        engine.rowBelongs(tool.connection, row) &&
-        missingScopes(tool, row).length === 0 &&
-        !deadEnd(row)
-      )
-        names.push(name);
     }
     return names;
   }
@@ -458,27 +428,40 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
       try {
         usable = await engine.signedUsable(tool.connection, owner(tool, principal), tool.token);
       } catch (error) {
+        // An impersonate function that throws means not connected; the error goes to onError only.
         if (error instanceof Error) report(error);
       }
       return { status: usable ? "connected" : "not_connected" };
     }
     const provider = engine.providerFor(tool.connection);
     if (provider.auth_mode === "NONE") return { status: "connected" };
-    // Client credentials: the app's row, minted on first use, so none yet still counts as connected.
+    // Client credentials: the app's row, minted on demand with the scopes that cover every tool, so
+    // none yet still counts as connected.
     const clientCredentials = provider.auth_mode === "OAUTH2_CC";
     const row = await engine.storage.getCredential(
       tool.connection,
       clientCredentials ? APP_PRINCIPAL : owner(tool, principal),
     );
-    // A row made for another connector id is deleted on use, so it counts as none.
-    if (!row || !engine.rowBelongs(tool.connection, row)) {
+    const stale = row !== null && engine.madeForAnother(provider, row) !== undefined;
+    // A row made for another connector id is deleted on use, so it counts as none. Client credentials
+    // replace one made for another provider.
+    if (!row || !engine.rowBelongs(tool.connection, row) || (stale && clientCredentials)) {
       return { status: clientCredentials ? "connected" : "not_connected" };
     }
-    const usable =
-      row.status === "active" &&
-      (isGitHubApp(provider)
-        ? github.missingPermissions(tool, row).length === 0
-        : missingScopes(tool, row).length === 0 && !deadEnd(row));
+    let usable = false;
+    try {
+      usable =
+        row.status === "active" &&
+        !stale &&
+        (isGitHubApp(provider)
+          ? github.missingPermissions(tool, row).length === 0
+          : (engine.asksForMore(tool.connection, row) || missingScopes(tool, row).length === 0) &&
+            !deadEnd(row));
+    } catch (error) {
+      // A row that can't be opened (its key was dropped): connecting again replaces it.
+      if (!(error instanceof OpenConnectError)) throw error;
+      report(error);
+    }
     return { status: usable ? "connected" : "reconsent_required", row };
   }
 

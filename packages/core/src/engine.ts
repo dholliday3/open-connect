@@ -69,6 +69,7 @@ import {
   unsafeUrl,
 } from "./net.js";
 import { type OAuth1Keys, oauth1Header, oauth1Method, oauth1TokenCall } from "./oauth1.js";
+import { isPassing, REFRESH_RETRY_MS, TRANSIENT_ERRORS } from "./outage.js";
 import {
   type ClientSecrets,
   type ParsedTokens,
@@ -157,9 +158,8 @@ export const REJECTED_MIN_AGE_MS = 60_000;
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
-// Error codes that say a refused request may work later: RFC 6749 §4.1.2.1 (server_error,
-// temporarily_unavailable) and RFC 8628 §3.5 (slow_down).
-const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "slow_down"]);
+/** OAUTH2_CC: the metadata key that holds the scopes the stored token was asked with. */
+const ASKED_SCOPES_KEY = "askedScopes";
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
@@ -381,9 +381,28 @@ function connectRuleProblem(
   return undefined;
 }
 
+/** Why an OAuth 2.0 entry's sign-in or token request can't run as declared, or undefined. */
+function oauth2Problem(spec: ProviderSpec): string | undefined {
+  const method = spec.token_request_auth_method;
+  if (method === "custom" || method === "private_key_jwt") {
+    return `its token_request_auth_method ${method} isn't supported: open-connect authenticates an OAuth client with its secret, or not at all.`;
+  }
+  if (spec.require_client_certificate === true) {
+    return "it sets require_client_certificate, and open-connect makes no mutual TLS calls.";
+  }
+  if (spec.authorization_code_param_in_callback === "tenant") {
+    return "its authorization_code_param_in_callback is a tenant id, not a code open-connect could exchange for a token.";
+  }
+  if (Object.hasOwn(spec.authorization_url_replacements ?? {}, "state=")) {
+    return "its authorization_url_replacements rename state, so the callback couldn't be matched to the sign-in that started it.";
+  }
+  return undefined;
+}
+
 /**
  * Why open-connect can't run this entry's auth as declared, or undefined: the credentialed modes'
- * shapes (credentialed.ts) and OAuth 1.0a's signature method. Signed providers run their own code.
+ * shapes (credentialed.ts), OAuth 2.0's variations and OAuth 1.0a's signature method. Signed
+ * providers run their own code.
  */
 function authShapeProblem(
   spec: ProviderSpec,
@@ -392,6 +411,7 @@ function authShapeProblem(
 ): string | undefined {
   if (isSignedProvider(provider)) return undefined;
   if (CREDENTIAL_MODES.has(spec.auth_mode)) return credentialedProblem(spec, config);
+  if (spec.auth_mode === "OAUTH2" || spec.auth_mode === "OAUTH2_CC") return oauth2Problem(spec);
   if (spec.auth_mode === "OAUTH1") {
     try {
       oauth1Method(provider, spec.signature_method);
@@ -1284,8 +1304,12 @@ export function createEngine(options: OpenConnectOptions) {
       redirect_uri: callbackUrl,
       state,
     });
-    if (scopes.length > 0)
-      params.set(slackScopeParam(provider, principal), scopes.join(provider.scope_separator ?? " "));
+    if (scopes.length > 0) {
+      // An unescaped `+` between scopes is a form-encoded space, which is how URLSearchParams writes one.
+      const raw = provider.authorization_url_skip_encode?.includes("scopes");
+      const separator = raw && provider.scope_separator === "+" ? " " : (provider.scope_separator ?? " ");
+      params.set(slackScopeParam(provider, principal), scopes.join(separator));
+    }
     if (challenge) {
       params.set("code_challenge", challenge);
       params.set("code_challenge_method", "S256");
@@ -1304,11 +1328,13 @@ export function createEngine(options: OpenConnectOptions) {
       if (from.endsWith("=")) query = query.replace(new RegExp(`(^|&)${from}`), `$1${to}`);
     }
     const url = new URL(provider.authorization_url);
-    return `${url.origin}${url.pathname}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
+    const fragment = provider.authorization_url_fragment;
+    const route = fragment ? `#/${fragment.replace(/^\//, "")}` : "";
+    return `${url.origin}${url.pathname}${route}?${url.search ? `${url.search.slice(1)}&` : ""}${query}`;
   }
 
   /** The credential fields a person fills in, from the catalog's credentials schema. */
-  function credentialSchema(provider: ResolvedProvider): [string, FieldSchema][] {
+  function credentialSchema(provider: ProviderSpec): [string, FieldSchema][] {
     if (CREDENTIAL_MODES.has(provider.auth_mode) || provider.auth_mode === "TBA") {
       return Object.entries(enteredFields(provider));
     }
@@ -1319,7 +1345,7 @@ export function createEngine(options: OpenConnectOptions) {
     return Object.entries(provider.credentials ?? fallback);
   }
 
-  function formFields(provider: ResolvedProvider): FormField[] {
+  function formFields(provider: ProviderSpec): FormField[] {
     return credentialSchema(provider)
       .filter(([, schema]) => !schema.hidden)
       .map(([name, schema]) => ({
@@ -1444,7 +1470,9 @@ export function createEngine(options: OpenConnectOptions) {
       if (isGoogleOAuth(provider)) {
         const existing = await storage.getCredential(session.connection, session.principal);
         const account =
-          existing?.status === "active" && openSecret(existing).refreshToken
+          existing?.status === "active" &&
+          !madeForAnother(provider, existing) &&
+          openSecret(existing).refreshToken
             ? googleAccountOf(existing)
             : undefined;
         incremental = account !== undefined;
@@ -1790,6 +1818,7 @@ export function createEngine(options: OpenConnectOptions) {
         other !== undefined &&
         other.provider === def.provider &&
         other.clientId === def.clientId &&
+        row.provider === other.provider &&
         rowBelongs(row.connection, row)
       );
     });
@@ -2109,11 +2138,11 @@ export function createEngine(options: OpenConnectOptions) {
         });
         return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
       }
-      const code = query.get("code");
-      if (!code)
-        throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
       const def = definition(flow.connection);
       const provider = providerFor(flow.connection);
+      const code = query.get(provider.authorization_code_param_in_callback ?? "code");
+      if (!code)
+        throw new OpenConnectError("flow_error", "The callback has no code. Start the connect flow again.");
       const sealedVerifier = sealedValue(flow.data.verifier);
       const verifier = sealedVerifier ? keyring.open(sealedVerifier, `state\u0000${flow.id}`) : undefined;
       const flowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(flow.data) : undefined;
@@ -2169,7 +2198,12 @@ export function createEngine(options: OpenConnectOptions) {
           });
         }
         // The server no longer knows this client: drop the registration so the next connect registers again.
-        if (binding && error instanceof ProviderCallError && error.errorCode === DEAD_CLIENT_ERROR) {
+        if (
+          binding &&
+          !binding.preRegistered &&
+          error instanceof ProviderCallError &&
+          error.errorCode === DEAD_CLIENT_ERROR
+        ) {
           await storage.deleteRegistration(flow.connection, binding.issuer, binding.clientId);
         }
         if (error instanceof ProviderCallError) {
@@ -2843,23 +2877,28 @@ export function createEngine(options: OpenConnectOptions) {
     return { binding: current, clientSecret: def.clientSecret };
   }
 
-  /** An MCP credential is used only with the server URL it was made for; the config may since name another. */
-  async function checkMcpServer(
-    connection: string,
-    principal: Principal,
-    provider: ResolvedProvider,
-    row: CredentialRow,
-    links: boolean,
-  ): Promise<void> {
-    if (!MCP_MODES.has(provider.auth_mode)) return;
-    const binding = mcpBinding(row.metadata);
-    if (!binding || !mcpServerMatches(binding, provider)) {
-      throw await reconsentRefusal(
-        connection,
-        principal,
-        `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`,
-        links,
-      );
+  /**
+   * Why a credential isn't for the provider its connection names now, or undefined when it is. A
+   * connection in code can since name another provider, or another MCP server URL; the credential's
+   * tokens must never go there. The row is kept: naming the first one again brings it back. An MCP
+   * credential is bound to its server and issuer, so another catalog name for that server still fits.
+   */
+  function madeForAnother(provider: ResolvedProvider, row: CredentialRow): string | undefined {
+    const binding = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
+    if (binding && mcpServerMatches(binding, provider)) return undefined;
+    if (row.provider !== provider.name)
+      return `The credential stored for this connection was made for another provider than ${provider.display_name}, which it names now.`;
+    return MCP_MODES.has(provider.auth_mode)
+      ? `The ${provider.display_name} connection was made for another MCP server URL than the one configured now.`
+      : undefined;
+  }
+
+  /** Whether a stored row is for the provider its connection names now; false when that can't be resolved. */
+  function fits(row: CredentialRow): boolean {
+    try {
+      return madeForAnother(providerFor(row.connection), row) === undefined;
+    } catch {
+      return false;
     }
   }
 
@@ -2872,7 +2911,6 @@ export function createEngine(options: OpenConnectOptions) {
   ): Promise<CredentialRow> {
     if (CREDENTIAL_MODES.has(provider.auth_mode))
       return rederive(connection, principal, provider, row, links);
-    await checkMcpServer(connection, principal, provider, row, links);
     const def = definition(connection);
     const secret = openSecret(row);
     const rowMcp = MCP_MODES.has(provider.auth_mode) ? mcpBinding(row.metadata) : undefined;
@@ -2916,7 +2954,8 @@ export function createEngine(options: OpenConnectOptions) {
         throw error;
       }
       if (!(error instanceof ProviderCallError)) throw error;
-      const deadClient = binding !== undefined && error.errorCode === DEAD_CLIENT_ERROR;
+      const unknownClient = error.errorCode === DEAD_CLIENT_ERROR;
+      const deadClient = binding !== undefined && !binding.preRegistered && unknownClient;
       if (
         error.errorCode &&
         (REVOKED_REFRESH_ERRORS.has(error.errorCode) || deadClient) &&
@@ -2938,10 +2977,29 @@ export function createEngine(options: OpenConnectOptions) {
           links,
         );
       }
+      // A client registered ahead of time is the operator's to fix, and the grant is still good: the row stays.
+      if (binding?.preRegistered && unknownClient && binding.clientId !== def.clientId) {
+        await audit({
+          action: "refresh",
+          decision: "refused",
+          connection,
+          principal,
+          code: "reconsent_required",
+        });
+        throw await reconsentRefusal(
+          connection,
+          principal,
+          `The ${provider.display_name} connection was made with another OAuth client than the one configured now.`,
+          links,
+        );
+      }
       await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
+      const next = unknownClient
+        ? "Ask an admin to check the connection's clientId and clientSecret."
+        : "Try again.";
       throw new Refusal(
         "provider_error",
-        `${provider.display_name} failed to refresh the token. ${error.message} Try again.`,
+        `${provider.display_name} failed to refresh the token. ${error.message} ${next}`,
         {
           providerStatus: error.status,
           ...(error.errorCode ? { providerError: error.errorCode } : {}),
@@ -2985,6 +3043,53 @@ export function createEngine(options: OpenConnectOptions) {
     );
     await audit({ action: "refresh", decision: "allowed", connection, principal });
     return saved;
+  }
+
+  // When each credential's refresh last failed for a passing reason.
+  const failedRefreshes = new Map<string, number>();
+  const refreshKey = (row: CredentialRow) => `${row.connection}\u0000${principalKey(row.principal)}`;
+
+  /** The token is due for a refresh, and one hasn't just failed while it still works. */
+  function dueForRefresh(provider: ResolvedProvider, row: CredentialRow): boolean {
+    if (!needsRefresh(provider, row, now())) return false;
+    const failedAt = failedRefreshes.get(refreshKey(row)) ?? Number.NEGATIVE_INFINITY;
+    return row.expiresAt! <= now() || now() - failedAt >= REFRESH_RETRY_MS;
+  }
+
+  /** refresh(), but a passing failure leaves the token in hand in use while it is valid (design §4). */
+  async function renew(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+    links: boolean,
+    rejected: string | undefined,
+  ): Promise<CredentialRow> {
+    try {
+      const renewed = await refresh(connection, principal, provider, row, links);
+      failedRefreshes.delete(refreshKey(row));
+      return renewed;
+    } catch (error) {
+      const valid = row.expiresAt !== null && row.expiresAt > now();
+      if (!valid || turnedDown(provider, row, rejected) || !isPassing(error)) throw error;
+      for (const [key, at] of failedRefreshes)
+        if (now() - at >= REFRESH_RETRY_MS) failedRefreshes.delete(key);
+      failedRefreshes.set(refreshKey(row), now());
+      return row;
+    }
+  }
+
+  /**
+   * OAUTH2_CC: whether another token may carry a scope this one lacks: the connection asks for one now
+   * that it didn't when this token was minted (a tool gained one), or the token is due for another anyway.
+   * Asked, not granted: a provider that grants fewer isn't asked again on every call.
+   */
+  function asksForMore(connection: string, row: CredentialRow): boolean {
+    const provider = providerFor(connection);
+    if (provider.auth_mode !== "OAUTH2_CC") return false;
+    if (needsRefresh(provider, row, now())) return true;
+    const asked = stringList(row.metadata[ASKED_SCOPES_KEY]) ?? row.scopes;
+    return consentScopes(connection, provider).some((scope) => !asked.includes(scope));
   }
 
   /** OAUTH2_CC: fetches a token with the client credentials grant and keeps it as the app's credential. */
@@ -3033,7 +3138,9 @@ export function createEngine(options: OpenConnectOptions) {
     }
     const tokens = parseTokenResponse(provider, body, now());
     if (!tokens) throw new Refusal("provider_error", `${provider.display_name} answered without a token.`);
-    return storeTokens(connection, APP_PRINCIPAL, provider, tokens, scopes, previous);
+    return storeTokens(connection, APP_PRINCIPAL, provider, tokens, scopes, previous, undefined, {
+      metadata: { [ASKED_SCOPES_KEY]: scopes },
+    });
   }
 
   /**
@@ -3133,9 +3240,14 @@ export function createEngine(options: OpenConnectOptions) {
       SIGNING_MODES.has(provider.auth_mode) ||
       (CREDENTIAL_MODES.has(provider.auth_mode) && headersPerRequest(provider));
     const owner = provider.auth_mode === "OAUTH2_CC" ? APP_PRINCIPAL : principal;
-    let row = await storage.getCredential(connection, owner);
-    if (!row && provider.auth_mode !== "OAUTH2_CC")
-      throw await notConnectedRefusal(connection, provider, owner, links);
+    /** The stored row, or null when there is none to use and client credentials can mint one. */
+    const load = async (): Promise<CredentialRow | null> => {
+      const found = await storage.getCredential(connection, owner);
+      if (provider.auth_mode === "OAUTH2_CC") return found && !madeForAnother(provider, found) ? found : null;
+      if (!found) throw await notConnectedRefusal(connection, provider, owner, links);
+      return found;
+    };
+    let row = await load();
     if (row?.status === "revoked") {
       throw await reconsentRefusal(
         connection,
@@ -3147,14 +3259,26 @@ export function createEngine(options: OpenConnectOptions) {
     if (row && !rowBelongs(connection, row)) {
       throw await orphanRefusal(connection, owner, provider, links, false);
     }
-    if (row) await checkMcpServer(connection, owner, provider, row, links);
+    const another = row ? madeForAnother(provider, row) : undefined;
+    if (another) throw await reconsentRefusal(connection, owner, another, links);
+    /** Runs the caller's check; true when only another client-credentials token could pass it. */
+    const needsMint = async (found: CredentialRow): Promise<boolean> => {
+      try {
+        await beforeUse?.(found);
+        return false;
+      } catch (error) {
+        if (isRefusal(error) && error.code === "missing_scope" && asksForMore(connection, found)) return true;
+        throw error;
+      }
+    };
     // The check runs before any refresh, so a refusal never spends one.
-    if (row && beforeUse) await beforeUse(row);
+    const mint = row !== null && (await needsMint(row));
     // So does the signed request's: a call without one never spends a refresh or a login.
     if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
-    if (!row || needsRefresh(provider, row, now()) || turnedDown(provider, row, rejected)) {
+    if (!row || mint || dueForRefresh(provider, row) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
-        const current = await storage.getCredential(connection, owner);
+        // Disconnected while we waited for the lock: load() refuses, or only client credentials go on.
+        const current = await load();
         if (current?.status === "revoked") {
           throw await reconsentRefusal(
             connection,
@@ -3166,20 +3290,22 @@ export function createEngine(options: OpenConnectOptions) {
         if (current && !rowBelongs(connection, current)) {
           throw await orphanRefusal(connection, owner, provider, links, true);
         }
+        const replaced = current ? madeForAnother(provider, current) : undefined;
+        if (replaced) throw await reconsentRefusal(connection, owner, replaced, links);
         if (!current) {
-          // Disconnected while we waited for the lock: only client credentials can mint a new one.
-          if (provider.auth_mode !== "OAUTH2_CC")
-            throw await notConnectedRefusal(connection, provider, owner, links);
           const fresh = await clientCredentials(connection, provider, null);
           if (beforeUse) await beforeUse(fresh);
           return fresh;
         }
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
-        if (beforeUse) await beforeUse(current);
+        if (await needsMint(current)) {
+          const minted = await clientCredentials(connection, provider, current);
+          await beforeUse?.(minted);
+          return minted;
+        }
         // Checked again on the row as it is now: if another caller already replaced the token, it's used.
-        if (!needsRefresh(provider, current, now()) && !turnedDown(provider, current, rejected))
-          return current;
-        return refresh(connection, owner, provider, current, links);
+        if (!dueForRefresh(provider, current) && !turnedDown(provider, current, rejected)) return current;
+        return renew(connection, owner, provider, current, links, rejected);
       });
     }
     const secret = openSecret(row);
@@ -3246,17 +3372,18 @@ export function createEngine(options: OpenConnectOptions) {
       const row = await storage.getCredential(connection, principal);
       if (!row) return { deleted: false, revokedAtProvider: false };
       let revokedAtProvider = false;
-      // A row made for another connector id is only deleted: this connector's client and revoke URL
-      // may belong to another provider than the one that issued its token. Nor is a token revoked
+      const ours = rowBelongs(connection, row) && !madeForAnother(provider, row);
+      // A row made for another connector id or provider is only deleted: this connection's client and
+      // revoke URL may belong to another provider than the one that issued its token. Nor is a token revoked
       // while the principal holds another credential on the same provider and client, whose grant the
       // revoke could end (Google revokes every scope the account gave the client).
       // A revoke URL built from a learned value is filled from this row; one that can't be is skipped.
       const revokeUrl =
         provider.revoke_url ??
-        (rowBelongs(connection, row)
+        (ours
           ? await learnedUrl(connection, principal, provider, row, "revoke_url", false).catch(() => undefined)
           : undefined);
-      if (revokeUrl && rowBelongs(connection, row) && !(await holdsSharedGrant(def, principal, connection))) {
+      if (revokeUrl && ours && !(await holdsSharedGrant(def, principal, connection))) {
         const secret = openSecret(row);
         const token = secret.refreshToken ?? secret.accessToken;
         if (token) {
@@ -3324,7 +3451,10 @@ export function createEngine(options: OpenConnectOptions) {
     remoteOperations,
     connectorIdOf,
     rowBelongs,
+    madeForAnother,
+    fits,
     isStatic,
+    asksForMore,
     /** Connections in code and active connectors, as of the last ensureDefinitions. */
     connectionNames: () => Object.keys(snapshot.connections),
     hasConnection: (connection: string) => Object.hasOwn(snapshot.connections, connection),
@@ -3340,6 +3470,11 @@ export function createEngine(options: OpenConnectOptions) {
     providerNames: () => catalog.names(),
     /** A provider's own catalog entry, templates unfilled; undefined when this engine's catalog lacks it. */
     providerSpec: (name: string) => catalog.spec(name),
+    /** The fields people type for this entry in a connect form; none for a provider that has no form. */
+    providerFormFields: (name: string): FormField[] => {
+      const spec = catalog.spec(name);
+      return spec && FORM_MODES.has(spec.auth_mode) ? formFields(spec) : [];
+    },
     /**
      * The MCP servers and OpenAPI specs a connector for this provider could use, best first, from the
      * committed tool-source index (docs/self-serve.md, "Tool sources"). Empty for an unknown provider.

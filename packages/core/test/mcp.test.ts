@@ -6,6 +6,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngine } from "../src/engine.js";
 import { Refusal } from "../src/errors.js";
+import { createGuardedFetch } from "../src/net.js";
 import { rotateKeys } from "../src/rotate.js";
 import { memoryStorage, type Storage } from "../src/storage.js";
 import type { ConnectionDefinition, EncryptionKeys, OpenConnectOptions, Principal } from "../src/types.js";
@@ -329,6 +330,33 @@ describe("MCP client registrations", () => {
     expect(await call(server, (await s.engine.access("linear", alice)).token)).toBe(200);
   });
 
+  it("keeps everyone connected through a wrong secret on a client registered ahead of time", async () => {
+    const server = await mcpServer();
+    server.clients.set("pre", {
+      authMethod: "client_secret_basic",
+      secret: "right",
+      redirectUris: [`${BASE}/callback`],
+    });
+    const shared = { storage: memoryStorage(), keys: { current: "k1", keys: { k1: key() } } };
+    const deploy = (clientId: string, clientSecret: string) =>
+      setup({ linear: linear(server, { clientId, clientSecret }) }, shared);
+    const right = deploy("pre", "right");
+    await connect(right, server);
+    right.clock.now = (await right.engine.access("linear", alice)).expiresAt! + 1;
+    for (const [clientId, code] of [
+      ["pre", "provider_error"],
+      // The grant belongs to the client it was made with, so another one means a new consent.
+      ["other", "reconsent_required"],
+    ] as const) {
+      const wrong = deploy(clientId, "typo");
+      wrong.clock.now = right.clock.now;
+      const refused = (await wrong.engine.access("linear", alice).catch((e: unknown) => e)) as Refusal;
+      expect(refused.code).toBe(code);
+      expect(refused.message).not.toContain("typo");
+    }
+    expect(await call(server, (await right.engine.access("linear", alice)).token)).toBe(200);
+  });
+
   it("registers again when the stored registration doesn't name this app's callback", async () => {
     const server = await mcpServer();
     const storage = memoryStorage();
@@ -387,6 +415,56 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect(server.calls.refresh_token).toBe(1);
     expect(second.token).not.toBe(first.token);
     expect(await call(server, second.token)).toBe(200);
+  });
+
+  it("uses the token in hand while the authorization server can't be reached", async () => {
+    const server = await mcpServer();
+    const s = setup({ linear: linear(server) });
+    await connect(s, server);
+    const { token, expiresAt } = await s.engine.access("linear", alice);
+    await server.close();
+    servers.length = 0;
+    s.clock.now = expiresAt! - 1000;
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+  });
+
+  it("uses the token in hand while the server's name doesn't resolve, or its answer is cut off", async () => {
+    const server = await mcpServer();
+    let outage: "none" | "dns" | "cut off" = "none";
+    const cutOff = () =>
+      new ReadableStream({
+        start: (controller) => controller.error(new Error("reset")),
+      });
+    const s = setup(
+      { linear: linear(server) },
+      {
+        fetch: async (input, init) => {
+          if (outage === "dns") return createGuardedFetch()("https://auth.nowhere.invalid/", init);
+          const response = await fetch(input, init);
+          return outage === "cut off" && init?.method === "POST" ? new Response(cutOff()) : response;
+        },
+      },
+    );
+    await connect(s, server);
+    const { token, expiresAt } = await s.engine.access("linear", alice);
+    s.clock.now = expiresAt! - 120_000;
+    outage = "dns";
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+    s.clock.now += 60_000;
+    outage = "cut off";
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+    expect((await s.storage.listAudit()).filter((e) => e.action === "refresh")).toHaveLength(2);
+  });
+
+  it("keeps a credential when its connection moves to another catalog name for the same server", async () => {
+    const server = await mcpServer();
+    const shared = { storage: memoryStorage(), keys: { current: "k1", keys: { k1: key() } } };
+    const generic = { provider: "mcp-generic", connectionConfig: { mcp_server_url: server.serverUrl } };
+    const before = setup({ linear: linear(server, generic) }, shared);
+    await connect(before, server);
+    const after = setup({ linear: linear(server) }, shared);
+    after.clock.now = (await before.engine.access("linear", alice)).expiresAt! + 1;
+    expect(await call(server, (await after.engine.access("linear", alice)).token)).toBe(200);
   });
 
   it("reads a pre-registered client secret from the connection at refresh, and drops one an older credential kept", async () => {

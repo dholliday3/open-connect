@@ -199,6 +199,29 @@ export const slackUser = (caller: EveCaller) => {
 
 For more than one workspace, keep the team in the id (`` `${callerTeam}:${user}` ``) and list members the same way. To let a Slack bot or a service call the agent, return a principal for it, for example `{ type: "agent", id: "triage-bot" }`, and grant `agent:triage-bot`. On a `user` tool the mapping must return a `user`.
 
+### People who sign in more than one way
+
+`caller.login` is the login eve authenticated for the turn, whole: `{ authenticator, issuer?, principalId, principalType, attributes }`. Use it when your app keeps a directory of people and their logins, such as a roles and teams package. Map each login to one person, and give open-connect that person's groups:
+
+```ts
+import { type EveCaller, evePrincipal } from "@dholliday3/open-connect-eve/runtime";
+import { people } from "../lib/people"; // your directory
+
+// in the mount:
+principal: async (caller: EveCaller) => {
+  if (caller.type === "app") return evePrincipal(caller);
+  const person = caller.login && (await people.findByLogin(caller.login));
+  return person ? { type: "user", id: person.id } : null; // unknown or suspended: refused
+},
+groups: async (principal) => (principal.type === "user" ? people.groupsOf(principal.id) : []),
+grants: { "linear.read": ["group:team:support"] },
+```
+
+- A person's Slack login and web login then share one set of grants and one connection, and audit rows name the person.
+- Look the person up by `authenticator`, `issuer` and `principalId` together. Two sign-ins can issue the same id to different people.
+- `login` is missing for eve's own app, and when eve asks for a person other than the one whose turn it is. Return `null` then.
+- This changes who holds each credential, from the login to the person. People who connected before must connect again.
+
 ## Handle what goes wrong
 
 Refusals become eve's errors, with open-connect's own message, which never carries a token, a secret or a link:

@@ -1,7 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { Agent, get } from "node:http";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -811,26 +813,36 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
               clientSecret: { $env: "LINEAR_CLIENT_SECRET" },
               overrides: fakeOverrides(fake),
             },
+            // Its tokens are minted on demand, so a call reaches the provider with nothing connected.
+            billing: {
+              provider: "linear",
+              clientId: CLIENT_ID,
+              clientSecret: { $env: "LINEAR_CLIENT_SECRET" },
+              overrides: { ...fakeOverrides(fake), auth_mode: "OAUTH2_CC" },
+            },
           },
           tools: {
             "linear.search": { connection: "linear", scopes: ["read"], token: "user", capability: "read" },
+            "billing.read": { connection: "billing", token: "app", capability: "read" },
           },
           grants: { read: ["group:support"] },
           groups: { "agent:triage-bot": ["support"] },
-          callers: { "triage-bot": { token: { $env: "TRIAGE_BOT_TOKEN" }, connections: ["linear"] } },
+          callers: {
+            "triage-bot": { token: { $env: "TRIAGE_BOT_TOKEN" }, connections: ["linear", "billing"] },
+          },
         }),
       );
       return file;
     }
 
-    it("serves from a JSON config and the environment, and stops on SIGTERM", async () => {
+    async function startServing(databaseUrl = url!) {
       const port = await freePort();
       const schema = `oc_test_${randomBytes(6).toString("hex")}`;
       schemas.push(schema);
       const publicUrl = `http://127.0.0.1:${port}`;
       const run = start({
         OPEN_CONNECT_CONFIG: await writeConfig(),
-        DATABASE_URL: url,
+        DATABASE_URL: databaseUrl,
         OPEN_CONNECT_SCHEMA: schema,
         OPEN_CONNECT_KEY: randomBytes(32).toString("base64"),
         PUBLIC_URL: publicUrl,
@@ -844,8 +856,11 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
           timeout: 15_000,
         })
         .toBe(200);
+      return { ...run, port, schema, remote: createClient({ url: publicUrl, token: TRIAGE_BOT_TOKEN }) };
+    }
 
-      const remote = createClient({ url: publicUrl, token: TRIAGE_BOT_TOKEN });
+    it("serves from a JSON config and the environment, and stops on SIGTERM", async () => {
+      const { remote, port, ...run } = await startServing();
       const r = await refusal(
         remote.token({ connection: "linear", principal: triageBot, tool: "linear.search" }),
       );
@@ -862,6 +877,70 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       expect(code).toBe(0);
       expect(text).toContain(`listening on port ${port}`);
       expect(text).not.toContain(TRIAGE_BOT_TOKEN);
+    });
+
+    it("keeps serving when its idle connections drop, and finishes and stores a call in flight on SIGTERM", async () => {
+      const name = `oc_test_${randomBytes(6).toString("hex")}`;
+      const named = new URL(url!);
+      named.searchParams.set("application_name", name);
+      const { remote, schema, ...run } = await startServing(named.href);
+      const [db] = pools;
+      const dropped = await db!.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+        [name],
+      );
+      expect(dropped.rowCount).toBeGreaterThan(0);
+      // A call made before the service has noticed may still fail; the ones after it must not.
+      const usable = () => remote.listTools(triageBot).catch(() => []);
+      await expect.poll(usable, { interval: 20, timeout: 10_000 }).toEqual(["billing.read"]);
+
+      fake.quirks.onTokenRequest = async () => {
+        run.child.kill("SIGTERM");
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      };
+      try {
+        const answer = await remote.token({
+          connection: "billing",
+          principal: triageBot,
+          tool: "billing.read",
+        });
+        expect(answer.token).toBeTruthy();
+      } finally {
+        delete fake.quirks.onTokenRequest;
+      }
+      expect((await run.output).code).toBe(0);
+      expect((await db!.query(`SELECT connection FROM "${schema}".credentials`)).rows).toEqual([
+        { connection: "billing" },
+      ]);
+    });
+
+    it("exits on SIGTERM though a client keeps its connection busy and another holds one open", async () => {
+      const { port, remote, ...run } = await startServing();
+      const silent = connect(port, "127.0.0.1").on("error", () => undefined);
+      await once(silent, "connect");
+      let stopped = false;
+      const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+      const call = () =>
+        new Promise<void>((resolve, reject) => {
+          get({ port, host: "127.0.0.1", path: "/healthz", agent }, (response) =>
+            response.resume().on("end", resolve),
+          ).on("error", reject);
+        });
+      const busy = (async () => {
+        while (!stopped) await call();
+      })().catch(() => undefined);
+      await remote.listTools(triageBot);
+      run.child.kill("SIGTERM");
+      const code = await Promise.race([
+        run.output.then((output) => output.code),
+        new Promise((resolve) => setTimeout(resolve, 5_000, "still running")),
+      ]);
+      stopped = true;
+      run.child.kill("SIGKILL");
+      await busy;
+      silent.destroy();
+      agent.destroy();
+      expect(code).toBe(0);
     });
 
     it("refuses to start when a config variable is missing, and names it", async () => {
