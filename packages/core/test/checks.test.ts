@@ -381,6 +381,9 @@ describe("shared credentials (bot and app tokens)", () => {
         (await refusal(s.connect.token({ connection: "service", principal: bob, tool: "service.read" })))
           .code,
       ).toBe("not_granted");
+      // Expired: still listed and connected, since the next token() mints another.
+      s.clock.now = first.expiresAt! + 1;
+      expect(await s.connect.listTools(alice)).toContain("service.read");
       // Nothing for a person to connect: no link from connectUrl, none in a refusal.
       await expect(s.connect.connectUrl({ connection: "service", principal: alice })).rejects.toMatchObject({
         code: "bad_request",

@@ -363,8 +363,9 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
    */
   function deadEnd(row: CredentialRow): boolean {
     if (row.expiresAt === null || row.expiresAt > engine.now()) return false;
-    // A token made from stored fields is made again at use.
-    if (CREDENTIAL_MODES.has(engine.providerFor(row.connection).auth_mode)) return false;
+    // A token made from stored fields, or from the connection's client credentials, is made again at use.
+    const mode = engine.providerFor(row.connection).auth_mode;
+    if (mode === "OAUTH2_CC" || CREDENTIAL_MODES.has(mode)) return false;
     return !engine.openSecret(row).refreshToken;
   }
 
