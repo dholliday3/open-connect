@@ -153,6 +153,12 @@ export const FLOW_TTL_MS = 10 * 60 * 1000;
  */
 export const REJECTED_MIN_AGE_MS = 60_000;
 
+/**
+ * Our choice (design.md §4): after a refresh fails for a passing reason, callers use the token in
+ * hand for a minute before the provider is asked again, so an outage costs one wait a minute, not one a call.
+ */
+const REFRESH_RETRY_MS = 60_000;
+
 // RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
 const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
@@ -160,6 +166,18 @@ const DEAD_CLIENT_ERROR = "invalid_client";
 // Error codes that say a refused request may work later: RFC 6749 §4.1.2.1 (server_error,
 // temporarily_unavailable) and RFC 8628 §3.5 (slow_down).
 const TRANSIENT_ERRORS = new Set(["server_error", "temporarily_unavailable", "slow_down"]);
+
+/** A provider failure that may pass by itself: no answer, a 429, a 5xx, or an error code that says so. */
+function isPassing(error: unknown): boolean {
+  if (!isRefusal(error) || error.code !== "provider_error") return false;
+  const { providerStatus: status, providerError } = error;
+  return (
+    status === 0 ||
+    status === 429 ||
+    (status !== undefined && status >= 500) ||
+    (providerError !== undefined && TRANSIENT_ERRORS.has(providerError))
+  );
+}
 
 const CONSENT_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH2", "OAUTH1"]);
 /** Auth modes whose connect flow is a form the person fills in. */
@@ -3012,6 +3030,40 @@ export function createEngine(options: OpenConnectOptions) {
     return saved;
   }
 
+  // When each credential's refresh last failed for a passing reason.
+  const failedRefreshes = new Map<string, number>();
+  const refreshKey = (row: CredentialRow) => `${row.connection}\u0000${principalKey(row.principal)}`;
+
+  /** The token is due for a refresh, and one hasn't just failed while it still works. */
+  function dueForRefresh(provider: ResolvedProvider, row: CredentialRow): boolean {
+    if (!needsRefresh(provider, row, now())) return false;
+    const failedAt = failedRefreshes.get(refreshKey(row)) ?? Number.NEGATIVE_INFINITY;
+    return row.expiresAt! <= now() || now() - failedAt >= REFRESH_RETRY_MS;
+  }
+
+  /** refresh(), but a passing failure leaves the token in hand in use while it is valid (design §4). */
+  async function renew(
+    connection: string,
+    principal: Principal,
+    provider: ResolvedProvider,
+    row: CredentialRow,
+    links: boolean,
+    rejected: string | undefined,
+  ): Promise<CredentialRow> {
+    try {
+      const renewed = await refresh(connection, principal, provider, row, links);
+      failedRefreshes.delete(refreshKey(row));
+      return renewed;
+    } catch (error) {
+      const valid = row.expiresAt !== null && row.expiresAt > now();
+      if (!valid || turnedDown(provider, row, rejected) || !isPassing(error)) throw error;
+      for (const [key, at] of failedRefreshes)
+        if (now() - at >= REFRESH_RETRY_MS) failedRefreshes.delete(key);
+      failedRefreshes.set(refreshKey(row), now());
+      return row;
+    }
+  }
+
   /** OAUTH2_CC: fetches a token with the client credentials grant and keeps it as the app's credential. */
   async function clientCredentials(
     connection: string,
@@ -3177,7 +3229,7 @@ export function createEngine(options: OpenConnectOptions) {
     if (row && beforeUse) await beforeUse(row);
     // So does the signed request's: a call without one never spends a refresh or a login.
     if (perRequest) checkSignRequest(connection, provider, request, provider.proxy?.base_url, true);
-    if (!row || needsRefresh(provider, row, now()) || turnedDown(provider, row, rejected)) {
+    if (!row || dueForRefresh(provider, row) || turnedDown(provider, row, rejected)) {
       row = await storage.withCredentialLock(connection, owner, async () => {
         const current = await storage.getCredential(connection, owner);
         if (current?.status === "revoked") {
@@ -3202,9 +3254,8 @@ export function createEngine(options: OpenConnectOptions) {
         // The row may have changed while we waited (a reconnect with other scopes), so check it again.
         if (beforeUse) await beforeUse(current);
         // Checked again on the row as it is now: if another caller already replaced the token, it's used.
-        if (!needsRefresh(provider, current, now()) && !turnedDown(provider, current, rejected))
-          return current;
-        return refresh(connection, owner, provider, current, links);
+        if (!dueForRefresh(provider, current) && !turnedDown(provider, current, rejected)) return current;
+        return renew(connection, owner, provider, current, links, rejected);
       });
     }
     const secret = openSecret(row);

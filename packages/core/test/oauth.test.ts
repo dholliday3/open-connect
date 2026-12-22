@@ -85,6 +85,32 @@ describe("refresh failures", () => {
     expect(refused.providerStatus).toBe(503);
     expect((await h.storage.getCredential("linear", alice))?.status).toBe("active");
   });
+
+  it("uses the token in hand through an outage, asks again a minute later, and refuses once it's turned down", async () => {
+    h = await harness({ failRefresh: true });
+    await h.connect();
+    const { token } = await h.engine.access("linear", alice);
+    // Past half its life, so a refresh is due, with 29 minutes left.
+    h.clock.now += 31 * 60_000;
+    const refreshes = () => h!.fake.calls.refresh_token;
+    const [one, two] = await Promise.all([
+      h.engine.access("linear", alice),
+      h.engine.access("linear", alice),
+    ]);
+    expect([one.token, two.token]).toEqual([token, token]);
+    expect(refreshes()).toBe(1);
+    expect((await h.storage.listAudit()).filter((e) => e.action === "refresh")).toMatchObject([
+      { decision: "refused", code: "provider_error" },
+    ]);
+
+    const refused = await h.engine.access("linear", alice, undefined, { rejected: token }).catch((e) => e);
+    expect((refused as Refusal).code).toBe("provider_error");
+    expect(refreshes()).toBe(2);
+
+    h.clock.now += 60_000;
+    h.fake.quirks.failRefresh = false;
+    expect((await h.engine.access("linear", alice)).token).not.toBe(token);
+  });
 });
 
 describe("OAuth state", () => {

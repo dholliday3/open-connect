@@ -208,13 +208,15 @@ export function createMcp(deps: {
     const guardedFetch = devMode(provider) ? devFetch : strictFetch;
     let status = 0;
     const fetchFn: typeof fetch = async (input, init) => {
+      status = 0;
       try {
         // The SDK asks for manual redirects so it can follow them; the guarded fetch follows them instead.
         const response = await guardedFetch(input, { ...init, redirect: "follow" });
         status = response.status;
         return response;
       } catch (error) {
-        if (!(error instanceof BlockedUrl)) throw error;
+        // Not a TypeError: the SDK takes one for a CORS refusal and goes on as if nothing were published.
+        if (!(error instanceof BlockedUrl)) throw new ProviderCallError(0, undefined);
         throw new Refusal(
           "provider_error",
           error.reason.startsWith("redirected")
@@ -226,7 +228,7 @@ export function createMcp(deps: {
     try {
       return await fn(fetchFn);
     } catch (error) {
-      if (isRefusal(error)) throw error;
+      if (isRefusal(error) || error instanceof ProviderCallError) throw error;
       const code = (error as { errorCode?: unknown } | null)?.errorCode;
       throw new ProviderCallError(
         status,

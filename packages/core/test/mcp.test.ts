@@ -416,6 +416,17 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect(await call(server, second.token)).toBe(200);
   });
 
+  it("uses the token in hand while the authorization server can't be reached", async () => {
+    const server = await mcpServer();
+    const s = setup({ linear: linear(server) });
+    await connect(s, server);
+    const { token, expiresAt } = await s.engine.access("linear", alice);
+    await server.close();
+    servers.length = 0;
+    s.clock.now = expiresAt! - 1000;
+    expect((await s.engine.access("linear", alice)).token).toBe(token);
+  });
+
   it("reads a pre-registered client secret from the connection at refresh, and drops one an older credential kept", async () => {
     const server = await mcpServer();
     server.clients.set("pre", {
