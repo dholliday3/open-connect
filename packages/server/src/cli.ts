@@ -1,3 +1,4 @@
+import type { Server, ServerResponse } from "node:http";
 import { parseArgs } from "node:util";
 import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@dholliday3/open-connect";
 import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
@@ -93,6 +94,33 @@ function port(env: NodeJS.ProcessEnv): number {
 }
 
 /**
+ * Returns a function that stops the server once the calls in flight have finished: one may hold a refresh
+ * token the provider has just replaced. close() alone waits for as long as a client keeps its connection
+ * busy, or holds one open without a request, so each connection is closed after its current call.
+ */
+function drain(server: Server, done: () => void): () => void {
+  const running = new Set<ServerResponse>();
+  let stopping = false;
+  const closeIdle = () => {
+    if (stopping && running.size === 0) server.closeAllConnections();
+  };
+  server.prependListener("request", (_request, response) => {
+    running.add(response);
+    if (stopping) response.setHeader("connection", "close");
+    response.once("close", () => {
+      running.delete(response);
+      closeIdle();
+    });
+  });
+  return () => {
+    stopping = true;
+    server.close(done);
+    for (const response of running) if (!response.headersSent) response.setHeader("connection", "close");
+    closeIdle();
+  };
+}
+
+/**
  * Runs one command. `serve` resolves once the server listens and keeps the process alive; it closes
  * the server and the pool on SIGTERM or SIGINT. Other commands resolve with an exit code.
  */
@@ -150,16 +178,13 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
         process.stdout.write(
           `open-connect service listening on port ${info.port}, public URL ${publicUrl}\n`,
         ),
-      );
+      ) as Server;
       server.on("error", (error) => {
         process.stderr.write(`open-connect: couldn't listen on port ${listenPort}: ${error.message}\n`);
         process.exitCode = 1;
         void pool.end();
       });
-      // Calls in flight finish first: one may hold a refresh token the provider has just replaced.
-      const stop = () => {
-        server.close(() => void pool.end());
-      };
+      const stop = drain(server, () => void pool.end());
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);
     } catch (error) {

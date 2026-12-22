@@ -1,7 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { Agent, get } from "node:http";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -910,6 +912,35 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
       expect((await db!.query(`SELECT connection FROM "${schema}".credentials`)).rows).toEqual([
         { connection: "billing" },
       ]);
+    });
+
+    it("exits on SIGTERM though a client keeps its connection busy and another holds one open", async () => {
+      const { port, remote, ...run } = await startServing();
+      const silent = connect(port, "127.0.0.1").on("error", () => undefined);
+      await once(silent, "connect");
+      let stopped = false;
+      const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+      const call = () =>
+        new Promise<void>((resolve, reject) => {
+          get({ port, host: "127.0.0.1", path: "/healthz", agent }, (response) =>
+            response.resume().on("end", resolve),
+          ).on("error", reject);
+        });
+      const busy = (async () => {
+        while (!stopped) await call();
+      })().catch(() => undefined);
+      await remote.listTools(triageBot);
+      run.child.kill("SIGTERM");
+      const code = await Promise.race([
+        run.output.then((output) => output.code),
+        new Promise((resolve) => setTimeout(resolve, 5_000, "still running")),
+      ]);
+      stopped = true;
+      run.child.kill("SIGKILL");
+      await busy;
+      silent.destroy();
+      agent.destroy();
+      expect(code).toBe(0);
     });
 
     it("refuses to start when a config variable is missing, and names it", async () => {
