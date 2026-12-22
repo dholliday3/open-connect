@@ -294,6 +294,24 @@ describe("a dropped encryption key", () => {
   });
 });
 
+describe("a client-credentials token sealed with a dropped key", () => {
+  it("is replaced by another, since the connection's own client can mint one", async () => {
+    h = await harness();
+    const linear = h.engine.definition("linear");
+    const service = (id: string) =>
+      createEngine({
+        ...h!.engine.options,
+        encryptionKeys: { current: id, keys: { [id]: key() } },
+        connections: { linear: { ...linear, overrides: { ...linear.overrides, auth_mode: "OAUTH2_CC" } } },
+      });
+    await service("k1").access("linear", APP_PRINCIPAL);
+    const after = service("k2");
+    const minted = await after.access("linear", APP_PRINCIPAL);
+    expect((await after.access("linear", APP_PRINCIPAL)).token).toBe(minted.token);
+    expect(h.fake.calls.client_credentials).toBe(2);
+  });
+});
+
 describe("a database write that fails once", () => {
   it("doesn't lose the refresh token the provider just replaced", async () => {
     h = await harness();

@@ -180,7 +180,7 @@ The state row also holds the issuer, the resource, the client id and its sealed 
 ### API keys, basic auth, client credentials, JWT
 
 - **API key or basic auth:** the key is entered through a form route (or set by an admin through the API), checked against the catalog's `credentials` pattern if there is one, then stored encrypted.
-- **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop. The row records the scopes each token was asked with. When a tool needs a scope the connection didn't ask for then, `token()` mints another before the scope check; a scope the provider was asked for and didn't grant is `missing_scope`, without asking again until the token is next due.
+- **Client credentials** (`OAUTH2_CC`): open-connect fetches and caches tokens itself, with no person in the loop. The row records the scopes each token was asked with. When a tool needs a scope the connection didn't ask for then, `token()` mints another before the scope check; a scope the provider was asked for and didn't grant is `missing_scope`, without asking again until the token is next due. A stored token that can't be opened because its encryption key was dropped is replaced by another.
 - **JWT** (Snowflake key pair, Google service accounts): open-connect signs the JWT with the private key from config (never stored) and, for Google, exchanges it. See §5. Every other `JWT` and `TWO_STEP` entry runs from its catalog fields (below). `APP` runs only for `github-app`.
 
 ### Credentials the catalog declares (TWO_STEP, JWT, SIGNATURE, BILL)

@@ -3260,7 +3260,9 @@ export function createEngine(options: OpenConnectOptions) {
     /** The stored row, or null when there is none to use and client credentials can mint one. */
     const load = async (): Promise<CredentialRow | null> => {
       const found = await storage.getCredential(connection, owner);
-      if (provider.auth_mode === "OAUTH2_CC") return found && !madeForAnother(provider, found) ? found : null;
+      if (provider.auth_mode === "OAUTH2_CC") {
+        return found && !madeForAnother(provider, found) && secretIfReadable(found) ? found : null;
+      }
       if (!found) throw await notConnectedRefusal(connection, provider, owner, links);
       return found;
     };
