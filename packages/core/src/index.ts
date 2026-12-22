@@ -92,6 +92,7 @@ export {
   toolSourcesSnapshot,
 } from "./tool-sources.js";
 export type {
+  ConnectIdentity,
   ConnectionDefinition,
   EncryptionKeys,
   Grants,
@@ -104,5 +105,6 @@ export type {
   TokenRequest,
   TokenResult,
   ToolDefinition,
+  VerifyConnectContext,
 } from "./types.js";
 export { APP_PRINCIPAL, parsePrincipal, principalKey } from "./types.js";

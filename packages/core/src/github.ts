@@ -1,8 +1,9 @@
-import { createPrivateKey, type KeyObject, sign } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import type { ResolvedProvider } from "./catalog.js";
 import { randomToken, safeEqual } from "./crypto.js";
 import { type Engine, REJECTED_MIN_AGE_MS } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { loadRsaKey, signRs256 } from "./jwt.js";
 import { type Held, holdOver, holds } from "./outage.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError } from "./provider-http.js";
 import type { CredentialRow } from "./storage.js";
@@ -112,36 +113,17 @@ export function createGitHub(engine: Engine) {
         `Connection "${connection}" needs appId, the GitHub App's numeric id.`,
       );
     }
-    let key: KeyObject;
-    try {
-      // Keys pasted from JSON or an env var often carry literal "\n", as Google and Snowflake keys do.
-      const pem = def.privateKey ?? "";
-      key = createPrivateKey(pem.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n"));
-    } catch {
-      // The parser's error is dropped: it could quote the key.
-      throw new OpenConnectError(
-        "config_error",
-        `Connection "${connection}" needs privateKey, the GitHub App's private key in PEM form.`,
-      );
-    }
-    if (key.asymmetricKeyType !== "rsa") {
-      throw new OpenConnectError(
-        "config_error",
-        `Connection "${connection}" needs an RSA private key: GitHub signs app JWTs with RS256.`,
-      );
-    }
+    const key = loadRsaKey(def.privateKey, `Connection "${connection}"`);
     const apiBase = provider.proxy?.base_url;
     if (!apiBase)
       throw new OpenConnectError("config_error", `Provider "${provider.name}" has no API base URL.`);
     return { provider, apiBase: apiBase.replace(/\/+$/, ""), appId: def.appId, key };
   }
 
-  /** The app JWT: RS256 over `{ iat, exp, iss }`, signed with node:crypto. */
+  /** The app JWT: RS256 over `{ iat, exp, iss }`. */
   function appJwt(appId: string, key: KeyObject): string {
     const iat = Math.floor(engine.now() / 1000) - JWT_BACKDATE_S;
-    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    const input = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ iat, exp: iat + JWT_MAX_LIFETIME_S, iss: appId })}`;
-    return `${input}.${sign("sha256", Buffer.from(input), key).toString("base64url")}`;
+    return signRs256(key, { iat, exp: iat + JWT_MAX_LIFETIME_S, iss: appId });
   }
 
   async function call(

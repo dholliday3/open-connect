@@ -281,7 +281,8 @@ export const CONNECTOR_LIMITS = {
   slackTeamId: 64,
 } as const;
 
-const RESERVED = new Set(["callback", "form", "connections"]);
+/** Paths the connect routes use under baseUrl, so no connection or connector may take them. */
+export const RESERVED_NAMES: ReadonlySet<string> = new Set(["callback", "form", "connections"]);
 const PROTOCOLS = new Set<unknown>(["mcp", "openapi"]);
 const AUTH_MODES = new Set<unknown>(["user", "app"]);
 const APPROVALS = new Set<unknown>(["always", "once", "never"]);
@@ -474,9 +475,9 @@ export function parseConnectorInput(value: unknown): {
     throw bad(`A connector has an unknown field. The fields are ${[...INPUT_KEYS].join(", ")}.`);
   }
   const v = value;
-  if (typeof v.slug !== "string" || !CONNECTOR_SLUG.test(v.slug) || RESERVED.has(v.slug)) {
+  if (typeof v.slug !== "string" || !CONNECTOR_SLUG.test(v.slug) || RESERVED_NAMES.has(v.slug)) {
     throw bad(
-      `slug must be 1 to 63 lower-case letters, digits or "-", starting with a letter or digit, and not one of ${[...RESERVED].join(", ")}.`,
+      `slug must be 1 to 63 lower-case letters, digits or "-", starting with a letter or digit, and not one of ${[...RESERVED_NAMES].join(", ")}.`,
     );
   }
   if (!PROTOCOLS.has(v.protocol)) throw bad('protocol must be "mcp" or "openapi".');

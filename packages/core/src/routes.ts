@@ -49,8 +49,7 @@ function withParams(url: string, params: Record<string, string>): string {
  * When the flow ends it redirects to `returnTo` with `connected=<connection>`, or with
  * `connect_error=<code>&connection=<connection>` when the provider or the exchange failed. Without
  * a `returnTo` it shows a short page.
- */
-/**
+ *
  * `available` lists the self-serve connectors a principal may use, so the settings list shows only
  * those: listing every connector would show people others' personal connectors.
  */

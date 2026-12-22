@@ -26,6 +26,7 @@ import {
   type ConnectorFields,
   connectorCapability,
   openApiAuthProblem,
+  RESERVED_NAMES,
   synthesize,
 } from "./connectors.js";
 import {
@@ -111,6 +112,7 @@ import {
   principalKey,
   type TokenOwner,
   type ToolDefinition,
+  validPrincipal,
 } from "./types.js";
 
 /** The secret part of a credential. Stored only as ciphertext. */
@@ -252,12 +254,7 @@ export interface AccessResult {
 }
 
 function checkPrincipal(principal: Principal): void {
-  const ok =
-    principal &&
-    (principal.type === "user" || principal.type === "agent" || principal.type === "app") &&
-    typeof principal.id === "string" &&
-    principal.id !== "";
-  if (!ok)
+  if (!validPrincipal(principal))
     throw new OpenConnectError("bad_request", "A principal needs a type (user, agent or app) and an id.");
 }
 
@@ -273,8 +270,6 @@ function sealedValue(value: unknown): Sealed | undefined {
 
 /** A connection's name is a path segment of the connect routes. */
 const CONNECTION_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-/** Paths the connect routes use under baseUrl, so no connection may take them. */
-export const RESERVED_NAMES: ReadonlySet<string> = new Set(["callback", "form", "connections"]);
 
 /** Names the browser cookie that ties an OAuth state to the browser that started it. */
 export function stateCookieKey(state: string): string {
@@ -307,7 +302,6 @@ function flowExpired(row: FlowRow, now: number): boolean {
   return row.expiresAt <= now;
 }
 
-/** The engine behind every entry point. The library, the service and the adapters call it. */
 /**
  * The metadata keys token() returns. Catalog token_response_metadata can hold secrets (Slack's
  * incoming_webhook.url, an id_token), so a key is added here only with a reason.
@@ -460,6 +454,7 @@ function originOf(value: unknown, option: string): string {
   return url.origin;
 }
 
+/** The engine behind every entry point. The library, the service and the adapters call it. */
 export function createEngine(options: OpenConnectOptions) {
   if (!options.storage) {
     throw new OpenConnectError("config_error", "storage is required, for example postgresStorage(pool).");

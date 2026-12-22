@@ -13,13 +13,22 @@ function base64url(value: string | Buffer): string {
   return Buffer.from(value).toString("base64url");
 }
 
+/** Puts a PEM pasted on one line, or with literal "\n", back into lines. Never repeats the key in errors. */
+function pemOf(text: string): string {
+  const unescaped = text.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n").trim();
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----\s*([\s\S]*?)\s*-----END \1-----$/.exec(unescaped);
+  if (!match) return unescaped;
+  const body = match[2]!.replace(/\s+/g, "");
+  const lines = body.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN ${match[1]}-----\n${lines.join("\n")}\n-----END ${match[1]}-----\n`;
+}
+
 /** Reads an RSA private key (PEM). The error never repeats the key. */
 export function loadRsaKey(pem: unknown, where: string): KeyObject {
   let key: KeyObject;
   try {
     if (typeof pem !== "string" || pem === "") throw new Error("missing");
-    // Keys pasted from JSON or an env var often carry literal "\n".
-    key = createPrivateKey(pem.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n"));
+    key = createPrivateKey(pemOf(pem));
   } catch {
     throw new OpenConnectError(
       "config_error",
@@ -71,16 +80,6 @@ const JWS: Record<
 };
 
 export const JWS_ALGORITHMS: readonly string[] = Object.keys(JWS);
-
-/** Puts a PEM pasted on one line, or with literal "\n", back into lines. Never repeats the key in errors. */
-function pemOf(text: string): string {
-  const unescaped = text.replaceAll("\\r\\n", "\n").replaceAll("\\n", "\n").trim();
-  const match = /^-----BEGIN ([A-Z0-9 ]+)-----\s*([\s\S]*?)\s*-----END \1-----$/.exec(unescaped);
-  if (!match) return unescaped;
-  const body = match[2]!.replace(/\s+/g, "");
-  const lines = body.match(/.{1,64}/g) ?? [];
-  return `-----BEGIN ${match[1]}-----\n${lines.join("\n")}\n-----END ${match[1]}-----\n`;
-}
 
 /**
  * Signs a JWT with any algorithm in JWS_ALGORITHMS. An HMAC key is the secret's bytes; any other is a

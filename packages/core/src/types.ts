@@ -40,8 +40,9 @@ export type Grants = Record<string, string[]>;
 
 export interface ConnectionDefinition {
   provider: string;
-  clientId?: string;
-  clientSecret?: string;
+  // These four are usually read from env vars, so undefined is allowed under exactOptionalPropertyTypes too.
+  clientId?: string | undefined;
+  clientSecret?: string | undefined;
   /**
    * MCP with a client registered ahead of time: the authorization server (its issuer URL) the client
    * is registered with. With it, a connect is refused, and the secret never sent, when the MCP
@@ -55,13 +56,13 @@ export interface ConnectionDefinition {
   /** Replacements for catalog fields, for this connection only. */
   overrides?: ProviderOverrides;
   /** GitHub App: the numeric app id, the `iss` of the app JWT. */
-  appId?: string;
+  appId?: string | undefined;
   /**
    * The private key (PEM) this connection signs JWTs with: a GitHub App, a Google service account
    * (`google-service-account`) or a Snowflake key pair (`snowflake-jwt`). Load it from your secret
    * store or an env var; open-connect keeps it in memory and never stores or prints it.
    */
-  privateKey?: string;
+  privateKey?: string | undefined;
   /**
    * Google service account with domain-wide delegation: the Google Workspace email to act as for a
    * user or agent principal (the JWT's `sub`). Return null when there is none; the token is refused.
@@ -80,12 +81,6 @@ export interface ConnectionDefinition {
    * added to the redirect URLs. `slack.syncManifest` starts from the app's live manifest instead.
    */
   slackManifest?: Record<string, unknown>;
-  /**
-   * Google: narrow each token to the tool's scopes with a refresh-token grant.
-   * Not read yet (design §5, Google). Today a Google user token carries every scope the person has
-   * consented to across this connection's tools, not only the calling tool's.
-   */
-  narrowTokens?: boolean;
   /**
    * MCP: the https URL where this app serves its OAuth client ID metadata document. Used as the
    * client id when the server takes such documents; otherwise open-connect registers a client itself.
@@ -283,6 +278,15 @@ export interface TokenResult {
 
 export function principalKey(principal: Principal): string {
   return `${principal.type}:${principal.id}`;
+}
+
+export function validPrincipal(principal: Principal | undefined): principal is Principal {
+  return (
+    !!principal &&
+    (principal.type === "user" || principal.type === "agent" || principal.type === "app") &&
+    typeof principal.id === "string" &&
+    principal.id !== ""
+  );
 }
 
 export function parsePrincipal(key: string): Principal | null {

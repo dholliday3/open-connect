@@ -11,18 +11,10 @@ import {
   type TokenRequest,
   type TokenResult,
   type ToolDefinition,
+  validPrincipal,
 } from "./types.js";
 
 const TOKEN_OWNERS = new Set<unknown>(["user", "bot", "app"]);
-
-function validPrincipal(principal: Principal | undefined): principal is Principal {
-  return (
-    !!principal &&
-    (principal.type === "user" || principal.type === "agent" || principal.type === "app") &&
-    typeof principal.id === "string" &&
-    principal.id !== ""
-  );
-}
 
 function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -503,7 +495,6 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     holders,
     credentialStatus,
     credentialState,
-    validPrincipal,
     connectUrl,
     connectorAccess,
   };
