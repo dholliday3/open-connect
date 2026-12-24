@@ -1,4 +1,4 @@
-import type { AuthMode, CatalogSource } from "./catalog.js";
+import type { AuthMode, CatalogSource, ProviderOverrides } from "./catalog.js";
 import type { Sealed } from "./crypto.js";
 import { OpenConnectError } from "./errors.js";
 import { type PermissionLevel, permissionsOf } from "./github.js";
@@ -69,6 +69,36 @@ export interface ApprovalPolicy {
 
 export type { IdentityRule } from "./types.js";
 
+/** One header an MCP server reads a pasted key from. */
+export interface McpKeyHeader {
+  /** The header's name, such as `Authorization` or `X-Api-Key`. */
+  name: string;
+  /** What goes before the key, its space included (`"Bearer "`). Left out, the header is the key alone. */
+  prefix?: string;
+  /** The key's label on the connect form. Default "API key", or the header's name when there are several. */
+  title?: string;
+}
+
+/**
+ * How an MCP server at the connector's own `url` is called when it isn't through OAuth: with a key a
+ * person (or, for an `app` connector, an admin) pastes in the connect form, or with no credential.
+ */
+export type McpAuth =
+  | {
+      type: "key";
+      /** Default: one key, sent as `Authorization: Bearer <key>`. Several headers take a key each. */
+      headers?: McpKeyHeader[];
+    }
+  | { type: "none" };
+
+/** The headers of a `key` server that names none. */
+export const DEFAULT_KEY_HEADERS: readonly McpKeyHeader[] = [{ name: "Authorization", prefix: "Bearer " }];
+
+/** The credential field that holds the key for the header at this place: `apiKey`, then `key2`, `key3`… */
+export function keyField(index: number): string {
+  return index === 0 ? "apiKey" : `key${index + 1}`;
+}
+
 /** Every field an admin sets on a connector, after defaults. */
 export interface ConnectorFields {
   slug: string;
@@ -81,6 +111,8 @@ export interface ConnectorFields {
   specUrl?: string;
   /** A catalog provider whose auth the connector reuses (an MCP entry, or an OAuth or API-key provider). */
   provider?: string;
+  /** MCP servers that don't sign in with OAuth. Left out, open-connect signs in with the server's OAuth. */
+  mcpAuth?: McpAuth;
   authMode: ConnectorAuthMode;
   clientId?: string;
   /**
@@ -186,6 +218,13 @@ export interface ConnectorInput
   privateKey?: string | null;
 }
 
+/**
+ * How a request carries the credential token() returns: `bearer`, as `Authorization: Bearer <token>`;
+ * `authorization`, in the result's `authorization` header with another scheme; `headers`, in other
+ * headers of the result (a key in `X-Api-Key`, say); `none`, there is no credential.
+ */
+export type SendAs = "bearer" | "authorization" | "headers" | "none";
+
 export type ConnectorStatus = "connected" | "not_connected" | "reconsent_required";
 
 /** A connector one principal may use, as listAvailableConnectors returns it. */
@@ -204,6 +243,8 @@ export interface AvailableConnector {
   ownerScope: ConnectorOwnerScope;
   /** MCP: the server URL the token is for. */
   url?: string;
+  /** How a request carries the credential. */
+  sendAs: SendAs;
   /** OpenAPI: where the spec is. */
   specUrl?: string;
   /**
@@ -277,6 +318,12 @@ export const CONNECTOR_LIMITS = {
   appId: 20,
   /** Our choice: a bound on the list of GitHub App permission names. */
   permissions: 100,
+  /** Our choice: more keys than any server we know of asks for (Datadog's takes two). */
+  keyHeaders: 5,
+  /** Our choice: longer than any header name in the pinned catalog. */
+  headerName: 64,
+  /** Our choice: room for an auth scheme and its punctuation, `Token token=`. */
+  keyPrefix: 64,
   /** Our choice: Slack team ids are a "T" and a few letters and digits. */
   slackTeamId: 64,
 } as const;
@@ -295,6 +342,7 @@ const INPUT_KEYS = new Set([
   "url",
   "specUrl",
   "provider",
+  "mcpAuth",
   "authMode",
   "clientId",
   "clientSecret",
@@ -325,6 +373,33 @@ const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a
 const CONFIG_KEY = new RegExp(`^[A-Za-z0-9_-]{1,${CONNECTOR_LIMITS.configKey}}$`);
 // PEM is printable ASCII in lines (RFC 7468 §3).
 const PEM_TEXT = /^[\x20-\x7E\r\n]+$/;
+// RFC 9110 §5.6.2: a header name is a token.
+const HEADER_NAME = new RegExp(`^[A-Za-z0-9!#$%&'*+.^_\`|~-]{1,${CONNECTOR_LIMITS.headerName}}$`);
+/** Headers the MCP transport or HTTP itself sets, so a key in one would break the call or be dropped. */
+const TRANSPORT_HEADERS: ReadonlySet<string> = new Set([
+  "accept",
+  "accept-encoding",
+  "connection",
+  "content-encoding",
+  "content-length",
+  "content-type",
+  "cookie",
+  "expect",
+  "host",
+  "keep-alive",
+  "last-event-id",
+  "mcp-protocol-version",
+  "mcp-session-id",
+  "origin",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+/** Printable ASCII but "$", "{", "}" and "|", which mean something in a catalog template. */
+const KEY_PREFIX = new RegExp(`^[\\x20-\\x23\\x25-\\x7A~]{1,${CONNECTOR_LIMITS.keyPrefix}}$`);
 const SLACK_TEAM = new RegExp(`^T[A-Z0-9]{1,${CONNECTOR_LIMITS.slackTeamId - 1}}$`);
 // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
 const CONTROL = /[\u0000-\u001F\u007F]/;
@@ -458,6 +533,60 @@ function principalOf(value: unknown, field: string): Principal {
   return { type, id: ascii(id, `${field}.id`, CONNECTOR_LIMITS.principalId) };
 }
 
+/** mcpAuth with its defaults filled in. */
+function mcpAuthOf(value: unknown): McpAuth {
+  if (!isRecord(value) || (value.type !== "key" && value.type !== "none")) {
+    throw bad('mcpAuth must be { type: "key", headers? } or { type: "none" }. Leave it out for OAuth.');
+  }
+  if (value.type === "none") {
+    onlyKeys(value, ["type"], 'mcpAuth of type "none"');
+    return { type: "none" };
+  }
+  onlyKeys(value, ["type", "headers"], 'mcpAuth of type "key"');
+  if (value.headers === undefined)
+    return { type: "key", headers: DEFAULT_KEY_HEADERS.map((h) => ({ ...h })) };
+  if (
+    !Array.isArray(value.headers) ||
+    value.headers.length === 0 ||
+    value.headers.length > CONNECTOR_LIMITS.keyHeaders
+  ) {
+    throw bad(`mcpAuth.headers must be a list of 1 to ${CONNECTOR_LIMITS.keyHeaders} headers.`);
+  }
+  const seen = new Set<string>();
+  const headers = value.headers.map((item: unknown, i): McpKeyHeader => {
+    const at = `mcpAuth.headers[${i}]`;
+    if (!isRecord(item)) throw bad(`${at} must be { name, prefix?, title? }.`);
+    onlyKeys(item, ["name", "prefix", "title"], at);
+    const { name, prefix } = item;
+    if (typeof name !== "string" || !HEADER_NAME.test(name)) {
+      throw bad(`${at}.name must be a header name of at most ${CONNECTOR_LIMITS.headerName} characters.`);
+    }
+    if (TRANSPORT_HEADERS.has(name.toLowerCase())) {
+      throw bad(`${at}.name is a header the MCP connection sets itself, so it can't carry a key.`);
+    }
+    if (seen.has(name.toLowerCase())) throw bad("mcpAuth.headers names a header twice.");
+    seen.add(name.toLowerCase());
+    if (prefix !== undefined && prefix !== "") {
+      if (typeof prefix !== "string" || !KEY_PREFIX.test(prefix)) {
+        throw bad(
+          `${at}.prefix must be at most ${CONNECTOR_LIMITS.keyPrefix} printable ASCII characters, without "$", "{", "}" or "|".`,
+        );
+      }
+      // "Bearer" with no space would send "Bearer<key>", which no server reads.
+      if (/[A-Za-z0-9]$/.test(prefix)) {
+        throw bad(`${at}.prefix runs into the key. End it with a space, as in "Bearer ".`);
+      }
+    }
+    const title = text(item.title, `${at}.title`, CONNECTOR_LIMITS.name, true);
+    return {
+      name,
+      ...(prefix !== undefined && prefix !== "" ? { prefix: prefix as string } : {}),
+      ...(title !== undefined ? { title } : {}),
+    };
+  });
+  return { type: "key", headers };
+}
+
 /**
  * Checks the shape of an admin's connector and fills in its defaults. What depends on the engine
  * (the catalog, the URL rules, names taken in code) is checked by the engine. Messages never repeat
@@ -497,6 +626,21 @@ export function parseConnectorInput(value: unknown): {
   }
   if (protocol === "mcp" && v.url === undefined && v.provider === undefined) {
     throw bad("An mcp connector needs url, or provider naming a catalog MCP entry.");
+  }
+  let mcpAuth: McpAuth | undefined;
+  if (v.mcpAuth !== undefined) {
+    if (protocol !== "mcp") throw bad("mcpAuth is for mcp connectors.");
+    if (v.url === undefined || v.provider !== undefined) {
+      throw bad(
+        "mcpAuth needs the server's own url, and no provider: a catalog provider says how it signs in.",
+      );
+    }
+    mcpAuth = mcpAuthOf(v.mcpAuth);
+    for (const field of ["clientId", "clientSecret", "authorizationServer", "exactScopes"]) {
+      if (v[field] !== undefined && v[field] !== null && v[field] !== false) {
+        throw bad(`${field} is for OAuth; leave it out with mcpAuth.`);
+      }
+    }
   }
   if (
     v.provider !== undefined &&
@@ -675,6 +819,7 @@ export function parseConnectorInput(value: unknown): {
     ...(v.url !== undefined ? { url: url(v.url, "url") } : {}),
     ...(v.specUrl !== undefined ? { specUrl: url(v.specUrl, "specUrl") } : {}),
     ...(v.provider !== undefined ? { provider: v.provider as string } : {}),
+    ...(mcpAuth ? { mcpAuth } : {}),
     authMode,
     ...(clientId !== undefined ? { clientId } : {}),
     ...(v.authorizationServer !== undefined
@@ -698,6 +843,30 @@ export function parseConnectorInput(value: unknown): {
   return { fields, clientSecret, privateKey, removedConfig };
 }
 
+/**
+ * A server that takes a pasted key, or nothing, as overrides of the generic MCP entry: the same form,
+ * storage and header templates as a catalog API-key provider, with the server as its own API base.
+ */
+function mcpAuthOverrides(url: string, auth: McpAuth): ProviderOverrides {
+  if (auth.type === "none") return { auth_mode: "NONE", proxy: { base_url: url } };
+  const headers = auth.headers ?? DEFAULT_KEY_HEADERS;
+  return {
+    auth_mode: "API_KEY",
+    proxy: {
+      base_url: url,
+      headers: Object.fromEntries(
+        headers.map(({ name, prefix }, i) => [name, `${prefix ?? ""}\${credentials.${keyField(i)}}`]),
+      ),
+    },
+    credentials: Object.fromEntries(
+      headers.map(({ name, title }, i) => [
+        keyField(i),
+        { title: title ?? (headers.length > 1 ? name : "API key"), secret: true },
+      ]),
+    ),
+  };
+}
+
 /** The connection, tool and grant holders a connector stands for. */
 export function synthesize(
   def: ConnectorFields,
@@ -711,6 +880,7 @@ export function synthesize(
           mcp_server_url: def.url,
           // mcp-generic builds its base URL from connectionConfig, which connectors never set.
           ...(provider === "mcp-generic" ? { proxy: { base_url: def.url } } : {}),
+          ...(def.mcpAuth ? mcpAuthOverrides(def.url, def.mcpAuth) : {}),
         }
       : undefined;
   return {
@@ -797,6 +967,14 @@ export function largestConnectorInput(): Record<string, unknown> {
     url: quoted(L.url),
     specUrl: quoted(L.url),
     provider: "x".repeat(L.provider),
+    mcpAuth: {
+      type: "key",
+      headers: Array.from({ length: L.keyHeaders }, () => ({
+        name: "x".repeat(L.headerName),
+        prefix: quoted(L.keyPrefix),
+        title: "€".repeat(L.name),
+      })),
+    },
     authMode: "user",
     clientId: quoted(L.clientCredential),
     authorizationServer: quoted(L.url),

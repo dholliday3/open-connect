@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { Agent, get } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -860,6 +860,47 @@ describe.skipIf(!url)("service and client (PLAN M8)", () => {
         .toBe(200);
       return { ...run, port, schema, remote: createClient({ url: publicUrl, token: TRIAGE_BOT_TOKEN }) };
     }
+
+    it("prune-audit keeps the config's days, --days wins over it, and it needs one of them", async () => {
+      const { schema, ...run } = await startServing();
+      run.child.kill("SIGTERM");
+      await run.output;
+      const [db] = pools;
+      const count = async () =>
+        Number((await db!.query(`SELECT count(*) FROM "${schema}".audit_events`)).rows[0].count);
+      await db!.query(
+        `INSERT INTO "${schema}".audit_events (at, action, decision)
+         SELECT now() - make_interval(days => d), 'token', 'allowed' FROM unnest(ARRAY[1, 31, 91]) d`,
+      );
+      const file = await writeConfig();
+      const prune = async (config: string, ...args: string[]) => {
+        const env = {
+          PATH: process.env.PATH,
+          DATABASE_URL: url!,
+          OPEN_CONNECT_SCHEMA: schema,
+          LINEAR_CLIENT_SECRET: CLIENT_SECRET,
+          TRIAGE_BOT_TOKEN,
+        };
+        const proc = spawn(process.execPath, [main, "prune-audit", "--config", config, ...args], { env });
+        let text = "";
+        for (const stream of [proc.stdout, proc.stderr]) stream.on("data", (chunk) => (text += chunk));
+        const code = await new Promise((resolve) => proc.on("exit", resolve));
+        return { code, text };
+      };
+      const unset = await prune(file);
+      expect(unset.code).toBe(1);
+      expect(unset.text).toContain("Say how many days of audit events to keep");
+      expect(await count()).toBe(3);
+
+      const config = JSON.parse(await readFile(file, "utf8"));
+      await writeFile(file, JSON.stringify({ ...config, audit: { retentionDays: 90 } }));
+      expect(await prune(file)).toEqual({
+        code: 0,
+        text: `Deleted 1 audit events older than 90 days from ${schema}.\n`,
+      });
+      expect((await prune(file, "--days", "30")).text).toContain("Deleted 1 audit events older than 30 days");
+      expect(await count()).toBe(1);
+    });
 
     it("serves from a JSON config and the environment, and stops on SIGTERM", async () => {
       const { remote, port, ...run } = await startServing();

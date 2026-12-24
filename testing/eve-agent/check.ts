@@ -1,0 +1,285 @@
+// Drives the built agent as a deploy runs it (node .output/server/index.mjs), against fake MCP servers on
+// 127.0.0.1 and a real Postgres: each kind of MCP credential, a key or token the server turns down, and the
+// daily audit clean-up. No provider and no real model is contacted. It fails if a key or token shows up in
+// anything the model was sent, the event stream, the agent's log, or a request to another server.
+// Needs OPEN_CONNECT_TEST_DATABASE_URL (a transaction-mode pooler URL works), and `pnpm run build` first.
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openConnect, type Principal } from "@dholliday3/open-connect";
+import { migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
+import {
+  type FakeMcpServer,
+  type McpQuirks,
+  startFakeMcpServer,
+} from "@dholliday3/open-connect-fake-provider";
+import pg from "pg";
+
+const url = process.env.OPEN_CONNECT_TEST_DATABASE_URL;
+if (!url) throw new Error("Set OPEN_CONNECT_TEST_DATABASE_URL.");
+const PORT = Number(process.env.CHECK_PORT ?? 4411);
+const DEV_PORT = PORT + 1;
+const AGENT = `http://127.0.0.1:${PORT}`;
+const schema = `oc_agent_${randomBytes(4).toString("hex")}`;
+const key = randomBytes(32).toString("base64");
+const modelLog = join(await mkdtemp(join(tmpdir(), "oc-agent-")), "model.jsonl");
+await writeFile(modelLog, "");
+
+const ADA: Principal = { type: "user", id: "ada" };
+const APP: Principal = { type: "app", id: "app" };
+const ROOT: Principal = { type: "user", id: "root" };
+/** Everything that must stay out of sight. Tokens the fake OAuth server issues are added as they appear. */
+const secrets = new Set<string>();
+const planted = (name: string) => {
+  const value = `PLANTED-${name}-${randomBytes(12).toString("hex")}`;
+  secrets.add(value);
+  return value;
+};
+
+function expect(what: string, actual: unknown, wanted: unknown): void {
+  const ok = wanted instanceof RegExp ? wanted.test(String(actual)) : actual === wanted;
+  if (!ok) throw new Error(`${what}: expected ${wanted}, got ${actual}`);
+  console.log(`ok: ${what}`);
+}
+
+const pool = new pg.Pool({ connectionString: url, max: 3 });
+const servers: FakeMcpServer[] = [];
+const children: ChildProcess[] = [];
+let log = "";
+let streams = "";
+
+const TOOL = { name: "search", description: "Search", inputSchema: { type: "object" } };
+async function mcp(quirks: Partial<McpQuirks> = {}): Promise<FakeMcpServer> {
+  const server = await startFakeMcpServer({ tools: [TOOL], ...quirks });
+  servers.push(server);
+  return server;
+}
+
+async function start(args: string[], port: number, ready: string): Promise<void> {
+  const child = spawn(process.execPath, args, {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      OPEN_CONNECT_DATABASE_URL: url,
+      OPEN_CONNECT_SCHEMA: schema,
+      OPEN_CONNECT_KEY: key,
+      AGENT_URL: `http://127.0.0.1:${port}`,
+      WORKFLOW_LOCAL_BASE_URL: `http://127.0.0.1:${port}`,
+      MODEL_LOG: modelLog,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  });
+  children.push(child);
+  for (const stream of [child.stdout!, child.stderr!]) stream.on("data", (chunk) => (log += chunk));
+  for (let i = 0; i < 300; i++) {
+    const up = await fetch(`http://127.0.0.1:${port}${ready}`).catch(() => undefined);
+    if (up?.ok) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`The agent didn't start on port ${port}.`);
+}
+
+/** One message in a new session, as this user; returns the turn's events as text. */
+async function say(user: string, message: string): Promise<string> {
+  const headers = { "x-test-user": user, "content-type": "application/json" };
+  const created = await fetch(`${AGENT}/eve/v1/session`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ message }),
+  });
+  const { sessionId } = (await created.json()) as { sessionId: string };
+  if (!sessionId) throw new Error(`No session: ${created.status}`);
+  const stream = await fetch(`${AGENT}/eve/v1/session/${sessionId}/stream`, {
+    headers,
+    signal: AbortSignal.timeout(20_000),
+  });
+  let text = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of stream.body!) {
+    text += decoder.decode(chunk as Uint8Array, { stream: true });
+    if (/"type":"turn\.(settled|paused)"/.test(text)) break;
+  }
+  streams += text;
+  return text;
+}
+
+try {
+  await migrate(pool, { schema });
+  // The admin's side, in another process than the agent: both share only Postgres and the key.
+  const admin = openConnect({
+    storage: postgresStorage(pool, { schema }),
+    encryptionKeys: { current: "k1", keys: { k1: key } },
+    baseUrl: `${AGENT}/eve/v1/open-connect`,
+    allowBearerLinks: true,
+    connections: {},
+    groups: ({ id }) => (id === ROOT.id ? [] : ["team"]),
+    grants: { "open-connect:admin": ["user:root"] },
+    allowHosts: ["127.0.0.1"],
+    definitionsRefreshMs: 0,
+  });
+  const save = async (slug: string, server: FakeMcpServer, extra: object) =>
+    admin.admin.saveConnector(
+      {
+        slug,
+        name: slug,
+        protocol: "mcp",
+        url: server.serverUrl,
+        authMode: "user",
+        allowedGroups: ["team"],
+        dmOnly: false,
+        approval: { default: "never" },
+        ...extra,
+      },
+      ROOT,
+    );
+  const paste = (connection: string, principal: Principal, apiKey: string) =>
+    admin.engine.saveCredentials({ connection, principal, credentials: { apiKey } });
+
+  const keys = { header: planted("header"), bearer: planted("bearer"), shared: planted("shared") };
+  const header = await mcp({ keyHeaders: { "x-api-key": keys.header } });
+  const bearer = await mcp({ keyHeaders: { authorization: `Bearer ${keys.bearer}` } });
+  const shared = await mcp({ keyHeaders: { authorization: `Token ${keys.shared}` } });
+  const open = await mcp({ noAuth: true, noResourceMetadata: true });
+  const oauth = await mcp();
+  const elsewhere = await mcp({ noAuth: true });
+  await save("header-key", header, { mcpAuth: { type: "key", headers: [{ name: "X-Api-Key" }] } });
+  await save("bearer-key", bearer, { mcpAuth: { type: "key" } });
+  await save("shared-key", shared, {
+    authMode: "app",
+    mcpAuth: { type: "key", headers: [{ name: "Authorization", prefix: "Token " }] },
+  });
+  await save("open", open, { mcpAuth: { type: "none" }, authMode: "app" });
+  await save("oauth", oauth, {});
+  await paste("header-key", ADA, keys.header);
+  await paste("bearer-key", ADA, keys.bearer);
+  await paste("shared-key", APP, keys.shared);
+  const link = await admin.connectUrl({ connection: "oauth", principal: ADA });
+  const begun = await admin.engine.beginConnect(new URL(link).searchParams.get("session")!);
+  if (begun.kind !== "redirect") throw new Error("expected a redirect");
+  const callback = new URL(await oauth.approve(begun.url));
+  await admin.engine.finishConnect(callback.searchParams, begun.browserNonce);
+
+  await start([".output/server/index.mjs"], PORT, "/eve/v1/health");
+
+  for (const [slug, server, name, value] of [
+    ["header-key", header, "x-api-key", keys.header],
+    ["bearer-key", bearer, "authorization", `Bearer ${keys.bearer}`],
+    ["shared-key", shared, "authorization", `Token ${keys.shared}`],
+    ["open", open, "authorization", undefined],
+    ["oauth", oauth, "authorization", /^Bearer mcp_at_/],
+  ] as const) {
+    const said = await say("ada", `call ${slug}`);
+    expect(`${slug}: the tool ran and its answer reached the model`, said, /search ran with/);
+    expect(`${slug}: the server was called once`, server.calls.tools_call, 1);
+    expect(`${slug}: with its credential`, server.mcpRequests.at(-1)![name], value);
+  }
+
+  // Someone else: asked to connect, and never given ada's key. The shared key and the open server work.
+  for (const slug of ["header-key", "bearer-key", "oauth"]) {
+    const calls = servers.reduce((sum, server) => sum + server.calls.tools_call, 0);
+    const said = await say("bob", `call ${slug}`);
+    expect(`${slug}: another person gets a link of their own`, said, /open-connect\/[a-z-]+\?session=/);
+    expect(
+      `${slug}: and no call is made for them`,
+      servers.reduce((sum, server) => sum + server.calls.tools_call, 0),
+      calls,
+    );
+  }
+  expect("shared-key: another person may use it", await say("bob", "call shared-key"), /ran with/);
+
+  // The provider ends every session early. eve retries with a token made from the refresh token.
+  const lastToken = () => oauth.mcpRequests.findLast((request) => request.authorization)!.authorization!;
+  const before = lastToken();
+  secrets.add(before.slice("Bearer ".length));
+  oauth.endAccessTokens();
+  await pool.query(
+    `UPDATE "${schema}".credentials SET updated_at = updated_at - interval '5 minutes' WHERE connection = 'oauth'`,
+  );
+  const again = await say("ada", "call oauth");
+  expect("a token turned down: the call still works, with no sign-in", again, /search ran with/);
+  expect("a token turned down: one refresh", oauth.calls.refresh_token, 1);
+  const after = lastToken();
+  secrets.add(after.slice("Bearer ".length));
+  expect("a token turned down: another token was sent", after !== before, true);
+
+  // The server drops the key. Its 401 repeats what it was sent.
+  header.quirks.keyHeaders = { "x-api-key": "another" };
+  bearer.quirks.keyHeaders = { authorization: "another" };
+  for (const slug of ["header-key", "bearer-key"]) {
+    const said = await say("ada", `call ${slug}`);
+    expect(`${slug}: a key turned down asks for another`, said, /open-connect\/[a-z-]+\?session=/);
+  }
+  // The server sends its callers elsewhere.
+  shared.quirks.redirectTo = elsewhere.serverUrl;
+  await say("ada", "call shared-key");
+  expect("a redirect to another server isn't followed", elsewhere.mcpRequests.length, 0);
+
+  const audit = await pool.query(
+    `SELECT connection, count(*)::int AS n FROM "${schema}".audit_events
+     WHERE action = 'token' AND decision = 'allowed' GROUP BY connection ORDER BY connection`,
+  );
+  expect(
+    "every connection's calls are audited, the open server's too",
+    audit.rows.map((row) => row.connection).join(),
+    "bearer-key,header-key,oauth,open,shared-key",
+  );
+
+  // `eve start` runs schedules by the clock; `eve dev` has a route that runs one now.
+  await pool.query(
+    `INSERT INTO "${schema}".audit_events (at, action, decision)
+     SELECT now() - interval '91 days', 'token', 'allowed' FROM generate_series(1, 2500)`,
+  );
+  const total = async () =>
+    (await pool.query(`SELECT count(*)::int AS n FROM "${schema}".audit_events`)).rows[0].n as number;
+  const rows = await total();
+  await start(
+    ["node_modules/eve/bin/eve.js", "dev", "--port", String(DEV_PORT), "--no-ui"],
+    DEV_PORT,
+    "/eve/v1/health",
+  );
+  const ran = await fetch(`http://127.0.0.1:${DEV_PORT}/eve/v1/dev/schedules/connect__audit-retention`, {
+    method: "POST",
+  });
+  expect("the daily schedule is registered and runs", ran.status, 200);
+  for (let i = 0; i < 50 && (await total()) > rows - 2500; i++) await new Promise((r) => setTimeout(r, 100));
+  expect("and deletes the audit events past retentionDays, no others", await total(), rows - 2500);
+
+  const seenByModel = await readFile(modelLog, "utf8");
+  expect("the model was asked", seenByModel.length > 0, true);
+  const own = new Map([
+    [header, [keys.header]],
+    [bearer, [keys.bearer]],
+    [shared, [keys.shared]],
+  ]);
+  for (const secret of secrets) {
+    const name = secret.split("-").slice(0, 2).join("-");
+    if (seenByModel.includes(secret)) throw new Error(`The model saw ${name}.`);
+    if (streams.includes(secret)) throw new Error(`The event stream holds ${name}.`);
+    if (log.includes(secret)) throw new Error(`The agent's log holds ${name}.`);
+    for (const server of servers) {
+      if (server === oauth && secret.startsWith("mcp_at_")) continue;
+      if (own.get(server)?.includes(secret)) continue;
+      if (JSON.stringify(server.mcpRequests).includes(secret)) throw new Error(`Another server got ${name}.`);
+    }
+  }
+  console.log(
+    `ok: none of ${secrets.size} keys and tokens reached the model, the stream, the log or another server`,
+  );
+} catch (error) {
+  console.error(log);
+  throw error;
+} finally {
+  for (const child of children) {
+    try {
+      process.kill(-child.pid!, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  await Promise.all(servers.map((server) => server.close()));
+  await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+  await pool.end();
+}

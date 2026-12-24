@@ -174,6 +174,21 @@ export function storageConformance(
       expect(await s.takeFlow("new", "oauth_state")).not.toBeNull();
     });
 
+    it("prunes audit events older than a time, oldest first, up to a limit", async () => {
+      const at = (minutes: number) => T + minutes * 60_000;
+      // Written out of order: the oldest go first whatever order they arrived in.
+      for (const minutes of [3, 1, 2, 5, 4]) {
+        await s.appendAudit({ at: at(minutes), action: "token", decision: "allowed" });
+      }
+      const left = async () => (await s.listAudit()).map((event) => event.at).sort((a, b) => a - b);
+      expect(await s.pruneAudit!({ before: at(1), limit: 10 })).toBe(0);
+      expect(await s.pruneAudit!({ before: at(4), limit: 2 })).toBe(2);
+      expect(await left()).toEqual([at(3), at(4), at(5)]);
+      expect(await s.pruneAudit!({ before: at(4), limit: 2 })).toBe(1);
+      expect(await s.pruneAudit!({ before: at(4), limit: 2 })).toBe(0);
+      expect(await left()).toEqual([at(4), at(5)]);
+    });
+
     it("lists audit events newest first, with a limit, keeping only the fields given", async () => {
       const events: AuditEvent[] = [
         {

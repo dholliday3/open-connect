@@ -82,6 +82,7 @@ The client never follows redirects, and a cancelled call, a timeout (`timeoutMs`
 |---|---|
 | `serve` | the default: migrate, then serve |
 | `migrate` | apply pending migrations and exit |
+| `prune-audit` | delete audit events older than `--days`, or the config's `audit.retentionDays`; the service never does it by itself, so run this from a cron |
 | `rotate-key` | re-encrypt every credential with the current key from `OPEN_CONNECT_ENCRYPTION_KEYS`; exits 1 while a row still uses an old key (design §9) |
 | `new-token` | print a new service token and its sha256 |
 

@@ -39,6 +39,8 @@ function make(
       ...tools,
     },
     grants: { read: ["user:alice", "user:bob"], admin: ["user:alice"] },
+    // These entries name real APIs; key-check.test.ts covers the check, against a local one.
+    checkKeys: false,
   });
 }
 

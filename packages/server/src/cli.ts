@@ -1,6 +1,12 @@
 import type { Server, ServerResponse } from "node:http";
 import { parseArgs } from "node:util";
-import { type EncryptionKeys, OpenConnectError, rotateKeys } from "@dholliday3/open-connect";
+import {
+  checkRetentionDays,
+  type EncryptionKeys,
+  OpenConnectError,
+  pruneAudit,
+  rotateKeys,
+} from "@dholliday3/open-connect";
 import { DEFAULT_SCHEMA, migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
 import { serve } from "@hono/node-server";
 import pg from "pg";
@@ -8,12 +14,13 @@ import { hashToken, newToken } from "./callers.ts";
 import { loadConfig, withCatalogEnv } from "./config.ts";
 import { createService } from "./service.ts";
 
-const USAGE = `Usage: open-connect-server [command] [--config <file>]
+const USAGE = `Usage: open-connect-server [command] [--config <file>] [--days <n>]
 
 Commands:
   serve        Apply pending migrations, then serve the API (the default).
   migrate      Apply pending migrations and exit.
   rotate-key   Re-encrypt every credential with the current key; exits 1 while any row uses an old key.
+  prune-audit  Delete audit events older than --days, or the config's audit.retentionDays.
   new-token    Print a new service token and the sha256 to put in the config.
 
 Environment:
@@ -85,6 +92,23 @@ function connectTimeout(env: NodeJS.ProcessEnv): { connectionTimeoutMillis?: num
   return { connectionTimeoutMillis: value };
 }
 
+/** --days, or the config's audit.retentionDays. */
+async function retentionDays(
+  values: { config?: string | undefined; days?: string | undefined },
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  if (values.days !== undefined) return checkRetentionDays(Number(values.days || NaN), "--days");
+  const file = values.config ?? env.OPEN_CONNECT_CONFIG;
+  const days = file ? (await loadConfig(file, env)).audit?.retentionDays : undefined;
+  if (days === undefined) {
+    throw new OpenConnectError(
+      "config_error",
+      "Say how many days of audit events to keep: --days 90, or audit.retentionDays in the config.",
+    );
+  }
+  return checkRetentionDays(days);
+}
+
 function port(env: NodeJS.ProcessEnv): number {
   const value = Number(env.PORT ?? 3000);
   if (!Number.isInteger(value) || value < 0 || value > 65535) {
@@ -128,7 +152,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { config: { type: "string" }, help: { type: "boolean" } },
+    options: { config: { type: "string" }, days: { type: "string" }, help: { type: "boolean" } },
   });
   const command = positionals[0] ?? "serve";
   if (values.help) {
@@ -142,7 +166,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
     );
     return 0;
   }
-  if (command !== "serve" && command !== "migrate" && command !== "rotate-key") {
+  if (command !== "serve" && command !== "migrate" && command !== "rotate-key" && command !== "prune-audit") {
     process.stderr.write(`Unknown command "${command}".\n\n${USAGE}`);
     return 1;
   }
@@ -195,6 +219,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
   }
 
   const keys = command === "rotate-key" ? encryptionKeys(env) : undefined;
+  const days = command === "prune-audit" ? await retentionDays(values, env) : undefined;
   const pool = new pg.Pool({ connectionString: databaseUrl(env), max: 2, ...connectTimeout(env) });
   try {
     if (command === "migrate") {
@@ -204,6 +229,14 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
           ? `Applied migrations ${applied.join(", ")} to ${schema}.\n`
           : `${schema} is up to date.\n`,
       );
+      return 0;
+    }
+    if (days !== undefined) {
+      const { deleted } = await pruneAudit({
+        storage: postgresStorage(pool, { schema }),
+        retentionDays: days,
+      });
+      process.stdout.write(`Deleted ${deleted} audit events older than ${days} days from ${schema}.\n`);
       return 0;
     }
     const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });

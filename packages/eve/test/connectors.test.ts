@@ -30,6 +30,7 @@ import {
   approvalFor,
   connectorConnection,
   connectorConnections,
+  openConnectCredentials,
   type PrincipalMapper,
   toolFilterFor,
 } from "../extension/lib/runtime.js";
@@ -253,8 +254,12 @@ describe("approvalFor", () => {
     );
     expect(mounted(approvalContext("connect__notes__search"))).toBe("not-applicable");
     expect(mounted(approvalContext("connect__notes__delete_note"))).toBe("user-approval");
-    // Without a mount's prefix, or under another connection, it asks every time.
-    expect(mounted(approvalContext("notes__search"))).toBe("user-approval");
+    // eve 1.26 leaves the mount's name out.
+    expect(mounted(approvalContext("notes__search"))).toBe("not-applicable");
+    expect(mounted(approvalContext("notes__delete_note"))).toBe("user-approval");
+    // A mount and a connection both named notes: the stricter of the two readings.
+    expect(mounted(approvalContext("notes__notes__delete_note"))).toBe("user-approval");
+    // Under another connection it asks every time.
     expect(mounted(approvalContext("connect__other__search"))).toBe("user-approval");
     expect(mounted(approvalContext("Connect__notes__search"))).toBe("user-approval");
   });
@@ -613,5 +618,141 @@ describe("connector auth", () => {
     // Granted, but nobody connected the shared credential.
     const missing = await thrown(forAlice.getToken());
     expect((missing as Error & { reason?: string }).reason).toBe("not_connected");
+  });
+});
+
+describe("connectors whose credential isn't an OAuth token", () => {
+  const KEY = "PLANTED-key-0123456789";
+  const who = { type: "user", id: ALICE, issuer: "slack:T1" } as const;
+  type HeadersFn = (ctx: unknown) => Promise<Record<string, string>>;
+
+  function turn(id: string | null, steered = false) {
+    const { session } = dynamicContext(id) as unknown as { session: { auth: Record<string, unknown> } };
+    if (steered) session.auth.steeredBy = [session.auth.current];
+    return { session };
+  }
+
+  async function offered(extra: Partial<ConnectorInput>, quirks: Parameters<typeof startFakeMcpServer>[0]) {
+    const server = await startFakeMcpServer(quirks);
+    servers.push(server);
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(connector({ url: server.serverUrl, ...extra }), root);
+    const [available] = await s.connect.listAvailableConnectors(alice);
+    const definition = defined(connectorConnection(s.connect, available!) ?? undefined) as Defined & {
+      headers?: HeadersFn;
+    };
+    return { s, server, definition };
+  }
+
+  it("sends a shared key in its own header with no eve auth, after the caller's grant check", async () => {
+    const { s, definition } = await offered(
+      { authMode: "app", mcpAuth: { type: "key", headers: [{ name: "X-Api-Key" }] } },
+      { keyHeaders: { "x-api-key": KEY } },
+    );
+    expect(definition.auth).toBeUndefined();
+    const missing = await thrown(definition.headers!(turn(ALICE)));
+    expect(isConnectionAuthorizationFailedError(missing)).toBe(true);
+    await s.connect.engine.saveCredentials({
+      connection: "notes",
+      principal: { type: "app", id: "app" },
+      credentials: { apiKey: KEY },
+    });
+    expect(await definition.headers!(turn(ALICE))).toEqual({ "x-api-key": KEY });
+    for (const refused of [turn(CAROL), turn(null), turn(ALICE, true)]) {
+      const error = await thrown(definition.headers!(refused));
+      expect(isConnectionAuthorizationFailedError(error)).toBe(true);
+      expect(error.message).not.toContain(KEY);
+    }
+  });
+
+  it("keeps eve's sign-in for a person's own key in another header, and never gives eve a bearer token", async () => {
+    const { s, definition } = await offered(
+      { mcpAuth: { type: "key", headers: [{ name: "X-Api-Key" }] } },
+      { keyHeaders: { "x-api-key": KEY } },
+    );
+    const auth = (await (definition.auth as ConnectionAuthResolver)(
+      turn(ALICE) as never,
+    )) as InteractiveAuthorizationDefinition;
+    const call = { principal: who } as Parameters<typeof auth.getToken>[0];
+    expect(isConnectionAuthorizationRequiredError(await thrown(auth.getToken(call)))).toBe(true);
+    expect(isConnectionAuthorizationRequiredError(await thrown(definition.headers!(turn(ALICE))))).toBe(true);
+    const started = (await auth.startAuthorization!({
+      principal: who,
+      callbackUrl: "https://agent.example.com/eve/v1/connections/notes/callback/a1/h1",
+    } as Parameters<NonNullable<typeof auth.startAuthorization>>[0])) as { challenge: { url: string } };
+    const session = new URL(started.challenge.url).searchParams.get("session")!;
+    const begun = await s.connect.engine.beginConnect(session);
+    if (begun.kind !== "form") throw new Error("expected a form");
+    await s.connect.engine.submitForm(begun.formToken, { apiKey: KEY });
+    const done = await auth.completeAuthorization!({
+      principal: who,
+      callback: { params: {}, method: "GET" },
+    } as unknown as Parameters<NonNullable<typeof auth.completeAuthorization>>[0]);
+    // Already expired, so eve asks getToken (which has none to give) rather than send it.
+    expect(done).toEqual({ token: "", expiresAt: 1 });
+    expect(isConnectionAuthorizationRequiredError(await thrown(auth.getToken(call)))).toBe(true);
+    expect(await definition.headers!(turn(ALICE))).toEqual({ "x-api-key": KEY });
+  });
+
+  it("asks a person to connect first when eve can't start the sign-in (another Authorization scheme)", async () => {
+    const mcpAuth = { type: "key", headers: [{ name: "Authorization", prefix: "Token " }] } as const;
+    const { s, definition } = await offered(
+      { mcpAuth: { type: "key", headers: [...mcpAuth.headers] } },
+      { keyHeaders: { authorization: `Token ${KEY}` } },
+    );
+    expect(definition.auth).toBeUndefined();
+    const error = await thrown(definition.headers!(turn(ALICE)));
+    expect(isConnectionAuthorizationFailedError(error)).toBe(true);
+    expect(error.message).toMatch(/connect it on this app's connections page/);
+    await s.connect.engine.saveCredentials({
+      connection: "notes",
+      principal: alice,
+      credentials: { apiKey: KEY },
+    });
+    expect(await definition.headers!(turn(ALICE))).toEqual({ authorization: `Token ${KEY}` });
+    // Someone else joined the turn: eve has no auth here to refuse with, so the bridge does.
+    expect(await thrown(definition.headers!(turn(ALICE, true)))).toMatchObject({ reason: "turn_steered" });
+  });
+
+  it("checks the grant and audits a server with no sign-in, and sends it nothing", async () => {
+    const { s, definition } = await offered({ mcpAuth: { type: "none" } }, { noAuth: true });
+    expect(definition.auth).toBeUndefined();
+    expect(await definition.headers!(turn(ALICE))).toEqual({});
+    expect(isConnectionAuthorizationFailedError(await thrown(definition.headers!(turn(CAROL))))).toBe(true);
+    expect((await s.storage.listAudit({ limit: 2 })).map((e) => [e.action, e.decision])).toEqual([
+      ["token", "refused"],
+      ["token", "allowed"],
+    ]);
+  });
+
+  it("does the same for connections in code, from their catalog entry", async () => {
+    const connect = openConnect({
+      ...setup().connect.engine.options,
+      connections: {
+        keyed: {
+          provider: "render-mcp",
+          overrides: { proxy: { base_url: "https://x.example", headers: { "x-api-key": "${apiKey}" } } },
+        },
+      },
+      tools: { "keyed.use": { connection: "keyed", token: "app", capability: "keyed" } },
+      grants: { keyed: ["group:support"] },
+    });
+    await connect.engine.saveCredentials({
+      connection: "keyed",
+      principal: { type: "app", id: "app" },
+      credentials: { apiKey: KEY },
+    });
+    const options = { connection: "keyed", tool: "keyed.use", perPerson: false } as const;
+    // A function, as the extension passes it: open-connect is built on first use.
+    const made = openConnectCredentials(async () => connect, { ...options, sendAs: "headers" });
+    expect(made.auth).toBeUndefined();
+    expect(await (made.headers as HeadersFn)(turn(ALICE))).toEqual({ "x-api-key": KEY });
+    const broken = openConnectCredentials(() => Promise.reject(new Error(`boom ${KEY}`)), {
+      ...options,
+      sendAs: "headers",
+    });
+    const error = await thrown((broken.headers as HeadersFn)(turn(ALICE)));
+    expect(isConnectionAuthorizationFailedError(error)).toBe(true);
+    expect(error.message).not.toContain(KEY);
   });
 });

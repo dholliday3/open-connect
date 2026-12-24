@@ -117,10 +117,18 @@ export const APPS: OwnedCatalog = {
     spec: {
       display_name: "SendGrid",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.sendgrid.com", headers: { authorization: "Bearer ${apiKey}" } },
+      // Every key may read its own scopes; one that isn't valid gets a 401.
+      proxy: {
+        base_url: "https://api.sendgrid.com",
+        headers: { authorization: "Bearer ${apiKey}" },
+        verification: { endpoints: ["/v3/scopes"] },
+      },
       credentials: { apiKey: { type: "string", title: "API key", secret: true } },
     },
-    source: ["https://www.twilio.com/docs/sendgrid/for-developers/sending-email/api-getting-started"],
+    source: [
+      "https://www.twilio.com/docs/sendgrid/for-developers/sending-email/api-getting-started",
+      "https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access",
+    ],
     verified: true,
     note: "Web API v3 paths are under /v3.",
   },

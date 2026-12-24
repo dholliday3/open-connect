@@ -1,6 +1,6 @@
 # Live smoke tests
 
-`testing/smoke` runs open-connect against real Google, Linear, Notion, Slack and HubSpot accounts. It is opt-in: it runs only when you set `OPEN_CONNECT_SMOKE=1` and a provider's own variables. Otherwise every suite is skipped and `pnpm smoke` exits 0. The root `pnpm test` never runs it; CI doesn't either.
+`testing/smoke` runs open-connect against real Google, Linear, Notion, Slack and HubSpot accounts. It is opt-in: it runs only when you set `OPEN_CONNECT_SMOKE=1` and a provider's own variables. Otherwise every suite is skipped and `pnpm smoke` exits 0. The root `pnpm test` never runs it; CI doesn't either, but for one suite that needs no account: `public-mcp` probes, saves and lists the tools of public MCP servers with no sign-in, and offers a made-up key to one that takes keys. That job never fails a pull request, since the servers are other people's.
 
 Every call it makes is a read: a token refresh, then one identity or introspection call per provider. It creates, changes and deletes nothing at the provider. The provider accounts it needs are free (developer accounts, test workspaces, a Google project in Testing).
 

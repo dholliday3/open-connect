@@ -220,10 +220,61 @@ describe("admin.probeMcp", () => {
   });
 
   it("says when a server needs no sign-in", async () => {
-    const server = await mcpServer({ noAuth: true });
+    const server = await mcpServer({ noAuth: true, noResourceMetadata: true });
     const s = setup({ allowHosts: ["127.0.0.1"] });
     const result = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
     expect(result).toMatchObject({ authRequired: false, status: 200, suggestion: { kind: "no_auth" } });
+    expect(result.suggestion.message).toContain('mcpAuth: { type: "none" }');
+  });
+
+  it("doesn't call a server that answers initialize openly, then wants sign-in, no_auth", async () => {
+    // Published metadata: the server's OAuth is what connect uses, whether or not tools/list is open too.
+    for (const openMethods of [
+      ["initialize", "notifications/initialized"],
+      ["initialize", "notifications/initialized", "tools/list"],
+    ]) {
+      const server = await mcpServer({ openMethods });
+      const s = setup({ allowHosts: ["127.0.0.1"] });
+      const result = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
+      expect(result).toMatchObject({ authRequired: true, status: 200, suggestion: { kind: "dcr" } });
+      expect(result.suggestion.message.includes("without sign-in")).toBe(openMethods.length === 3);
+    }
+    // No metadata: a key server.
+    const keyed = await mcpServer({
+      openMethods: ["initialize", "notifications/initialized"],
+      keyHeaders: { "x-api-key": "k" },
+    });
+    const s = setup({ allowHosts: ["127.0.0.1"] });
+    const result = await s.connect.admin.probeMcp(keyed.serverUrl, { actor: root });
+    expect(result).toMatchObject({ authRequired: true, status: 200, suggestion: { kind: "key" } });
+  });
+
+  it("suggests a pasted key for a server that refuses without a credential and publishes no OAuth", async () => {
+    for (const deniedStatus of [401, 403]) {
+      const server = await mcpServer({ keyHeaders: { authorization: "Bearer k" }, deniedStatus });
+      const s = setup({ allowHosts: ["127.0.0.1"] });
+      const result = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
+      expect(result).toMatchObject({
+        authRequired: true,
+        status: deniedStatus,
+        suggestion: { kind: "key" },
+      });
+      expect(result.problem).toBeUndefined();
+    }
+  });
+
+  it("says it can't tell when an open server's metadata can't be read", async () => {
+    const server = await mcpServer({ noAuth: true });
+    const s = setup({
+      allowHosts: ["127.0.0.1"],
+      fetch: (async (input: string, init?: RequestInit) =>
+        input.includes("/.well-known/")
+          ? new Response("down", { status: 503 })
+          : fetch(input, init)) as typeof fetch,
+    });
+    const result = await s.connect.admin.probeMcp(server.serverUrl, { actor: root });
+    expect(result.suggestion.kind).toBe("unsupported");
+    expect(result.problem).toBeDefined();
   });
 
   it("lets a person probe for a personal connector on a public address", async () => {

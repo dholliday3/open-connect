@@ -12,6 +12,7 @@ import {
   type Principal,
   parsePrincipal,
   principalKey,
+  type SendAs,
   type ToolFilter,
 } from "@dholliday3/open-connect";
 import {
@@ -26,7 +27,9 @@ import {
   type DynamicContext,
   defineMcpClientConnection,
   defineOpenAPIConnection,
+  type HeadersDefinition,
   type InteractiveAuthorizationDefinition,
+  isConnectionAuthorizationFailedError,
   type TokenResult,
   type ToolFilterDefinition,
 } from "eve/connections";
@@ -163,18 +166,26 @@ async function resolve(connect: ConnectSource): Promise<OpenConnect> {
   return typeof connect === "function" ? connect() : connect;
 }
 
-/** eve auth that refuses every token because open-connect couldn't be built: a config_error says why. */
-function unavailableAuth(connection: string, error: unknown): AuthorizationDefinition {
+function unavailableError(connection: string, error: unknown): ConnectionAuthorizationFailedError {
   const config = error instanceof OpenConnectError && error.code === "config_error";
-  const refusal = new ConnectionAuthorizationFailedError(connection, {
+  return new ConnectionAuthorizationFailedError(connection, {
     message: config ? error.message : `open-connect isn't available for ${connection}. Try again.`,
     reason: config ? "config_error" : "unavailable",
     retryable: !config,
   });
+}
+
+/** eve auth that refuses every token because open-connect couldn't be built: a config_error says why. */
+function unavailableAuth(connection: string, error: unknown): AuthorizationDefinition {
+  const refusal = unavailableError(connection, error);
   return { principalType: "app", displayName: connection, getToken: () => Promise.reject(refusal) };
 }
 
 function authForTool(connect: OpenConnect, options: OpenConnectAuthOptions): ConnectionAuthDefinition {
+  return toolBridge(connect, options).auth;
+}
+
+function toolBridge(connect: OpenConnect, options: OpenConnectAuthOptions): Bridge {
   const { connection, tool: toolName } = options;
   const tools = connect.engine.options.tools ?? {};
   const tool = Object.hasOwn(tools, toolName) ? tools[toolName] : undefined;
@@ -185,7 +196,7 @@ function authForTool(connect: OpenConnect, options: OpenConnectAuthOptions): Con
       `Tool "${toolName}" uses connection "${tool.connection}", not "${connection}".`,
     );
   }
-  return authFor(connect, {
+  return bridge(connect, {
     connection,
     toolName,
     shared: tool.token !== "user",
@@ -194,6 +205,82 @@ function authForTool(connect: OpenConnect, options: OpenConnectAuthOptions): Con
     toolFilterEnforced: false,
   });
 }
+
+export interface OpenConnectCredentialsOptions extends OpenConnectAuthOptions {
+  /** How the server reads the credential, as `sendAsOf` from open-connect says for the connection's catalog entry. */
+  sendAs: SendAs;
+  /** The tool uses each person's own credential (`token: "user"`), not the shared one. */
+  perPerson: boolean;
+}
+
+/** What to spread into `defineMcpClientConnection` or `defineOpenAPIConnection`. */
+export interface EveCredentials {
+  auth?: ConnectionAuthDefinition;
+  headers?: HeadersDefinition;
+}
+
+/**
+ * {@link openConnectAuth} for a server that may not read a bearer token: eve sends `auth` as
+ * `Authorization: Bearer <token>` only, so a key in another header goes in `headers`, and a server with
+ * no sign-in gets no `auth` at all. Either way every request runs `connect.token()` first, so the grant
+ * check and the audit event stay.
+ *
+ * A person's own key in `X-Api-Key` keeps eve's sign-in. One in `Authorization` with another scheme
+ * can't: eve refuses that header beside `auth`, so the person must connect before they ask.
+ */
+export function openConnectCredentials(
+  connect: ConnectSource,
+  options: OpenConnectCredentialsOptions,
+): EveCredentials {
+  const { sendAs, perPerson } = options;
+  if (sendAs === "bearer") return { auth: openConnectAuth(connect, options) };
+  const built = async (): Promise<Bridge> => {
+    let ready: OpenConnect;
+    try {
+      ready = await resolve(connect);
+    } catch (error) {
+      throw unavailableError(options.connection, error);
+    }
+    return toolBridge(ready, options);
+  };
+  return credentialsOf(sendAs, perPerson, options.connection, built);
+}
+
+function credentialsOf(
+  sendAs: Exclude<SendAs, "bearer">,
+  perPerson: boolean,
+  connection: string,
+  built: () => Bridge | Promise<Bridge>,
+): EveCredentials {
+  const headers: HeadersDefinition = async (ctx) => (await built()).headers(ctx, sendAs);
+  if (sendAs !== "headers" || !perPerson) return { headers };
+  const signIn = async (ctx: SessionContext) => {
+    const { auth } = await built();
+    return (typeof auth === "function" ? await auth(ctx) : auth) as InteractiveAuthorizationDefinition;
+  };
+  return {
+    headers,
+    auth: async (ctx) => {
+      const interactive = await signIn(ctx);
+      return {
+        ...interactive,
+        // eve would send any token as a bearer token. With none it asks `headers`, which says when to sign in.
+        getToken: () => Promise.reject(new ConnectionAuthorizationRequiredError(connection)),
+        completeAuthorization: async (opts) => {
+          await interactive.completeAuthorization(opts);
+          return { token: "", expiresAt: 1 };
+        },
+      };
+    },
+  };
+}
+
+/** How many principals' last tokens a bridge remembers, to name one the provider turned down. */
+const MAX_REMEMBERED = 1000;
+/** How long eve is refused a turned-down token before replacing it is tried again: as open-connect's own retry wait. */
+const REPLACE_RETRY_MS = 60_000;
+
+type Mode = "user" | "app" | "complete" | "direct";
 
 interface AuthSpec {
   connection: string;
@@ -206,7 +293,13 @@ interface AuthSpec {
   toolFilterEnforced: boolean;
 }
 
-function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition {
+/** One open-connect tool as eve sees it: its connection auth, and its credential as request headers. */
+interface Bridge {
+  auth: ConnectionAuthDefinition;
+  headers(ctx: SessionContext, sendAs: Exclude<SendAs, "bearer">): Promise<Record<string, string>>;
+}
+
+function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
   const { connection, toolName, displayName, map } = spec;
 
   function report(error: Error): void {
@@ -240,57 +333,140 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
   /**
    * Refusals become eve errors. Messages are open-connect's own, which never carry a secret.
    * `user`: a refusal the person can fix by connecting asks eve for a sign-in. `complete`: just after
-   * a sign-in, every refusal is final, so eve doesn't ask again in a loop.
+   * a sign-in, every refusal is final, so eve doesn't ask again in a loop. `direct`: a person's own
+   * credential eve can't start a sign-in for.
    */
-  function eveError(error: unknown, mode: "user" | "app" | "complete"): Error {
+  function eveError(error: unknown, mode: Mode): Error {
     if (!isRefusal(error)) {
       return failed("unavailable", `Couldn't get a ${displayName} token. Try again.`, mode !== "complete");
     }
     if (mode === "user" && SIGN_IN.has(error.code)) {
       return new ConnectionAuthorizationRequiredError(connection, { message: error.message });
     }
+    if (mode === "direct" && SIGN_IN.has(error.code)) {
+      return failed(
+        error.code,
+        `${displayName} isn't connected for this person, and eve can't start its sign-in. They can connect it on this app's connections page, then ask again.`,
+      );
+    }
     return failed(error.code, error.message, mode !== "complete" && RETRYABLE.has(error.code));
   }
 
-  async function token(principal: Principal, mode: "user" | "app" | "complete"): Promise<TokenResult> {
+  async function issue(principal: Principal, mode: Mode, rejectedToken?: string) {
     try {
-      const result = await connect.token({
+      return await connect.token({
         connection,
         principal,
         tool: toolName,
         ...(spec.toolFilterEnforced ? { toolFilterEnforced: true } : {}),
+        ...(rejectedToken !== undefined ? { rejectedToken } : {}),
       });
-      return result.expiresAt === undefined
-        ? { token: result.token }
-        : { token: result.token, expiresAt: result.expiresAt };
     } catch (error) {
       throw eveError(error, mode);
     }
   }
 
+  /** A token the provider turned down; `failed`, once replacing it failed for a reason that may pass. */
+  interface TurnedDown {
+    token: string;
+    failed?: { error: unknown; until: number };
+  }
+  // The last token given to eve for each principal, and those the provider has since turned down.
+  const given = new Map<string, string>();
+  const rejected = new Map<string, TurnedDown>();
+  function remember<T>(entries: Map<string, T>, key: string, value: T): void {
+    entries.delete(key);
+    entries.set(key, value);
+    // Our choice: enough for everyone in a busy process, and few enough not to grow without end.
+    if (entries.size > MAX_REMEMBERED) entries.delete(entries.keys().next().value!);
+  }
+
+  async function token(principal: Principal, mode: Mode, rejectedToken?: string): Promise<TokenResult> {
+    const result = await issue(principal, mode, rejectedToken);
+    remember(given, principalKey(principal), result.token);
+    return result.expiresAt === undefined
+      ? { token: result.token }
+      : { token: result.token, expiresAt: result.expiresAt };
+  }
+
+  /**
+   * On a 401 eve calls `evict`, asks for a token again and retries the call once. eve doesn't say which
+   * token it was, so the last one given to it is meant. The next `getToken` names that token to
+   * open-connect, which makes another where it can (a refresh token, a login, client credentials), and
+   * otherwise ignores a token it has replaced already or one made in the last minute.
+   */
+  async function evict(who: EveCaller, person: boolean): Promise<void> {
+    // eve wants no error from here; getToken gives the same one.
+    const principal = await principalFor(who, person).catch(() => undefined);
+    const last = principal && given.get(principalKey(principal));
+    if (principal && last !== undefined) remember(rejected, principalKey(principal), { token: last });
+  }
+
+  async function retoken(principal: Principal, mode: Mode): Promise<TokenResult> {
+    const key = principalKey(principal);
+    let named = rejected.get(key);
+    if (named?.failed) {
+      // Not asked again on every call meanwhile. After that the token gets another chance: the 401 may have passed.
+      if (connect.engine.now() < named.failed.until) throw named.failed.error;
+      rejected.delete(key);
+      named = undefined;
+    }
+    try {
+      const result = await token(principal, mode, named?.token);
+      // Named until then, so calls that ask meanwhile get the new one too. A later evict may have named another.
+      if (rejected.get(key) === named) rejected.delete(key);
+      return result;
+    } catch (error) {
+      if (named && rejected.get(key) === named) {
+        if (isConnectionAuthorizationFailedError(error) && error.retryable) {
+          named.failed = { error, until: connect.engine.now() + REPLACE_RETRY_MS };
+        } else rejected.delete(key);
+      }
+      throw error;
+    }
+  }
+
+  /** eve added steering in 1.4.0; before that no one else can steer a turn. */
+  function steered(ctx: SessionContext): boolean {
+    return !!(ctx.session.auth as { steeredBy?: readonly unknown[] }).steeredBy?.length;
+  }
+  const steeredRefusal = () =>
+    failed(
+      "turn_steered",
+      `Another person joined this turn, so ${displayName} can't be used until the caller sends a message.`,
+    );
+
+  async function headers(ctx: SessionContext, sendAs: Exclude<SendAs, "bearer">) {
+    const person = !spec.shared && sendAs !== "none";
+    // Whoever's credential it is: eve's own check covers only what goes through its auth.
+    if (steered(ctx)) throw steeredRefusal();
+    const mode = !person ? "app" : sendAs === "headers" ? "user" : "direct";
+    return (await issue(await principalFor(caller(ctx), person), mode)).headers;
+  }
+
   if (spec.shared) {
-    return (ctx) => {
-      // eve added steering in 1.4.0; before that no one else can steer a turn.
-      if ((ctx.session.auth as { steeredBy?: readonly unknown[] }).steeredBy?.length) {
-        const refusal = failed(
-          "turn_steered",
-          `Another person joined this turn, so ${displayName} can't be used until the caller sends a message.`,
-        );
+    const auth: ConnectionAuthResolver = (ctx) => {
+      if (steered(ctx)) {
+        const refusal = steeredRefusal();
         return { principalType: "app", displayName, getToken: () => Promise.reject(refusal) };
       }
       const who = caller(ctx);
       return {
         principalType: "app",
         displayName,
-        getToken: async () => token(await principalFor(who, false), "app"),
+        getToken: async () => retoken(await principalFor(who, false), "app"),
+        evict: () => evict(who, false),
       };
     };
+    return { auth, headers };
   }
 
   const interactive = (current: SessionAuthContext | null): InteractiveAuthorizationDefinition => ({
     principalType: "user",
     displayName,
-    getToken: async ({ principal }) => token(await principalFor(withLogin(principal, current), true), "user"),
+    getToken: async ({ principal }) =>
+      retoken(await principalFor(withLogin(principal, current), true), "user"),
+    evict: ({ principal }) => evict(withLogin(principal, current), true),
     async startAuthorization({ principal, callbackUrl }) {
       const who = await principalFor(withLogin(principal, current), true);
       if (!connect.engine.hasConnectFlow(connection)) {
@@ -325,11 +501,15 @@ function authFor(connect: OpenConnect, spec: AuthSpec): ConnectionAuthDefinition
         const reason = ERROR_CODE.test(code) ? code : "provider_error";
         throw failed(reason, `${displayName} wasn't connected (${reason}). Ask again for a new link.`);
       }
-      return token(await principalFor(withLogin(principal, current), true), "complete");
+      const who = await principalFor(withLogin(principal, current), true);
+      rejected.delete(principalKey(who));
+      return token(who, "complete");
     },
   });
   // Only a mapping of the host's own can read the login, which eve gives a resolver.
-  return map === evePrincipal ? interactive(null) : (ctx) => interactive(ctx.session.auth.current);
+  const auth: ConnectionAuthDefinition =
+    map === evePrincipal ? interactive(null) : (ctx) => interactive(ctx.session.auth.current);
+  return { auth, headers };
 }
 
 /**
@@ -368,14 +548,14 @@ const TOOL_SEPARATOR = "__";
 const MOUNT_NAME = /^[a-z][a-z0-9-]*$/;
 
 /**
- * The tool name without the mount's prefix. eve names a dynamic connection from an extension
- * `<mount>__<name>` (eve 1.16.0, `namedEntries`), so its tools are `<mount>__<name>__<tool>`.
- * A name with no mount prefix comes back empty, so it matches no connection.
+ * What the tool's name may be on its own connection. Up to 1.25 eve names a dynamic connection from an
+ * extension `<mount>__<name>`, so its tools are `<mount>__<name>__<tool>`; from 1.26 it leaves the mount
+ * out. A mount can have a connection's own name, so both readings count.
  */
-function ownName(toolName: string, mounted: boolean): string {
-  if (!mounted) return toolName;
-  const at = toolName.indexOf(TOOL_SEPARATOR);
-  return at > 0 && MOUNT_NAME.test(toolName.slice(0, at)) ? toolName.slice(at + TOOL_SEPARATOR.length) : "";
+function ownNames(toolName: string, mounted: boolean): string[] {
+  const at = mounted ? toolName.indexOf(TOOL_SEPARATOR) : -1;
+  if (at <= 0 || !MOUNT_NAME.test(toolName.slice(0, at))) return [toolName];
+  return [toolName, toolName.slice(at + TOOL_SEPARATOR.length)];
 }
 
 /** eve's own policy for one open-connect approval mode. */
@@ -461,7 +641,8 @@ function approvalModes(
  * renames operations, and a name eve changed can only make approval stricter than the default (see
  * docs/eve.md). A tool name that doesn't start with `<connectionName>__` (so isn't this
  * connection's) asks every time. `mounted`: the connection comes from an extension's dynamic
- * connections, so eve puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
+ * connections, so eve up to 1.25 puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
+ * A name that can be read with and without a mount gets the stricter mode.
  */
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & {
@@ -475,9 +656,9 @@ export function approvalFor(
   const policies = new Map<ApprovalMode, ApprovalPolicy>();
   const strict = always();
   return (ctx: ApprovalContext) => {
-    const own = ownName(ctx.toolName, options.mounted === true);
-    if (!own.startsWith(prefix)) return strict(ctx);
-    const mode = modeOf(own.slice(prefix.length));
+    const own = ownNames(ctx.toolName, options.mounted === true).filter((name) => name.startsWith(prefix));
+    if (own.length === 0) return strict(ctx);
+    const mode = strictest(...own.map((name) => modeOf(name.slice(prefix.length))));
     let policy = policies.get(mode);
     if (!policy) {
       policy = policyOf(mode);
@@ -545,7 +726,7 @@ export function connectorConnection(
 ): DynamicConnectionDefinition | null {
   const connectionName = options.connectionName ?? connector.slug;
   const filter = toolFilterFor(connector);
-  const auth = authFor(connect, {
+  const made = bridge(connect, {
     connection: connector.slug,
     toolName: connector.slug,
     shared: connector.authMode !== "user",
@@ -553,11 +734,18 @@ export function connectorConnection(
     map: options.principal ?? evePrincipal,
     toolFilterEnforced: true,
   });
+  // For an OpenAPI connector eve moves the bearer token to where the spec's security scheme wants it.
+  const told = connector.sendAs ?? "bearer";
+  const sendAs = connector.protocol === "mcp" || told === "none" ? told : "bearer";
+  const credentials =
+    sendAs === "bearer"
+      ? { auth: made.auth }
+      : credentialsOf(sendAs, connector.authMode === "user", connector.slug, () => made);
   const common = {
     description: options.description ?? connector.description ?? connector.name,
     instanceKey: `open-connect:${connector.slug}:${connector.id}`,
     approval: approvalFor(connector, connectionName, { mounted: options.mounted === true }),
-    auth,
+    ...credentials,
   };
   if (connector.protocol === "mcp") {
     if (!connector.url) return null;

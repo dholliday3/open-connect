@@ -59,6 +59,8 @@ export function setup(extra: Partial<OpenConnectOptions> & { server?: FakeMcpSer
     now: () => new Date(clock.now),
     onError: (error) => errors.push(error),
     definitionsRefreshMs: 0,
+    // Typed keys are tried against the provider; key-check.test.ts turns that on, with a fake one.
+    checkKeys: false,
     ...rest,
   });
   return { connect, storage, clock, errors, keys };

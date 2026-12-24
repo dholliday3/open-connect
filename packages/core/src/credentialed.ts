@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { FieldSchema, JwtTemplate, ProviderSpec, ResolvedProvider } from "./catalog.js";
 import { isRefusal, OpenConnectError } from "./errors.js";
 import { JWS_ALGORITHMS, jwtExpiry, signJwt } from "./jwt.js";
+import { misplacedKeyMessage } from "./key-placement.js";
 import { PROVIDER_TIMEOUT_MS, ProviderCallError, readMetadata, readPath } from "./provider-http.js";
 import { fillUrl } from "./template.js";
 
@@ -460,7 +461,7 @@ export function credentialedProblem(
     return "connectionConfig.allowSelfSignedCert is true, but open-connect always checks the provider's TLS certificate.";
   }
   if (entry.proxy?.query && Object.keys(entry.proxy.query).length > 0) {
-    return `${where("proxy.query")} puts the credential in the API's query string; open-connect hands out headers, so this provider needs its own code.`;
+    return misplacedKeyMessage(`proxy.query.${Object.keys(entry.proxy.query)[0]}`, "the request's URL");
   }
   const templates: [string, string][] = [
     ...strings(entry.token_url, "token_url"),

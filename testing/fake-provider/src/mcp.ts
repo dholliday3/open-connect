@@ -29,6 +29,17 @@ export interface McpQuirks {
   issParameter: boolean;
   /** The MCP endpoint answers without a token. */
   noAuth: boolean;
+  /** Without a credential, answer only these JSON-RPC methods (a server that challenges later calls). */
+  openMethods: string[];
+  /**
+   * The server takes API keys, not OAuth tokens: the exact header values it wants, by lower-case name.
+   * It then publishes no OAuth metadata and its 401 carries no hint.
+   */
+  keyHeaders?: Record<string, string>;
+  /** Answer every MCP request with a redirect here. */
+  redirectTo?: string;
+  /** The status for a request without a good credential. Default 401. */
+  deniedStatus: number;
   /** Serve the protected-resource metadata only at /meta/prm, named by the 401's WWW-Authenticate hint. */
   hintedMetadata: boolean;
   /** The URL the 401's WWW-Authenticate hint names instead of the server's own metadata URL. */
@@ -73,11 +84,16 @@ export interface FakeMcpServer {
     refresh_token: number;
     initialize: number;
     tools_list: number;
+    tools_call: number;
     unauthenticated: number;
   };
+  /** The headers of every request to the MCP endpoint, in order. */
+  mcpRequests: Record<string, string>[];
   clients: Map<string, Client>;
   /** Drops every registered client, as an authorization server that lost or expired them. */
   forgetClients(): void;
+  /** Ends every access token before its time, as a provider that closed the sessions. Refresh tokens stay. */
+  endAccessTokens(): void;
   /** Follows an authorize URL like a person clicking Allow, and returns the callback URL. */
   approve(authorizeUrl: string): Promise<string>;
   close(): Promise<void>;
@@ -98,6 +114,8 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     responseTypes: ["code"],
     issParameter: false,
     noAuth: false,
+    openMethods: [],
+    deniedStatus: 401,
     hintedMetadata: false,
     tools: [],
     endlessPages: false,
@@ -116,9 +134,11 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     refresh_token: 0,
     initialize: 0,
     tools_list: 0,
+    tools_call: 0,
     unauthenticated: 0,
   };
   const sessions = new Set<string>();
+  const mcpRequests: Record<string, string>[] = [];
   let url = "";
   const resource = () => q.resource ?? `${url}/mcp`;
 
@@ -249,12 +269,30 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     return send(response, 200, padded, "application/json", headers);
   }
 
-  async function handleRpc(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  /** Whether the request carries what the server wants: its keys, or a live OAuth token. */
+  function authorized(request: IncomingMessage): boolean {
+    if (q.noAuth) return true;
+    if (q.keyHeaders) {
+      return Object.entries(q.keyHeaders).every(([name, value]) => request.headers[name] === value);
+    }
+    const held = accessTokens.get((request.headers.authorization ?? "").replace(/^Bearer /, ""));
+    return !!held && held.expiresAt >= Date.now() && held.resource === resource();
+  }
+
+  async function handleRpc(
+    request: IncomingMessage,
+    response: ServerResponse,
+    challenge: () => void,
+  ): Promise<void> {
+    const allowed = authorized(request);
+    if (!allowed && q.openMethods.length === 0) return challenge();
+    if (request.method === "GET") return send(response, 200, { ok: true });
     if (request.method === "DELETE") {
       sessions.delete(String(request.headers["mcp-session-id"]));
       return send(response, 200, "", "text/plain");
     }
     const message = JSON.parse(await readBody(request)) as Record<string, unknown>;
+    if (!allowed && !q.openMethods.includes(String(message.method))) return challenge();
     if (message.method === "initialize") {
       calls.initialize++;
       const session = token("session");
@@ -299,6 +337,15 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
         result: { tools: page, ...(more ? { nextCursor: String(start + size) } : {}) },
       });
     }
+    if (message.method === "tools/call") {
+      calls.tools_call++;
+      const { name, arguments: args } = message.params as { name?: string; arguments?: unknown };
+      return rpcAnswer(response, {
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { content: [{ type: "text", text: `${name} ran with ${JSON.stringify(args ?? {})}` }] },
+      });
+    }
     return rpcAnswer(response, {
       jsonrpc: "2.0",
       id: message.id,
@@ -311,7 +358,7 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     void (async () => {
       const metadataPath = q.hintedMetadata ? "/meta/prm" : "/.well-known/oauth-protected-resource";
       if (request.method === "GET" && path === metadataPath) {
-        if (q.noResourceMetadata) return send(response, 404, { error: "not_found" });
+        if (q.noResourceMetadata || q.keyHeaders) return send(response, 404, { error: "not_found" });
         return send(response, 200, {
           resource: resource(),
           authorization_servers: [q.authorizationServer ?? url],
@@ -371,15 +418,29 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
       }
       if (request.method === "POST" && path === "/token") return handleToken(request, response);
       if (path === "/mcp") {
-        const held = accessTokens.get((request.headers.authorization ?? "").replace(/^Bearer /, ""));
-        if (!q.noAuth && (!held || held.expiresAt < Date.now() || held.resource !== resource())) {
-          calls.unauthenticated++;
-          return send(response, 401, { error: "invalid_token" }, "application/json", {
-            "www-authenticate": `Bearer resource_metadata="${q.metadataHint ?? `${url}${metadataPath}`}"`,
-          });
+        mcpRequests.push(
+          Object.fromEntries(Object.entries(request.headers).map(([name, value]) => [name, String(value)])),
+        );
+        if (q.redirectTo) {
+          response.writeHead(307, { location: q.redirectTo });
+          return response.end();
         }
-        if (request.method === "GET") return send(response, 200, { ok: true });
-        return handleRpc(request, response);
+        return handleRpc(request, response, () => {
+          calls.unauthenticated++;
+          // Echoes the key, to prove open-connect never passes the body on.
+          const sent = Object.keys(q.keyHeaders ?? {}).map((name) => request.headers[name]);
+          send(
+            response,
+            q.deniedStatus,
+            { error: "invalid_token", sent },
+            "application/json",
+            q.keyHeaders
+              ? {}
+              : {
+                  "www-authenticate": `Bearer resource_metadata="${q.metadataHint ?? `${url}${metadataPath}`}"`,
+                },
+          );
+        });
       }
       return send(response, 404, { error: "not_found" });
     })().catch(() => send(response, 500, { error: "server_error" }));
@@ -392,8 +453,10 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     serverUrl: `${url}/mcp`,
     quirks: q,
     calls,
+    mcpRequests,
     clients,
     forgetClients: () => clients.clear(),
+    endAccessTokens: () => accessTokens.clear(),
     async approve(authorizeUrl) {
       const page = await fetch(authorizeUrl);
       if (!page.ok) throw new Error(`authorize page answered ${page.status}: ${await page.text()}`);

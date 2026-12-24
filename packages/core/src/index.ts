@@ -1,3 +1,4 @@
+export { type AuditOptions, checkRetentionDays, type PruneAuditResult, pruneAudit } from "./audit.js";
 export type {
   AuthMode,
   CatalogOptions,
@@ -26,8 +27,11 @@ export {
   connectorCapability,
   type IdentityRule,
   largestConnectorInput,
+  type McpAuth,
+  type McpKeyHeader,
   OPENAPI_TOOL_NAME_MAX,
   openApiToolName,
+  type SendAs,
   type ToolFilter,
 } from "./connectors.js";
 export {
@@ -44,6 +48,7 @@ export { DEFAULT_DEFINITIONS_REFRESH_MS, FLOW_TTL_MS, FORM_MODES } from "./engin
 export type { OpenConnectErrorCode, RefusalCode, RefusalDetails } from "./errors.js";
 export { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 export { type InstallationInfo, type InstallationLookup, MAX_TOKEN_REPOSITORIES } from "./github.js";
+export { sendAsOf } from "./key-placement.js";
 export type { McpProbe, McpSuggestionKind } from "./mcp.js";
 export { BlockedUrl, createGuardedFetch, GuardedFetchError, type GuardedFetchOptions } from "./net.js";
 export { type ConnectionInfo, type OpenConnect, openConnect } from "./open-connect.js";

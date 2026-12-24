@@ -56,8 +56,9 @@ That file is all the code. The extension adds:
 | What | Where |
 |---|---|
 | the connect routes a person's browser goes through (Continue, the provider, the callback) | `GET` and `POST /eve/v1/open-connect/:path` |
-| one eve connection per `eveConnections` entry, with open-connect's auth | `connect__<name>`, tools `connect__<name>__<tool>` |
-| the self-serve connectors each caller may use, with `connectors: true` | `connect__<slug>` |
+| one eve connection per `eveConnections` entry, with open-connect's auth | `connect__<name>`, tools `connect__<name>__<tool>`; from eve 1.26, `<name>` and `<name>__<tool>` |
+| the self-serve connectors each caller may use, with `connectors: true` | `connect__<slug>`; from eve 1.26, `<slug>` |
+| a daily clean-up of old audit events, which does nothing unless you set `audit: { retentionDays }` | the schedule `connect__audit-retention`, 03:17 (UTC on Vercel, the server's time zone elsewhere) |
 | eve's sign-in callback origins, added to the allowed return origins | read from `VERCEL_*` and `WORKFLOW_LOCAL_BASE_URL`, as eve does |
 | its tables, created on first use | the `open_connect` schema, or `schema` |
 
@@ -65,7 +66,9 @@ Every mount option besides those is open-connect's own ([setup.md, step 5](setup
 
 - **Name the mount anything but a connection's name.** eve reserves every name that starts with `<connection>__`, so a mount called `linear.ts` next to a `linear` connection is refused at build.
 - **One eve connection per open-connect tool.** For read and write with different grants, add two entries, for example `linear` and `linear-write`.
-- **A tool's token goes in `Authorization: Bearer`.** A provider that wants another header needs a connection you write yourself (below).
+- **A credential goes where the provider reads it.** An OAuth token or bearer key goes in `Authorization: Bearer`, a key with a header of its own (`X-Api-Key`) in that header, and a server with no sign-in gets nothing. eve asks the person to connect in each case but one: a person's own key in `Authorization` with another scheme (`Token …`, Basic). eve can't start a sign-in for that one, so they connect it first, on your app's connections page or with a link from `connect.connectUrl()`.
+- **A token the provider turns down is replaced.** On a 401 eve asks again, and open-connect refreshes the token before it answers, so the call goes on. When there is nothing to refresh with, the person is asked to connect again.
+- **Old audit events.** Every tool call writes one, and by default they are all kept. `audit: { retentionDays: 90 }` in the mount deletes older ones once a day ([setup.md](setup.md#audit-retention)). To change the time, put your own `schedules/audit-retention.ts` in the mount directory.
 - **`onReady`** gets the built open-connect, if your own tools or an admin page need `connect.token()`, `connect.audit` or `connect.admin`.
 
 ## 3. Set the env vars
@@ -241,7 +244,7 @@ A tool with `token: "bot"` or `"app"` uses one credential held by `app:app`. The
 
 ## Self-serve connectors
 
-Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or `connectors: { includePersonal, filter }`, and every turn the agent gets the connectors the caller may use, as `connect__<slug>`. Under the mount's prefix a connector can't replace one of the agent's own connections; a connector whose slug one of `eveConnections` already uses is left out and reported to `onError`.
+Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or `connectors: { includePersonal, filter }`, and every turn the agent gets the connectors the caller may use, as `connect__<slug>`. Under the mount's prefix a connector can't replace one of the agent's own connections. eve 1.26 dropped that prefix for connections made each turn, so there a connector is `<slug>` and does replace a connection of the agent's own with that name: give them different names. a connector whose slug one of `eveConnections` already uses is left out and reported to `onError`.
 
 | Connector | eve connection |
 |---|---|
@@ -252,7 +255,8 @@ Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no e
 | `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
 | `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
 | `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |
-| `approval` | `approval`: a policy that reads the tool's name after `connect__<slug>__` and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
+| `mcpAuth` | `auth` for a bearer key, `headers` for any other header or for no sign-in. `headers` runs `connect.token()` too, so the grant check and the audit event stay |
+| `approval` | `approval`: a policy that reads the tool's name after `connect__<slug>__` (or `<slug>__`, from eve 1.26) and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
 | `dmOnly` | left out unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
 
 It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call.

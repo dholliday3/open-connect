@@ -38,6 +38,7 @@ describe("the extension's config", () => {
     [{ ...atBuild, migrate: "yes" }, "migrate must be true or false"],
     [{ ...atBuild, groups: ["support"] }, "groups must be a function, or an access list"],
     [{ ...atBuild, groups: { support: "U1" } }, "groups must be a function, or an access list"],
+    [{ ...atBuild, audit: 90 }, "audit must be an object"],
     [{ ...atBuild, connectors: "all" }, "connectors must be true, false"],
     [{ ...atBuild, eveConnections: { Linear: atBuild.eveConnections.linear } }, "isn't a name eve takes"],
     [
@@ -221,5 +222,40 @@ describe("building on first use", () => {
         tool: "linear.read",
       }),
     ).rejects.toMatchObject({ code: "not_connected" });
+  });
+});
+
+describe("the audit-retention schedule", () => {
+  type Schedule = { cron: string; run: () => Promise<void> };
+  const schedule = async () =>
+    (await import("../extension/schedules/audit-retention.ts")).default as unknown as Schedule;
+
+  it("does nothing, and opens no database, unless the mount sets audit.retentionDays", async () => {
+    for (const audit of [undefined, {}]) {
+      // Building open-connect from this mount would throw: its key isn't set.
+      await mount({ audit });
+      await (await schedule()).run();
+    }
+    await mount({ audit: { retentionDays: 90 } });
+    await expect((await schedule()).run()).rejects.toMatchObject({ code: "config_error" });
+  });
+
+  it("runs once a day and deletes what is older than the mount says", async () => {
+    const storage = memoryStorage();
+    const day = 24 * 60 * 60 * 1_000;
+    for (const days of [1, 29, 31]) {
+      await storage.appendAudit({ at: Date.now() - days * day, action: "token", decision: "allowed" });
+    }
+    await mount({
+      storage,
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: "https://agent.example.com",
+      audit: { retentionDays: 30 },
+      allowBearerLinks: true,
+    });
+    const daily = await schedule();
+    expect(daily.cron).toMatch(/^\d+ \d+ \* \* \*$/);
+    await daily.run();
+    expect(await storage.listAudit()).toHaveLength(2);
   });
 });

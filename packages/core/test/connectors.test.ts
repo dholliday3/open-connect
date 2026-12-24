@@ -827,6 +827,7 @@ describe("self-serve connectors: in use", () => {
         id: expect.any(String),
         ownerScope: "org",
         url: server.serverUrl,
+        sendAs: "bearer",
         approval: { default: "always" },
         dmOnly: true,
       },

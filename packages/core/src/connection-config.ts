@@ -61,12 +61,13 @@ const PORT_MAX = 65535;
  * connectionConfig keys whose names say they are credentials, so they are sealed like the client
  * secret. Our choice of names, from the catalog's own (a password, an API key, a token, a JWT).
  */
-const SECRET_NAME = /pass(word)?|secret|api_?key|app_?key|application_?key|private_?key|token$|jwt/i;
+export const SECRET_NAME = /pass(word)?|secret|api_?key|app_?key|application_?key|private_?key|token$|jwt/i;
 /**
  * Header and parameter names that carry a credential: a value placed straight into one is sealed.
  * Our choice, from the catalog's own (authorization, dd-application-key, x-api-key, client-auth-token).
  */
-const CREDENTIAL_NAME = /auth|secret|passw|signature|jwt|(^|[-_])(key|token)$|(api|access|app)[-_]?key/i;
+export const CREDENTIAL_NAME =
+  /auth|secret|passw|signature|jwt|(^|[-_])(key|token)$|(api|access|app)[-_]?key/i;
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 // The same pragmatic check signed.ts uses: one @, no spaces, a dot in the domain.
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

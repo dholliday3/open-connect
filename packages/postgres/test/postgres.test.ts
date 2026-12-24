@@ -2,7 +2,13 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { type OpenConnectOptions, openConnect, type Principal, Refusal } from "@dholliday3/open-connect-core";
+import {
+  type OpenConnectOptions,
+  openConnect,
+  type Principal,
+  pruneAudit,
+  Refusal,
+} from "@dholliday3/open-connect-core";
 import {
   CLIENT_ID,
   type FakeProvider,
@@ -975,6 +981,89 @@ describe.skipIf(!url)("postgres", () => {
       "migrate failed, then worked",
       "connector write failed, then worked",
     ]);
+  });
+
+  /** `count` audit events, each a minute older than the last, starting `days` days ago. */
+  const fillAudit = (p: pg.Pool, schema: string, count: number, days: number) =>
+    p.query(
+      `INSERT INTO "${schema}".audit_events (at, action, decision)
+       SELECT now() - make_interval(days => $2, mins => i), 'token', 'allowed' FROM generate_series(1, $1) i`,
+      [count, days],
+    );
+  const auditCount = async (p: pg.Pool, schema: string) =>
+    Number((await p.query(`SELECT count(*) FROM "${schema}".audit_events`)).rows[0].count);
+
+  it("two replicas prune the same backlog at once: each row goes once, and nothing newer goes", async () => {
+    const schema = await freshSchema();
+    const p = pool(2);
+    await fillAudit(p, schema, 6_500, 91);
+    await fillAudit(p, schema, 40, 1);
+    const runs = await Promise.all(
+      [pool(1), pool(1)].map((replica) =>
+        pruneAudit({ storage: postgresStorage(replica, { schema }), retentionDays: 90 }),
+      ),
+    );
+    expect(runs.map((run) => run.done)).toEqual([true, true]);
+    expect(runs[0]!.deleted + runs[1]!.deleted).toBe(6_500);
+    expect(await auditCount(p, schema)).toBe(40);
+  });
+
+  it("a batch never takes more than its limit, and skips rows another delete holds instead of waiting", async () => {
+    const schema = await freshSchema();
+    const p = pool(3);
+    await fillAudit(p, schema, 10, 91);
+    const storage = postgresStorage(p, { schema });
+    const other = await p.connect();
+    try {
+      await other.query("BEGIN");
+      const held = await other.query(
+        `SELECT id FROM "${schema}".audit_events ORDER BY at LIMIT 4 FOR UPDATE`,
+      );
+      expect(held.rows).toHaveLength(4);
+      expect(await storage.pruneAudit!({ before: Date.now(), limit: 5 })).toBe(5);
+      expect(await storage.pruneAudit!({ before: Date.now(), limit: 5 })).toBe(1);
+      await other.query("ROLLBACK");
+    } finally {
+      other.release();
+    }
+    expect(await storage.pruneAudit!({ before: Date.now(), limit: 5 })).toBe(4);
+  });
+
+  it("finds the old rows by index, so a run with nothing to delete reads next to nothing", async () => {
+    const schema = await freshSchema();
+    const p = pool(1);
+    await fillAudit(p, schema, 20_000, 1);
+    await p.query(`ANALYZE "${schema}".audit_events`);
+    const plan = await p.query(
+      `EXPLAIN SELECT id FROM "${schema}".audit_events WHERE at < now() - interval '90 days'
+       ORDER BY at LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+    );
+    expect(JSON.stringify(plan.rows)).toContain("Index Scan Backward using audit_events_at");
+  });
+
+  it("prune-audit deletes from the command line, and deletes nothing without a sound --days", async () => {
+    const schema = await freshSchema();
+    const p = pool(1);
+    await fillAudit(p, schema, 3, 91);
+    await fillAudit(p, schema, 2, 1);
+    const args = ["prune-audit", "--database-url", url!, "--schema", schema];
+    for (const days of [[], ["--days", ""], ["--days", "0"], ["--days", "ninety"], ["--days", "1.5"]]) {
+      await expect(main([...args, ...days])).rejects.toThrow(/--days must be a whole number/);
+    }
+    expect(await auditCount(p, schema)).toBe(5);
+    let out = "";
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string) => {
+      out += chunk;
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      expect(await main([...args, "--days", "90"])).toBe(0);
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(out).toBe(`Deleted 3 audit events older than 90 days from ${schema}.\n`);
+    expect(await auditCount(p, schema)).toBe(2);
   });
 
   it("rejects a schema name that isn't a plain identifier", () => {

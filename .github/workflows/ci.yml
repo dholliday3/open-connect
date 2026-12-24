@@ -56,7 +56,7 @@ jobs:
           OPEN_CONNECT_TEST_DIRECT_URL: ${{ env.OPEN_CONNECT_TEST_DATABASE_URL }}
           OPEN_CONNECT_TEST_DATABASE_URL: ${{ env.OPEN_CONNECT_TEST_POOLER_URL }}
       - run: pnpm build
-      - name: The minimal eve agent type-checks against the built packages
+      - name: The minimal eve agent type-checks against the built packages, and the test agent too
         run: pnpm type-check:example
       - name: Published packages need no private package
         run: node scripts/check-pack.mjs
@@ -65,6 +65,27 @@ jobs:
         run: |
           env -u OPEN_CONNECT_DATABASE_URL -u OPEN_CONNECT_KEY -u AGENT_URL pnpm run build
           OPEN_CONNECT_TEST_DATABASE_URL=$OPEN_CONNECT_TEST_POOLER_URL pnpm run check
+      - name: A built eve agent uses every kind of MCP credential, on Postgres and through PgBouncer
+        working-directory: testing/eve-agent
+        run: |
+          env -u OPEN_CONNECT_DATABASE_URL -u OPEN_CONNECT_KEY -u AGENT_URL pnpm run build
+          pnpm run check
+          OPEN_CONNECT_TEST_DATABASE_URL=$OPEN_CONNECT_TEST_POOLER_URL pnpm run check
+
+  # Real MCP servers that need no account (testing/smoke/suites/public-mcp.smoke.ts). They are other people's, so a
+  # failure here warns and never blocks.
+  public-mcp:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: OPEN_CONNECT_SMOKE=1 pnpm smoke public-mcp
 
   # A real browser through both example apps, and through the service with its client, against
   # the fake provider (PLAN.md M4 and M8). The service keeps credentials in its own Postgres.

@@ -1,11 +1,15 @@
 import type { ProviderSpec } from "../../catalog.js";
 import type { OwnedCatalog } from "./types.js";
 
-function bearerKey(display_name: string, base_url: string, title: string): ProviderSpec {
+function bearerKey(display_name: string, base_url: string, title: string, check?: string): ProviderSpec {
   return {
     display_name,
     auth_mode: "API_KEY",
-    proxy: { base_url, headers: { authorization: "Bearer ${apiKey}" } },
+    proxy: {
+      base_url,
+      headers: { authorization: "Bearer ${apiKey}" },
+      ...(check ? { verification: { endpoints: [check] } } : {}),
+    },
     credentials: { apiKey: { type: "string", title, secret: true } },
   };
 }
@@ -42,14 +46,20 @@ export const TOOLS: OwnedCatalog = {
     note: "API paths are under /v1.",
   },
   neon: {
-    spec: bearerKey("Neon", "https://console.neon.tech/api", "API key"),
-    source: ["https://neon.com/docs/reference/api"],
+    spec: bearerKey("Neon", "https://console.neon.tech/api", "API key", "/v2/auth"),
+    source: [
+      "https://neon.com/docs/reference/api",
+      "https://neon.com/docs/reference/api/users/get-auth-details.md",
+    ],
     verified: true,
     note: "API paths are under /v2.",
   },
   buildkite: {
-    spec: bearerKey("Buildkite", "https://api.buildkite.com", "API access token"),
-    source: ["https://buildkite.com/docs/apis/rest-api"],
+    spec: bearerKey("Buildkite", "https://api.buildkite.com", "API access token", "/v2/access-token"),
+    source: [
+      "https://buildkite.com/docs/apis/rest-api",
+      "https://buildkite.com/docs/apis/rest-api/access-token",
+    ],
     verified: true,
     note: "REST paths are under /v2.",
   },
@@ -58,10 +68,14 @@ export const TOOLS: OwnedCatalog = {
       display_name: "CircleCI",
       auth_mode: "API_KEY",
       // The guide recommends the token as a Bearer credential; the Circle-Token header also works.
-      proxy: { base_url: "https://circleci.com", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://circleci.com",
+        headers: { authorization: "Bearer ${apiKey}" },
+        verification: { endpoints: ["/api/v2/me"] },
+      },
       credentials: { apiKey: { type: "string", title: "Personal API token", secret: true } },
     },
-    source: ["https://circleci.com/docs/api-developers-guide/"],
+    source: ["https://circleci.com/docs/api-developers-guide/", "https://circleci.com/docs/api/v2/"],
     verified: true,
     note: "CircleCI Server: override proxy.base_url with your host. API paths are under /api/v2.",
   },
@@ -77,12 +91,14 @@ export const TOOLS: OwnedCatalog = {
           "content-type": "application/json",
           "X-Postmark-Server-Token": "${apiKey}",
         },
+        verification: { endpoints: ["/server"] },
       },
       credentials: { apiKey: { type: "string", title: "Server API token", secret: true } },
     },
     source: [
       "https://postmarkapp.com/developer/api/overview",
       "https://postmarkapp.com/developer/api/email-api",
+      "https://postmarkapp.com/developer/api/server-api",
     ],
     verified: true,
     note: "A server token; account-level endpoints take X-Postmark-Account-Token instead.",
@@ -91,7 +107,11 @@ export const TOOLS: OwnedCatalog = {
     spec: {
       display_name: "Shortcut",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.app.shortcut.com", headers: { "Shortcut-Token": "${apiKey}" } },
+      proxy: {
+        base_url: "https://api.app.shortcut.com",
+        headers: { "Shortcut-Token": "${apiKey}" },
+        verification: { endpoints: ["/api/v3/member"] },
+      },
       credentials: { apiKey: { type: "string", title: "API token", secret: true } },
     },
     source: ["https://developer.shortcut.com/api/rest/v3"],
@@ -123,7 +143,7 @@ export const TOOLS: OwnedCatalog = {
     note: "Requests also need a Harvest-Account-Id header, which the caller sets per account. Set appDetails to your app's User-Agent; the default is open-connect. API paths are under /v2.",
   },
   coda: {
-    spec: bearerKey("Coda", "https://coda.io/apis/v1", "API token"),
+    spec: bearerKey("Coda", "https://coda.io/apis/v1", "API token", "/whoami"),
     source: ["https://docs.superhuman.com/developers/apis/v1"],
     verified: true,
     note: "Coda's API docs now live under docs.superhuman.com.",
@@ -133,7 +153,10 @@ export const TOOLS: OwnedCatalog = {
       display_name: "Amplitude",
       auth_mode: "BASIC",
       // Dashboard REST and Export APIs: https://amplitude.com (US), https://analytics.eu.amplitude.com (EU).
-      proxy: { base_url: "https://${connectionConfig.hostname} || https://amplitude.com" },
+      proxy: {
+        base_url: "https://${connectionConfig.hostname} || https://amplitude.com",
+        verification: { endpoints: ["/api/2/events/list"] },
+      },
       connection_config: {
         hostname: {
           type: "string",
@@ -148,7 +171,11 @@ export const TOOLS: OwnedCatalog = {
         password: { type: "string", title: "Secret key", secret: true },
       },
     },
-    source: ["https://amplitude.com/docs/apis/authentication", "https://amplitude.com/docs/apis"],
+    source: [
+      "https://amplitude.com/docs/apis/authentication",
+      "https://amplitude.com/docs/apis",
+      "https://amplitude.com/docs/apis/analytics/dashboard-rest",
+    ],
     verified: true,
     note: "Other Amplitude APIs (HTTP ingestion, cohorts) have their own hosts: override proxy.base_url for them.",
   },
@@ -208,7 +235,7 @@ export const TOOLS: OwnedCatalog = {
     spec: {
       display_name: "Mixpanel (service account)",
       auth_mode: "BASIC",
-      proxy: { base_url: "https://mixpanel.com" },
+      proxy: { base_url: "https://mixpanel.com", verification: { endpoints: ["/api/app/me"] } },
       credentials: {
         username: { type: "string", title: "Service account username" },
         password: { type: "string", title: "Service account secret", secret: true },

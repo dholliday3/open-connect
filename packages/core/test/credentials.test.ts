@@ -334,6 +334,7 @@ describe("a database write that fails once", () => {
       {},
       {
         connections: { sybill: { provider: "sybill" } },
+        checkKeys: false,
         onError: (error) => errors.push(error),
       },
     );

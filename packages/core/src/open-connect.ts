@@ -1,3 +1,4 @@
+import { type PruneAuditResult, pruneAudit } from "./audit.js";
 import { createChecks } from "./checks.js";
 import { type ConnectSessionInput, createEngine } from "./engine.js";
 import { createGitHub } from "./github.js";
@@ -89,6 +90,16 @@ export function openConnect(options: OpenConnectOptions) {
     },
     audit: {
       list: (query: { limit: number }) => engine.storage.listAudit(query),
+      /**
+       * Deletes events older than `audit.retentionDays`, in small batches; without that option it deletes
+       * nothing. open-connect starts no timer, so call it from your scheduler, once a day say. `maxMs`
+       * stops a long first run after about that long, with `done: false`.
+       */
+      async prune(input: { maxMs?: number } = {}): Promise<PruneAuditResult> {
+        const retentionDays = options.audit?.retentionDays;
+        if (retentionDays === undefined) return { deleted: 0, done: true };
+        return pruneAudit({ storage: engine.storage, retentionDays, maxMs: input.maxMs, now: options.now });
+      },
     },
     /**
      * The connect routes, as `(Request) => Promise<Response>`; mount it at `baseUrl`. Reading it

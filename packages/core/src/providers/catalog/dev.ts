@@ -45,7 +45,12 @@ export const DEV: OwnedCatalog = {
     spec: {
       display_name: "Vercel (access token)",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.vercel.com", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://api.vercel.com",
+        headers: { authorization: "Bearer ${apiKey}" },
+        // The one listing that works with account, team and project tokens alike.
+        verification: { endpoints: ["/v10/projects?limit=1"] },
+      },
       credentials: { apiKey: { type: "string", title: "Access token", secret: true } },
     },
     source: ["https://vercel.com/docs/rest-api/getting-started.md"],

@@ -140,6 +140,7 @@ export async function listMcpTools(
   fetchFn: typeof fetch,
   serverUrl: string,
   headers: Record<string, string>,
+  maxPages = MCP_TOOLS_MAX_PAGES,
 ): Promise<{ tools: RemoteToolInfo[]; truncated: boolean; skipped: number }> {
   let session: string | undefined;
   let version = LATEST_PROTOCOL_VERSION;
@@ -161,6 +162,12 @@ export async function listMcpTools(
     if (response.ok) return;
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
+      if (Object.keys(headers).length === 0) {
+        throw failure(
+          `asks for sign-in (HTTP ${response.status}) when asked to ${what}, and this connector sends no credential.`,
+          response.status,
+        );
+      }
       throw failure(
         `refused open-connect's token (HTTP ${response.status}) when asked to ${what}. Connect again if it keeps happening.`,
         response.status,
@@ -213,7 +220,7 @@ export async function listMcpTools(
     let skipped = 0;
     let cursor: string | undefined;
     const seen = new Set<string>();
-    for (let page = 0; page < MCP_TOOLS_MAX_PAGES; page++) {
+    for (let page = 0; page < maxPages; page++) {
       const result = await request("tools/list", cursor === undefined ? {} : { cursor }, "list its tools");
       const listed = Array.isArray(result.tools) ? result.tools : [];
       for (const raw of listed) {

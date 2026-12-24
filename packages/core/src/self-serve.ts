@@ -13,11 +13,13 @@ import {
   parseConnectorInput,
   policyFor,
   remoteToolAllowed,
+  type SendAs,
   storableText,
 } from "./connectors.js";
 import { connectorAad, connectorConfigAad, connectorKeyAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
+import { sendAsOf } from "./key-placement.js";
 import { type McpProbe, mcpServerUrl } from "./mcp.js";
 import type { RemoteToolInfo, RemoteToolList } from "./remote-tools.js";
 import { checkSlug, DefinitionsMissingError } from "./storage.js";
@@ -102,6 +104,15 @@ function target(def: ConnectorFields): string {
     def.connectionConfig ? Object.entries(def.connectionConfig).sort(([a], [b]) => (a < b ? -1 : 1)) : null,
     def.appId ?? null,
     def.slackTeamId ?? null,
+    // Which headers carry a pasted key, or that none is needed. Only when set, so ids made before stay.
+    ...(def.mcpAuth
+      ? [
+          def.mcpAuth.type,
+          ...(def.mcpAuth.type === "key"
+            ? (def.mcpAuth.headers ?? []).map((h) => [h.name.toLowerCase(), h.prefix ?? ""])
+            : []),
+        ]
+      : []),
   ]);
 }
 
@@ -524,8 +535,10 @@ export function createSelfServe(engine: Engine, checks: Checks) {
         const { status, row } = await checks.credentialState(slug, principal);
         let url: string | undefined;
         let baseUrl: string | undefined;
+        let sendAs: SendAs = "bearer";
         try {
           const provider = engine.providerFor(slug);
+          sendAs = sendAsOf(provider);
           if (def.protocol === "mcp") url = mcpServerUrl(provider);
           else baseUrl = provider.proxy?.base_url;
         } catch {
@@ -543,6 +556,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           id: def.id,
           ownerScope: def.ownerScope,
           ...(url !== undefined ? { url } : {}),
+          sendAs,
           ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
           ...(baseUrl ? { baseUrl } : {}),
           ...(def.toolFilter ? { toolFilter: structuredClone(def.toolFilter) } : {}),

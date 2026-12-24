@@ -230,6 +230,28 @@ importers:
         specifier: 1.66.0
         version: 1.66.0
 
+  testing/eve-agent:
+    dependencies:
+      '@dholliday3/open-connect':
+        specifier: workspace:*
+        version: link:../../packages/open-connect
+      '@dholliday3/open-connect-eve':
+        specifier: workspace:*
+        version: link:../../packages/eve
+      '@dholliday3/open-connect-fake-provider':
+        specifier: workspace:*
+        version: link:../fake-provider
+      eve:
+        specifier: 1.0.0
+        version: 1.0.0(ai@7.1.10(zod@4.6.7))(next@16.5.3(@playwright/test@1.66.0)(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(vite@8.4.4(@types/node@22.20.8))
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+
   testing/fake-provider: {}
 
   testing/smoke:

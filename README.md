@@ -2,7 +2,7 @@
 
 Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
 
-**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are not on npm yet, but they are ready to publish: `pnpm pack:all` writes the three tarballs to `dist-pack/`, and [setup.md](docs/setup.md#1-install) says how to install them and how to publish.
+**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. An eve agent with a scripted model ([testing/eve-agent](testing/eve-agent)) calls tools on fake MCP servers with each kind of credential, on Postgres, on eve 1.0.0, 1.20.0 and the newest. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are on npm; [setup.md](docs/setup.md#1-install) says how to install and publish them, and [what changes when you upgrade](docs/setup.md#upgrading).
 
 - [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
 - [docs/eve.md](docs/eve.md): add it to an eve agent: one package, one mount file.
@@ -51,7 +51,7 @@ Outside eve, `openConnect({ storage, encryptionKeys, baseUrl, connections, tools
 
 | Package | What it is |
 |---|---|
-| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage) and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`); `@dholliday3/open-connect/postgres` has Postgres storage and `migrate()`, and `@dholliday3/open-connect/client` the service's HTTP client, with the same `token()` |
+| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, `listTools()`, the connect routes, in-memory storage) and the `open-connect` CLI (`migrate`, `rotate-key`, `prune-audit`, `generate-key`); `@dholliday3/open-connect/postgres` has Postgres storage and `migrate()`, and `@dholliday3/open-connect/client` the service's HTTP client, with the same `token()` |
 | `@dholliday3/open-connect-eve` | an eve extension: one mount file with config; `@dholliday3/open-connect-eve/runtime` has the low-level adapter (`openConnectAuth()`, `groupsFromAccess()`) |
 | `@dholliday3/open-connect-server` | the standalone service: HTTP API, service tokens, Docker image, Bun binary |
 
@@ -60,8 +60,6 @@ pnpm add @dholliday3/open-connect pg         # the library
 pnpm add @dholliday3/open-connect-eve        # for an eve agent (pg comes as a peer)
 pnpm add @dholliday3/open-connect            # to call the service, with @dholliday3/open-connect/client
 ```
-
-None of these are published yet. Until they are, build them from this repository: [setup.md, step 1](docs/setup.md#1-install).
 
 ## Pick a shape
 
@@ -81,6 +79,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 |---|---|---|---|---|
 | Linear (`linear`), Notion (`notion`) and other `OAUTH2` catalog entries | OAuth2 code and refresh | consent with PKCE, code exchange and refresh from catalog fields; revoke at the provider where the catalog entry has a `revoke_url` or the connection sets `overrides: { revoke_url }` | fake provider, with a switch per catalog quirk | not run |
 | Linear MCP (`linear-mcp`), Notion MCP (`notion-mcp`), any MCP server (`mcp-generic`) | MCP OAuth 2.1 | discovery, dynamic client registration or a client ID metadata document, PKCE S256, `resource` | fake MCP server | not run |
+| Any MCP server with a pasted key, or with no sign-in | API key in the headers the server reads, or none | connect form, the key tried first, sent only to that server | fake MCP server | not run |
 | Slack (`slack`) | OAuth v2 and the app manifest | manifest from the enabled tools, manifest sync, the admin's bot install, each person's consent, token rotation | fake Slack | not run |
 | GitHub App (`github-app`) | app JWT and installation tokens | installation tokens narrowed to each tool's permissions and the repositories named, reused from memory for the same narrowing for half their hour | fake GitHub | not run |
 | Google (`google`, `google-drive`, `google-calendar` and other Google OAuth entries) | OAuth2 | incremental consent, same-account check on a top-up | fake provider | not run |
@@ -95,7 +94,7 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | `TWO_STEP`, `JWT`, `SIGNATURE`, `BILL` catalog entries (AgencyZoom, Tableau, Epic, Ghost, Emarsys, Bill: 88 of Nango's entries) | the catalog's declared token request or JWT | connect form, token from the declared request (follow-up steps, JWT assertions, cookies), made again when it expires | a fake login, JWT-bearer endpoint and API | not run |
 | OAuth 1.0a (`twitter`, `garmin`), NetSuite TBA (`netsuite-tba`) | signed requests | three-legged sign-in (OAuth 1.0a), and an `Authorization` header signed for each request the caller names; the secrets stay in open-connect | a fake OAuth 1.0a provider | not run |
 
-Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; OAuth clients that authenticate with a signed assertion or a client certificate; catalog token requests with an XML body or a SAML assertion, credentials in the API query string, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes, which Google's refresh request has no documented parameter for (give a tool its own connection instead).
+Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; OAuth clients that authenticate with a signed assertion or a client certificate; catalog token requests with an XML body or a SAML assertion, credentials in the API query string or body, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes, which Google's refresh request has no documented parameter for (give a tool its own connection instead).
 
 ## License
 

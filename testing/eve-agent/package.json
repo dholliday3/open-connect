@@ -1,0 +1,23 @@
+{
+  "name": "@dholliday3/open-connect-eve-agent",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "eve build",
+    "check": "node check.ts"
+  },
+  "dependencies": {
+    "@dholliday3/open-connect": "workspace:*",
+    "@dholliday3/open-connect-eve": "workspace:*",
+    "@dholliday3/open-connect-fake-provider": "workspace:*",
+    "eve": "1.0.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}
