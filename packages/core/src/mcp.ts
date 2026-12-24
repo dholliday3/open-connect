@@ -76,12 +76,12 @@ export interface McpServer {
 }
 
 /** How an admin should shape a connector for an MCP server, from what probeMcp found. */
-export type McpSuggestionKind = "dcr" | "pre_registered" | "no_auth" | "unsupported";
+export type McpSuggestionKind = "dcr" | "pre_registered" | "key" | "no_auth" | "unsupported";
 
 /** What probeMcp learned about an MCP server's sign-in. Nothing in it is secret, and nothing is stored. */
 export interface McpProbe {
   url: string;
-  /** The server answered an unauthenticated initialize with 401, or publishes protected-resource metadata. */
+  /** The server turned down a request without a credential, or publishes protected-resource metadata. */
   authRequired: boolean;
   /** The HTTP status of the unauthenticated initialize request (0 when it failed before an answer). */
   status: number;
@@ -396,7 +396,9 @@ export function createMcp(deps: {
    * What an MCP server needs to sign in, for an admin deciding how to set up a connector: an
    * unauthenticated initialize, its WWW-Authenticate hint, the protected-resource metadata, then the
    * first authorization server's metadata, each through the guarded fetch and checked the way connect
-   * checks them. Nothing is registered or stored.
+   * checks them. A server that answers initialize openly may still ask for sign-in later, so one is
+   * called `no_auth` only when it publishes no sign-in metadata and lists its tools to anyone.
+   * Nothing is registered or stored.
    */
   async function probe(url: string): Promise<McpProbe> {
     const provider = catalog.get("mcp-generic", {
@@ -424,17 +426,25 @@ export function createMcp(deps: {
       };
       return result;
     }
-    if (result.status >= 200 && result.status < 300) {
-      result.suggestion = {
-        kind: "no_auth",
-        message:
-          "The server answered without sign-in, so there is no credential for open-connect to hold. A connector for it can't be connected; call it without open-connect.",
-      };
-      return result;
+    const open = result.status >= 200 && result.status < 300;
+    // What the server does with a tools/list that carries no credential.
+    let listing: "listed" | "refused" | "failed" | undefined;
+    if (open) {
+      listing = await listTools(provider, {}).then(
+        () => "listed" as const,
+        (error: unknown) => {
+          const status = isRefusal(error) ? error.providerStatus : undefined;
+          return status === 401 || status === 403 ? "refused" : "failed";
+        },
+      );
     }
-    result.authRequired = result.status === 401;
+    const turnedDown = result.status === 401 || result.status === 403 || listing === "refused";
+    result.authRequired = turnedDown;
+    const anonymous = 'mcpAuth: { type: "none" }';
+    let published = false;
     try {
       const resource = await resourceMetadata(provider, url, hint);
+      published = true;
       result.authRequired = true;
       result.resource = resource.resource;
       result.authorizationServers = [...(resource.authorization_servers ?? [])];
@@ -450,12 +460,33 @@ export function createMcp(deps: {
       }
     } catch (error) {
       if (!isRefusal(error)) throw error;
+      const status = error.providerStatus ?? 0;
+      // An answer, but no metadata in it (a 404, a web page), and no hint that there should be some.
+      if (!published && !hint && status >= 200 && status < 500) {
+        if (listing === "listed") {
+          result.suggestion = {
+            kind: "no_auth",
+            message: `The server lists its tools without sign-in and publishes no OAuth metadata: save it with ${anonymous}. A tool may still ask for a key when it runs.`,
+          };
+          return result;
+        }
+        if (turnedDown) {
+          result.suggestion = {
+            kind: "key",
+            message:
+              'The server wants a credential and publishes no OAuth metadata. If it takes an API key, save it with mcpAuth: { type: "key" }, which sends "Authorization: Bearer <key>"; name other headers in mcpAuth.headers, as the server\'s own docs do.',
+          };
+          return result;
+        }
+      }
       result.problem = error.message;
       result.suggestion = {
         kind: "unsupported",
-        message: result.authRequired
-          ? "The server needs sign-in, but its OAuth metadata doesn't pass the checks connect makes (see problem), so a connector for it would fail to connect."
-          : `The server answered ${result.status} and publishes no OAuth metadata open-connect can use (see problem).`,
+        message: open
+          ? `The server answers without sign-in, but open-connect couldn't tell whether its tools need one (see problem). Try again, or save it with ${anonymous} if its own docs say it needs none.`
+          : result.authRequired
+            ? "The server needs sign-in, but its OAuth metadata doesn't pass the checks connect makes (see problem), so a connector for it would fail to connect."
+            : `The server answered ${result.status} and publishes no OAuth metadata open-connect can use (see problem).`,
       };
       return result;
     }
@@ -469,6 +500,9 @@ export function createMcp(deps: {
           kind: "pre_registered",
           message: `The server offers no dynamic client registration. Register an OAuth client with it ahead of time (redirect URL: ${callbackUrl}) and set clientId, clientSecret if it has one, and authorizationServer: ${result.issuer}.${result.clientIdMetadataDocuments ? " It also takes client ID metadata documents, which only a connection in code can use (clientMetadataUrl)." : ""}`,
         };
+    if (listing === "listed") {
+      result.suggestion.message += ` The server also lists its tools without sign-in; ${anonymous} is enough if the tools you need run that way.`;
+    }
     return result;
   }
 

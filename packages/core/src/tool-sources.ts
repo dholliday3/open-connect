@@ -1,5 +1,6 @@
 import type { ProviderSpec } from "./catalog.js";
-import { openApiAuthProblem } from "./connectors.js";
+import { type McpAuth, openApiAuthProblem } from "./connectors.js";
+import { misplacedKeyProblem } from "./key-placement.js";
 import type { MatchKind } from "./providers/tool-source-match.js";
 import { TOOL_SOURCES, TOOL_SOURCES_SNAPSHOT } from "./providers/tool-sources.data.js";
 import { OPENAPI_MAX_BYTES } from "./remote-tools.js";
@@ -48,7 +49,7 @@ export type ToolSourceRecord = McpToolSourceRecord | OpenApiToolSourceRecord;
 
 /** The connector fields a candidate fills: send them in a save with the rest of the connector. */
 export type ToolSourceConnector =
-  | { protocol: "mcp"; url: string }
+  | { protocol: "mcp"; url: string; mcpAuth?: McpAuth }
   | { protocol: "mcp"; provider: string }
   | { protocol: "openapi"; provider: string; specUrl: string };
 
@@ -98,7 +99,7 @@ function problemOf(provider: string, spec: ProviderSpec, record: ToolSourceRecor
     if (record.bytes > OPENAPI_MAX_BYTES) {
       return `The spec is ${record.bytes} bytes, over the ${OPENAPI_MAX_BYTES} open-connect reads.`;
     }
-    const auth = openApiAuthProblem(provider, spec.auth_mode);
+    const auth = openApiAuthProblem(provider, spec.auth_mode) ?? misplacedKeyProblem(spec);
     if (auth) return `An openapi connector can't sign in to this provider: ${auth}`;
     // The connector calls the catalog's base URL, never the spec's servers.
     const hosts = baseHosts(spec);
@@ -112,9 +113,6 @@ function problemOf(provider: string, spec: ProviderSpec, record: ToolSourceRecor
   }
   if (record.transport === "sse") {
     return "The server speaks the older HTTP+SSE transport; open-connect speaks streamable HTTP only.";
-  }
-  if (record.headers && record.headers.length > 0) {
-    return `The server also needs the header${record.headers.length > 1 ? "s" : ""} ${record.headers.join(", ")}, which a connector can't send.`;
   }
   return undefined;
 }
@@ -140,7 +138,21 @@ function toSource(provider: string, spec: ProviderSpec, record: ToolSourceRecord
       ? { protocol: "openapi", provider, specUrl: record.specUrl }
       : record.provider !== undefined
         ? { protocol: "mcp", provider: record.provider }
-        : { protocol: "mcp", url: record.url };
+        : {
+            protocol: "mcp",
+            url: record.url,
+            // The registry names the headers, not their format: a bearer key is the usual one.
+            ...(record.headers?.length
+              ? {
+                  mcpAuth: {
+                    type: "key",
+                    headers: record.headers.map((name) =>
+                      name.toLowerCase() === "authorization" ? { name, prefix: "Bearer " } : { name },
+                    ),
+                  },
+                }
+              : {}),
+          };
   const problem = problemOf(provider, spec, record);
   return { ...record, connector, license: LICENSES[record.source], ...(problem ? { problem } : {}) };
 }

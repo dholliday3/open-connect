@@ -1,4 +1,4 @@
-import { OpenConnectError } from "@dholliday3/open-connect";
+import { createCatalog, OpenConnectError, type SendAs, sendAsOf } from "@dholliday3/open-connect";
 import {
   type DynamicConnectionDefinition,
   defineDynamic,
@@ -8,7 +8,7 @@ import {
 import extension from "../extension.js";
 import type { ConnectExtensionConfig, EveConnectionConfig } from "../lib/config.js";
 import { ready } from "../lib/connect.js";
-import { connectorConnections, openConnectAuth } from "../lib/runtime.js";
+import { connectorConnections, openConnectCredentials } from "../lib/runtime.js";
 
 let built: Record<string, DynamicConnectionDefinition> | undefined;
 
@@ -32,15 +32,27 @@ function configured(c: ConnectExtensionConfig): Record<string, DynamicConnection
   return set;
 }
 
+/** How the connection's server reads its credential, from the catalog. eve places an OpenAPI token by the spec. */
+function sendAs(c: ConnectExtensionConfig, connection: string, def: EveConnectionConfig): SendAs {
+  const configured = c.connections?.[connection];
+  const spec = configured && createCatalog(c.catalog).spec(configured.provider, configured.overrides);
+  const found = spec ? sendAsOf(spec) : "bearer";
+  return def.url || found === "none" ? found : "bearer";
+}
+
 function definition(c: ConnectExtensionConfig, def: EveConnectionConfig): DynamicConnectionDefinition | null {
+  const tool = c.tools?.[def.tool];
+  const connection = tool?.connection ?? "";
   const common = {
     description: def.description,
     // eve needs one on every dynamic connection with auth. The token is the caller's own or the app's, never
     // another tenant's, so the tool's name is enough.
     instanceKey: `open-connect:${def.tool}`,
-    auth: openConnectAuth(ready, {
-      connection: c.tools?.[def.tool]?.connection ?? "",
+    ...openConnectCredentials(ready, {
+      connection,
       tool: def.tool,
+      sendAs: sendAs(c, connection, def),
+      perPerson: tool?.token === "user",
       ...(c.principal ? { principal: c.principal } : {}),
     }),
     ...(def.approval ? { approval: def.approval } : {}),

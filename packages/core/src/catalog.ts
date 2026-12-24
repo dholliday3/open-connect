@@ -137,7 +137,13 @@ export interface ProviderSpec {
   token_max_age_ms?: number;
   signature?: { protocol: string; hmac_secret_encoding?: "hex" | "utf8" };
   token?: JwtTemplate;
-  proxy?: { base_url?: string; headers?: Record<string, string>; query?: Record<string, string> };
+  proxy?: {
+    base_url?: string;
+    headers?: Record<string, string>;
+    /** Parts of every request open-connect doesn't send; an entry whose key is only here is refused. */
+    query?: Record<string, string>;
+    body?: Record<string, unknown>;
+  };
   /** OAUTH1: the request-token endpoint, its extra parameters, and how requests are signed. */
   request_url?: string;
   request_params?: Record<string, string>;
@@ -219,6 +225,18 @@ const URL_FIELDS = [
 /** A URL field catalog.get can leave out until a credential has the values it needs. */
 export type DeferredField = (typeof URL_FIELDS)[number] | "proxy.base_url";
 
+/** An entry with overrides laid over it. An override of part of `proxy` keeps the entry's other proxy fields. */
+export function mergeOverrides(spec: ProviderSpec, overrides: ProviderOverrides = {}): ProviderSpec {
+  const given = Object.fromEntries(
+    Object.entries(overrides).filter(([, value]) => value !== undefined),
+  ) as ProviderOverrides;
+  return {
+    ...spec,
+    ...given,
+    ...(spec.proxy && given.proxy ? { proxy: { ...spec.proxy, ...given.proxy } } : {}),
+  };
+}
+
 /**
  * The provider catalog, read as data: open-connect's own entries first, then (unless turned off)
  * Nango's. One provider's entry comes from one catalog; fields are never merged across the two.
@@ -242,12 +260,7 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
       }
       // The package caches provider objects, so work on a copy.
       const raw = structuredClone(found.spec) as ProviderSpec;
-      const overrides = Object.fromEntries(
-        Object.entries(options.overrides ?? {}).filter(([, value]) => value !== undefined),
-      ) as ProviderOverrides;
-      const merged: ProviderSpec = { ...raw, ...overrides };
-      // An override of proxy.base_url (a self-hosted host) keeps the catalog's proxy headers.
-      if (raw.proxy && overrides.proxy) merged.proxy = { ...raw.proxy, ...overrides.proxy };
+      const merged = mergeOverrides(raw, options.overrides);
       if (!SUPPORTED_AUTH_MODES.includes(merged.auth_mode)) {
         throw new OpenConnectError(
           "config_error",
@@ -339,11 +352,11 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
 
     /**
      * A copy of the provider's entry from the catalog it resolves from (open-connect's, or Nango's when
-     * the fallback is on), templates unfilled; undefined for an unknown name.
+     * the fallback is on) with overrides laid over it, templates unfilled; undefined for an unknown name.
      */
-    spec(name: string): ProviderSpec | undefined {
+    spec(name: string, overrides?: ProviderOverrides): ProviderSpec | undefined {
       const found = lookup(name, fallback);
-      return found ? structuredClone(found.spec) : undefined;
+      return found ? mergeOverrides(structuredClone(found.spec), overrides) : undefined;
     },
 
     /**
@@ -357,10 +370,7 @@ export function createCatalog(catalogOptions: CatalogOptions = {}) {
     ) {
       const found = lookup(name, fallback);
       if (!found) return;
-      const defined = Object.fromEntries(
-        Object.entries(overrides).filter(([, value]) => value !== undefined),
-      );
-      refuseUnknownKeys(name, { ...found.spec, ...defined } as ProviderSpec, connectionConfig);
+      refuseUnknownKeys(name, mergeOverrides(found.spec, overrides), connectionConfig);
     },
 
     /** A provider's auth mode after overrides, without filling templates; undefined for an unknown name. */

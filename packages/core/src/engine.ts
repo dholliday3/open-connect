@@ -4,6 +4,7 @@ import {
   createCatalog,
   type DeferredField,
   type FieldSchema,
+  mergeOverrides,
   type ProviderSpec,
   type ResolvedProvider,
   SUPPORTED_AUTH_MODES,
@@ -50,6 +51,7 @@ import {
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { loadRsaKey } from "./jwt.js";
+import { misplacedKeyProblem } from "./key-placement.js";
 import {
   createMcp,
   MCP_MODES,
@@ -140,6 +142,27 @@ export interface SignRequest {
   url: string;
   /** Form-encoded body parameters, which an OAuth 1.0a signature covers. */
   form?: Record<string, string>;
+}
+
+/** RFC 9110 §5.5: a header value is visible characters, spaces and tabs; fetch takes Latin-1 and no more. */
+const UNSENDABLE = /[^\t\x20-\x7E\x80-\xFF]/;
+
+/**
+ * An API key as pasted: without the spaces and line breaks around it, and without the scheme the
+ * catalog's header already adds ("Bearer abc" copied whole from a provider's example).
+ */
+function pastedKey(provider: ProviderSpec, field: string, value: string): string {
+  const key = value.trim();
+  for (const template of Object.values(provider.proxy?.headers ?? {})) {
+    const prefix = [`\${${field}}`, `\${credentials.${field}}`]
+      .filter((placeholder) => typeof template === "string" && template.endsWith(placeholder))
+      .map((placeholder) => template.slice(0, -placeholder.length))[0];
+    // Only a prefix that ends apart from the key: "sk_" could be part of the key itself.
+    if (prefix && !prefix.includes("${") && /[\s=:]$/.test(prefix)) {
+      if (key.toLowerCase().startsWith(prefix.toLowerCase())) return key.slice(prefix.length).trim();
+    }
+  }
+  return key;
 }
 
 /** RFC 9110 §9: the methods a signed request may name. */
@@ -412,6 +435,8 @@ function authShapeProblem(
 ): string | undefined {
   if (isSignedProvider(provider)) return undefined;
   if (CREDENTIAL_MODES.has(spec.auth_mode)) return credentialedProblem(spec, config);
+  const misplaced = misplacedKeyProblem(spec);
+  if (misplaced) return misplaced;
   if (spec.auth_mode === "OAUTH2" || spec.auth_mode === "OAUTH2_CC") return oauth2Problem(spec);
   if (spec.auth_mode === "OAUTH1") {
     try {
@@ -510,7 +535,13 @@ export function createEngine(options: OpenConnectOptions) {
     const rawSpec = catalog.spec(def.provider);
     if (rawSpec && mode !== undefined) {
       const why = authShapeProblem(
-        { ...rawSpec, ...def.overrides, auth_mode: mode },
+        // An override set to undefined (an env var that isn't there) counts as a missing field here.
+        {
+          ...rawSpec,
+          ...def.overrides,
+          proxy: mergeOverrides(rawSpec, def.overrides).proxy,
+          auth_mode: mode,
+        } as ProviderSpec,
         def.provider,
         def.connectionConfig ?? {},
       );
@@ -537,7 +568,7 @@ export function createEngine(options: OpenConnectOptions) {
     const spec = catalog.spec(def.provider);
     const neverLearned =
       provider && spec
-        ? deferredProblem({ ...spec, ...def.overrides }, provider, def.connectionConfig ?? {})
+        ? deferredProblem(mergeOverrides(spec, def.overrides), provider, def.connectionConfig ?? {})
         : undefined;
     if (neverLearned) throw new OpenConnectError("config_error", `Connection "${name}": ${neverLearned}`);
     if (def.identity !== undefined || def.exactScopes !== undefined) {
@@ -654,7 +685,8 @@ export function createEngine(options: OpenConnectOptions) {
     unsafe("specUrl", fields.specUrl);
     unsafe("authorizationServer", fields.authorizationServer);
     const providerName = fields.provider ?? "mcp-generic";
-    const mode = catalog.authMode(providerName);
+    const overrides = synthesize(fields).connection.overrides;
+    const mode = catalog.authMode(providerName, overrides);
     const spec = catalog.spec(providerName);
     if (mode === undefined || spec === undefined) {
       throw fail(
@@ -663,24 +695,28 @@ export function createEngine(options: OpenConnectOptions) {
           : "provider isn't in the catalog.",
       );
     }
-    if (fields.protocol === "mcp" && !MCP_MODES.has(mode)) {
-      throw fail("provider must be a catalog MCP entry (auth mode MCP_OAUTH2 or MCP_OAUTH2_GENERIC).");
+    if (fields.protocol === "mcp" && !MCP_MODES.has(mode) && !fields.mcpAuth) {
+      const keyed = mode === "API_KEY" && (spec.mcp_server_url ?? spec.mcp_endpoint) !== undefined;
+      if (!keyed) {
+        throw fail(
+          "provider must be a catalog MCP entry (OAuth, or a pasted API key). For any other server, leave provider out and set its url, with mcpAuth when it takes a key or no sign-in.",
+        );
+      }
+      if (fields.url !== undefined) {
+        throw fail(
+          "this provider's key goes to the MCP server the catalog names. Leave url out, or leave provider out and set mcpAuth for your own url.",
+        );
+      }
     }
     // Signed providers run code written per provider, as for a connection in code.
     const signedMode = (mode === "JWT" || mode === "TWO_STEP") && isSignedProvider(providerName);
     const authProblem = fields.protocol === "openapi" ? openApiAuthProblem(providerName, mode) : undefined;
     if (authProblem) throw fail(authProblem);
-    const overrides = synthesize(fields).connection.overrides;
     // The entry as catalog.get sees it: an MCP connector's url replaces the catalog's server URL.
-    const merged: ProviderSpec = overrides
-      ? {
-          ...spec,
-          ...overrides,
-          ...(spec.proxy && overrides.proxy ? { proxy: { ...spec.proxy, ...overrides.proxy } } : {}),
-        }
-      : spec;
+    const merged = mergeOverrides(spec, overrides);
     const config = fields.connectionConfig ?? {};
     const configProblem =
+      misplacedKeyProblem(merged) ??
       connectionConfigProblem(merged, providerName, config) ??
       (CREDENTIAL_MODES.has(mode) && !signedMode ? undefined : unfilledProblem(merged)) ??
       authShapeProblem(merged, providerName, config);
@@ -830,7 +866,7 @@ export function createEngine(options: OpenConnectOptions) {
         "an MCP client secret needs authorizationServer: the issuer the client is registered with, so the secret never goes to another the MCP server names.",
       );
     }
-    if (MCP_MODES.has(mode)) unsafe("the provider's MCP server URL", mcpServerUrl(provider));
+    if (fields.protocol === "mcp") unsafe("the provider's MCP server URL", mcpServerUrl(provider));
     if (fields.exactScopes === true && fields.protocol === "mcp" && fields.scopes.length === 0) {
       throw fail(
         "exactScopes compares what is granted with the connector's scopes, and this MCP connector names none (connect would ask for whatever the server lists). Set scopes, or leave exactScopes out.",
@@ -2361,8 +2397,9 @@ export function createEngine(options: OpenConnectOptions) {
     for (const [name, schema] of credentialSchema(provider)) {
       const title = schema.title || name;
       // A hidden field takes the catalog's default, which may be empty (for example a key sent as the username).
-      const value = schema.hidden ? (schema.default_value ?? "") : (values[name] ?? "");
-      if (typeof value !== "string") throw new OpenConnectError("bad_request", `${title} must be text.`);
+      const typed = schema.hidden ? (schema.default_value ?? "") : (values[name] ?? "");
+      if (typeof typed !== "string") throw new OpenConnectError("bad_request", `${title} must be text.`);
+      const value = provider.auth_mode === "API_KEY" ? pastedKey(provider, name, typed) : typed;
       if (value === "" && !schema.hidden && !schema.optional) {
         throw new OpenConnectError("bad_request", `${title} is required.`);
       }
@@ -2526,6 +2563,17 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     const secret = checkFields(provider, input.credentials);
+    // fetch throws on such a value and quotes it in the error, which a model could read.
+    if (
+      Object.values(headersFor(provider, secret, definition(input.connection))).some((value) =>
+        UNSENDABLE.test(value),
+      )
+    ) {
+      throw new OpenConnectError(
+        "bad_request",
+        "This has a character a request header can't carry, such as a line break. Copy it again and paste only the key.",
+      );
+    }
     await storage.withCredentialLock(input.connection, input.principal, async () => {
       const previous = await storage.getCredential(input.connection, input.principal);
       const at = now();

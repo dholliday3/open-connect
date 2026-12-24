@@ -161,6 +161,12 @@ export async function listMcpTools(
     if (response.ok) return;
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
+      if (Object.keys(headers).length === 0) {
+        throw failure(
+          `asks for sign-in (HTTP ${response.status}) when asked to ${what}, and this connector sends no credential.`,
+          response.status,
+        );
+      }
       throw failure(
         `refused open-connect's token (HTTP ${response.status}) when asked to ${what}. Connect again if it keeps happening.`,
         response.status,
