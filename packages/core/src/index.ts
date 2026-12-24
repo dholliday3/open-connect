@@ -1,3 +1,4 @@
+export { type AuditOptions, checkRetentionDays, type PruneAuditResult, pruneAudit } from "./audit.js";
 export type {
   AuthMode,
   CatalogOptions,

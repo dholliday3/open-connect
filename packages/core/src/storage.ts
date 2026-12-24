@@ -103,6 +103,12 @@ export interface Storage {
   appendAudit(event: AuditEvent): Promise<void>;
   /** Newest first. */
   listAudit(options?: { limit?: number }): Promise<AuditEvent[]>;
+  /**
+   * Deletes up to `limit` audit events from before `before` (milliseconds since the epoch), oldest
+   * first, and returns how many. Fewer than `limit` means no older row is left that another call isn't
+   * already deleting: it must not wait for one. Only `audit.retentionDays` needs it.
+   */
+  pruneAudit?(options: { before: number; limit: number }): Promise<number>;
   getRegistration(connection: string, issuer: string): Promise<RegistrationRow | null>;
   saveRegistration(row: RegistrationRow): Promise<void>;
   listRegistrations(): Promise<RegistrationRow[]>;
@@ -258,6 +264,16 @@ export function memoryStorage(): Storage {
         .slice(-(options?.limit ?? audit.length))
         .reverse()
         .map(clone);
+    },
+    async pruneAudit({ before, limit }) {
+      const old = new Set(
+        audit
+          .filter((event) => event.at < before)
+          .sort((a, b) => a.at - b.at)
+          .slice(0, limit),
+      );
+      audit.splice(0, audit.length, ...audit.filter((event) => !old.has(event)));
+      return old.size;
     },
     async getRegistration(connection, issuer) {
       const row = registrations.get(`${connection}\u0000${issuer}`);

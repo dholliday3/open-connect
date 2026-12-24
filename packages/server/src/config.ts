@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  type AuditOptions,
   type CatalogOptions,
   type ConnectionDefinition,
   type Grants,
@@ -61,6 +62,13 @@ export interface ServiceConfig {
   definitionsRefreshMs?: number;
   /** The most personal connectors one owner may have. Default 20. */
   maxUserConnectorsPerOwner?: number;
+  /**
+   * `{ "retentionDays": 90 }`: how many days of audit events `open-connect-server prune-audit` keeps. The
+   * service deletes nothing by itself, so run that command from a cron.
+   */
+  audit?: AuditOptions;
+  /** Try a typed key against its provider before storing it. Default true. */
+  checkKeys?: boolean;
   /**
    * Where providers are looked up. `{ "nangoFallback": false }` uses open-connect's own catalog
    * alone (docs/design.md, "The provider catalogs"). The OPEN_CONNECT_NANGO_FALLBACK variable wins.

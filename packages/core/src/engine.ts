@@ -1,3 +1,4 @@
+import { checkAuditOptions } from "./audit.js";
 import {
   type AuthMode,
   CREDENTIAL_MODES,
@@ -582,6 +583,7 @@ export function createEngine(options: OpenConnectOptions) {
       if (problem) throw new OpenConnectError("config_error", `Connection "${name}": ${problem}`);
     }
   }
+  checkAuditOptions(options.audit, options.storage);
   if (options.checkKeys !== undefined && typeof options.checkKeys !== "boolean") {
     throw new OpenConnectError("config_error", "checkKeys must be true or false.");
   }

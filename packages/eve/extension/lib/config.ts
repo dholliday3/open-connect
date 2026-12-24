@@ -103,7 +103,7 @@ const FUNCTIONS = [
 ] as const;
 const STRINGS = ["databaseUrl", "schema", "publicUrl"] as const;
 const BOOLEANS = ["migrate", "allowBearerLinks", "allowUserConnectors", "checkKeys"] as const;
-const OBJECTS = ["tools", "grants", "catalog"] as const;
+const OBJECTS = ["tools", "grants", "catalog", "audit"] as const;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

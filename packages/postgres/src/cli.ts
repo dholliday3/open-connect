@@ -4,9 +4,11 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
+  checkRetentionDays,
   type EncryptionKeys,
   FLOW_TTL_MS,
   OpenConnectError,
+  pruneAudit,
   rotateKeys,
 } from "@dholliday3/open-connect-core";
 import pg from "pg";
@@ -19,12 +21,14 @@ const USAGE = `Usage: open-connect <command> [options]
 Commands:
   migrate        Create the schema and apply pending migrations.
   rotate-key     Re-encrypt every credential with the current key.
+  prune-audit    Delete audit events older than --days, in small batches. Safe to run while the app does.
   generate-key   Print a new random 32-byte key, base64.
 
 Options:
   --database-url <url>   Postgres URL. Default: $OPEN_CONNECT_DATABASE_URL, then $DATABASE_URL.
                          Prefer the variable: other users on the machine can see command lines.
   --schema <name>        Default: ${DEFAULT_SCHEMA}.
+  --days <n>             prune-audit: how many days of audit events to keep. Required.
 
 rotate-key reads keys from $OPEN_CONNECT_ENCRYPTION_KEYS as JSON:
   {"current": "k2", "keys": {"k1": "<base64>", "k2": "<base64>"}}
@@ -58,7 +62,12 @@ export async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { "database-url": { type: "string" }, schema: { type: "string" }, help: { type: "boolean" } },
+    options: {
+      "database-url": { type: "string" },
+      schema: { type: "string" },
+      days: { type: "string" },
+      help: { type: "boolean" },
+    },
   });
   const [command] = positionals;
   if (values.help || !command) {
@@ -69,12 +78,14 @@ export async function main(argv: string[]): Promise<number> {
     process.stdout.write(`${randomBytes(32).toString("base64")}\n`);
     return 0;
   }
-  if (command !== "migrate" && command !== "rotate-key") {
+  if (command !== "migrate" && command !== "rotate-key" && command !== "prune-audit") {
     process.stderr.write(`Unknown command "${command}".\n\n${USAGE}`);
     return 1;
   }
   const schema = values.schema ?? DEFAULT_SCHEMA;
   const keys = command === "rotate-key" ? encryptionKeys() : undefined;
+  const days =
+    command === "prune-audit" ? checkRetentionDays(Number(values.days ?? NaN), "--days") : undefined;
   const pool = new pg.Pool({ connectionString: databaseUrl(values["database-url"]), max: 2 });
   try {
     if (command === "migrate") {
@@ -84,6 +95,12 @@ export async function main(argv: string[]): Promise<number> {
           ? `Applied migrations ${applied.join(", ")} to ${schema}.\n`
           : `${schema} is up to date.\n`,
       );
+    } else if (days !== undefined) {
+      const { deleted } = await pruneAudit({
+        storage: postgresStorage(pool, { schema }),
+        retentionDays: days,
+      });
+      process.stdout.write(`Deleted ${deleted} audit events older than ${days} days from ${schema}.\n`);
     } else {
       const result = await rotateKeys({ storage: postgresStorage(pool, { schema }), encryptionKeys: keys! });
       process.stdout.write(

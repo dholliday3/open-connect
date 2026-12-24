@@ -554,6 +554,19 @@ export function postgresStorage(pool: Pool, options: PostgresStorageOptions = {}
       );
     },
 
+    async pruneAudit({ before, limit }) {
+      // MATERIALIZED, so the locking select runs once and never picks more than the limit.
+      const rows = await query<{ count: string }>(
+        `WITH old AS MATERIALIZED (
+           SELECT id FROM ${schema}.audit_events WHERE at < $1::timestamptz
+           ORDER BY at LIMIT $2 FOR UPDATE SKIP LOCKED
+         ), gone AS (
+           DELETE FROM ${schema}.audit_events WHERE id IN (SELECT id FROM old) RETURNING 1
+         ) SELECT count(*) AS count FROM gone`,
+        [time(before), limit],
+      );
+      return Number(rows[0]!.count);
+    },
     async listAudit(options = {}) {
       const limited = options.limit !== undefined;
       const rows = await query<{

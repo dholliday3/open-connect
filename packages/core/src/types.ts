@@ -1,3 +1,4 @@
+import type { AuditOptions } from "./audit.js";
 import type { CatalogOptions, ProviderOverrides } from "./catalog.js";
 import type { Storage } from "./storage.js";
 
@@ -202,6 +203,12 @@ export interface OpenConnectOptions {
    * Default true; false stores whatever is typed (an agent with no route to the provider, say).
    */
   checkKeys?: boolean;
+  /**
+   * How long audit events are kept, for example `{ retentionDays: 90 }`. Unset, every event is kept.
+   * `audit.prune()` does the deleting: the eve extension runs it once a day, and `open-connect prune-audit`
+   * runs it by hand or from a cron.
+   */
+  audit?: AuditOptions;
   /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */
   allowUserConnectors?: boolean;
   /**
