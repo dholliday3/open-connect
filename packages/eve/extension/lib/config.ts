@@ -61,16 +61,21 @@ export interface ConnectExtensionConfig
   allowedReturnOrigins?: string[] | undefined;
   /**
    * The connections the agent gets, by eve name. Mounted as `connect.ts`, `linear` here is eve's
-   * `connect__linear`, and its tools `connect__linear__<tool>`.
+   * `connect__linear`, and its tools `connect__linear__<tool>`. From eve 1.26 the mount's name is left out:
+   * `linear` and `linear__<tool>`, so pick names nothing else in the agent uses.
    */
   eveConnections?: Record<string, EveConnectionConfig> | undefined;
   /** eve caller → open-connect principal, for every connection. Default `evePrincipal`. */
   principal?: PrincipalMapper | undefined;
   /**
    * Also offer the self-serve connectors (docs/self-serve.md) each caller may use, every turn. Off by default.
-   * A connector whose slug one of `eveConnections` already uses is left out.
+   * A connector with a name one of `eveConnections` already uses is left out. `connectionName` names each one
+   * for eve (default: its slug), for a slug the agent already uses.
    */
-  connectors?: boolean | Pick<ConnectorConnectionsOptions, "includePersonal" | "filter"> | undefined;
+  connectors?:
+    | boolean
+    | Pick<ConnectorConnectionsOptions, "includePersonal" | "filter" | "connectionName">
+    | undefined;
   /** Called once open-connect is built, for example to keep it for your own tools or admin pages. */
   onReady?: ((connect: OpenConnect) => void) | undefined;
 }
@@ -164,7 +169,10 @@ export const configSchema: Schema<ConnectExtensionConfig> = {
         typeof value.connectors !== "boolean" &&
         !isObject(value.connectors)
       ) {
-        fail("connectors", "connectors must be true, false, or { includePersonal?, filter? }.");
+        fail(
+          "connectors",
+          "connectors must be true, false, or { includePersonal?, filter?, connectionName? }.",
+        );
       }
       if (value.eveConnections !== undefined) {
         if (!isObject(value.eveConnections)) fail("eveConnections", "eveConnections must be an object.");

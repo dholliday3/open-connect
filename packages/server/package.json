@@ -1,6 +1,6 @@
 {
   "name": "@dholliday3/open-connect-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "The open-connect service: connect pages, provider callbacks and the /v1 token API, over Postgres.",
   "type": "module",
   "license": "MIT",

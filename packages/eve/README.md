@@ -32,7 +32,7 @@ export default connect({
 ## What the mount adds
 
 - **Routes:** `GET` and `POST /eve/v1/open-connect/:path`, open-connect's connect routes (Continue, the form, the provider callback), under `EVE_PUBLIC_ROUTE_PREFIX` when set.
-- **Connections:** one per `eveConnections` entry, named `<mount>__<name>` by eve (`connect__linear`; from eve 1.26 `linear`), and with `connectors` the self-serve connectors each caller may use.
+- **Connections:** one per `eveConnections` entry, named `<mount>__<name>` by eve (`connect__linear`; from eve 1.26 `linear`, so [check for names the agent already uses](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#names-from-eve-126)), and with `connectors` the self-serve connectors each caller may use.
 - **Origins:** eve's sign-in callback origins (`VERCEL_PROJECT_PRODUCTION_URL` on Vercel production, `WORKFLOW_LOCAL_BASE_URL`, `VERCEL_URL`) join `allowedReturnOrigins`.
 - **A schedule:** `<mount>__audit-retention`, once a day. It deletes audit events older than `audit.retentionDays` and does nothing without that option.
 - **Tables:** created or upgraded on first use, as the role in `databaseUrl`.

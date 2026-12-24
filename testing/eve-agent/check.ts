@@ -144,6 +144,7 @@ try {
   const shared = await mcp({ keyHeaders: { authorization: `Token ${keys.shared}` } });
   const open = await mcp({ noAuth: true, noResourceMetadata: true });
   const oauth = await mcp();
+  const notes = await mcp({ noAuth: true, noResourceMetadata: true });
   const elsewhere = await mcp({ noAuth: true });
   await save("header-key", header, { mcpAuth: { type: "key", headers: [{ name: "X-Api-Key" }] } });
   await save("bearer-key", bearer, { mcpAuth: { type: "key" } });
@@ -152,6 +153,7 @@ try {
     mcpAuth: { type: "key", headers: [{ name: "Authorization", prefix: "Token " }] },
   });
   await save("open", open, { mcpAuth: { type: "none" }, authMode: "app" });
+  await save("notes", notes, { mcpAuth: { type: "none" }, authMode: "app" });
   await save("oauth", oauth, {});
   await paste("header-key", ADA, keys.header);
   await paste("bearer-key", ADA, keys.bearer);
@@ -176,6 +178,9 @@ try {
     expect(`${slug}: the server was called once`, server.calls.tools_call, 1);
     expect(`${slug}: with its credential`, server.mcpRequests.at(-1)![name], value);
   }
+
+  // The agent's own notes__list tool and a connector whose slug is `notes`.
+  expect("a slug the agent already uses: named apart", await say("ada", "call notes-app"), /search ran with/);
 
   // Someone else: asked to connect, and never given ada's key. The shared key and the open server work.
   for (const slug of ["header-key", "bearer-key", "oauth"]) {
@@ -224,7 +229,7 @@ try {
   expect(
     "every connection's calls are audited, the open server's too",
     audit.rows.map((row) => row.connection).join(),
-    "bearer-key,header-key,oauth,open,shared-key",
+    "bearer-key,header-key,notes,oauth,open,shared-key",
   );
 
   // `eve start` runs schedules by the clock; `eve dev` has a route that runs one now.
