@@ -274,6 +274,9 @@ function credentialsOf(
   };
 }
 
+/** How many principals' last tokens a bridge remembers, to name one the provider turned down. */
+const MAX_GIVEN = 1000;
+
 type Mode = "user" | "app" | "complete" | "direct";
 
 interface AuthSpec {
@@ -360,46 +363,43 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     }
   }
 
+  // The last token given to eve for each principal, and those the provider has since turned down.
+  const given = new Map<string, string>();
+  const rejected = new Map<string, string>();
+
   async function token(principal: Principal, mode: Mode, rejectedToken?: string): Promise<TokenResult> {
     const result = await issue(principal, mode, rejectedToken);
+    const key = principalKey(principal);
+    given.delete(key);
+    given.set(key, result.token);
+    // Our choice: enough for everyone in a busy process, and few enough not to grow without end.
+    if (given.size > MAX_GIVEN) given.delete(given.keys().next().value!);
     return result.expiresAt === undefined
       ? { token: result.token }
       : { token: result.token, expiresAt: result.expiresAt };
   }
 
-  // Whose token the provider turned down, with how many calls said so, until each has asked again.
-  const rejected = new Map<string, number>();
-  // The tokens being replaced now: a call that asks meanwhile waits for the new one.
-  const replacing = new Map<string, Promise<TokenResult>>();
-
   /**
-   * On a 401 eve calls `evict`, asks for a token again and retries the call once. The next `getToken`
-   * then says the token open-connect holds was turned down, so it makes another where it can (a refresh
-   * token, a login, client credentials). One made in the last minute, for another call that got the same
-   * 401, is handed out as it is.
+   * On a 401 eve calls `evict`, asks for a token again and retries the call once. eve doesn't say which
+   * token it was, so the last one given to it is meant. The next `getToken` names that token to
+   * open-connect, which makes another where it can (a refresh token, a login, client credentials), and
+   * otherwise ignores a token it has replaced already or one made in the last minute.
    */
   async function evict(who: EveCaller, person: boolean): Promise<void> {
     // eve wants no error from here; getToken gives the same one.
     const principal = await principalFor(who, person).catch(() => undefined);
-    if (!principal) return;
-    const key = principalKey(principal);
-    rejected.set(key, (rejected.get(key) ?? 0) + 1);
+    const last = principal && given.get(principalKey(principal));
+    if (principal && last !== undefined) rejected.set(principalKey(principal), last);
   }
 
   async function retoken(principal: Principal, mode: Mode): Promise<TokenResult> {
     const key = principalKey(principal);
-    const calls = rejected.get(key) ?? 0;
-    if (calls > 1) rejected.set(key, calls - 1);
-    else rejected.delete(key);
-    const underway = replacing.get(key);
-    if (underway) return underway;
-    if (calls === 0) return token(principal, mode);
-    const replaced = (async () => token(principal, mode, (await token(principal, mode)).token))();
-    replacing.set(key, replaced);
+    const turnedDown = rejected.get(key);
     try {
-      return await replaced;
+      return await token(principal, mode, turnedDown);
     } finally {
-      replacing.delete(key);
+      // Calls that asked meanwhile named it too. A later evict may have named another.
+      if (rejected.get(key) === turnedDown) rejected.delete(key);
     }
   }
 
@@ -415,7 +415,8 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
 
   async function headers(ctx: SessionContext, sendAs: Exclude<SendAs, "bearer">) {
     const person = !spec.shared && sendAs !== "none";
-    if (!person && steered(ctx)) throw steeredRefusal();
+    // Whoever's credential it is: eve's own check covers only what goes through its auth.
+    if (steered(ctx)) throw steeredRefusal();
     const mode = !person ? "app" : sendAs === "headers" ? "user" : "direct";
     return (await issue(await principalFor(caller(ctx), person), mode)).headers;
   }

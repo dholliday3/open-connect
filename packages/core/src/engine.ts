@@ -52,7 +52,7 @@ import {
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { loadRsaKey } from "./jwt.js";
-import { checkKey, type KeyCheck } from "./key-check.js";
+import { checkKey, judgeKey, KEY_CHECK_TIMEOUT_MS, type KeyCheck } from "./key-check.js";
 import { misplacedKeyProblem } from "./key-placement.js";
 import {
   createMcp,
@@ -212,6 +212,8 @@ export const FORM_MODES: ReadonlySet<AuthMode> = new Set([
   "BILL",
   "TBA",
 ]);
+const CONNECTOR_CHANGED =
+  "This connector was changed or removed since the link was made. Ask the app for a new link.";
 /** Form modes whose credential nothing has tried yet when it is saved (a TWO_STEP or BILL one just logged in). */
 const CHECKED_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC", "JWT", "SIGNATURE"]);
 /** Auth modes whose every request is signed (OAuth 1.0a), so token() needs the request. */
@@ -1172,10 +1174,7 @@ export function createEngine(options: OpenConnectOptions) {
   function checkFlowConnector(flow: FlowRow): void {
     const id = typeof flow.data.connectorId === "string" ? flow.data.connectorId : undefined;
     if (id !== connectorIdOf(flow.connection)) {
-      throw new OpenConnectError(
-        "flow_error",
-        "This connector was changed or removed since the link was made. Ask the app for a new link.",
-      );
+      throw new OpenConnectError("flow_error", CONNECTOR_CHANGED);
     }
   }
 
@@ -1549,10 +1548,13 @@ export function createEngine(options: OpenConnectOptions) {
       let consentProvider = provider;
       if (isGoogleOAuth(provider)) {
         const existing = await storage.getCredential(session.connection, session.principal);
+        const held = existing ? secretIfReadable(existing) : undefined;
+        // Another client's refresh token can't cover this client's grant, so Google is asked for a new one.
         const account =
           existing?.status === "active" &&
           !madeForAnother(provider, existing) &&
-          secretIfReadable(existing)?.refreshToken
+          held?.refreshToken &&
+          !otherClient(session.connection, held)
             ? googleAccountOf(existing)
             : undefined;
         incremental = account !== undefined;
@@ -1802,7 +1804,9 @@ export function createEngine(options: OpenConnectOptions) {
     } = {},
   ): Promise<CredentialRow> {
     const at = now();
-    const refreshToken = tokens.refreshToken ?? keepRefresh;
+    // Client credentials are asked for again with the client itself: a refresh token has no use, and would tie the row to that client.
+    const refreshToken =
+      provider.auth_mode === "OAUTH2_CC" ? undefined : (tokens.refreshToken ?? keepRefresh);
     // A refresh keeps the metadata (its response often has none); a reconnect, maybe of another account, replaces it.
     const kept = keepRefresh !== undefined ? previous : null;
     const metadata: Record<string, unknown> = { ...kept?.metadata, ...tokens.metadata };
@@ -2383,7 +2387,8 @@ export function createEngine(options: OpenConnectOptions) {
             );
           }
           // Google returns a refresh token only on the first authorization; the one we hold covers the combined grant.
-          if (!tokens.refreshToken) keepRefresh = openSecret(active).refreshToken;
+          const held = openSecret(active);
+          if (!tokens.refreshToken && !otherClient(flow.connection, held)) keepRefresh = held.refreshToken;
         }
         const metadata = {
           ...(binding ? { mcp: binding } : {}),
@@ -2566,10 +2571,28 @@ export function createEngine(options: OpenConnectOptions) {
     return saved;
   }
 
+  /** The same credential with every secret in it replaced by one that can't be right. */
+  function madeUpSecret(provider: ResolvedProvider, secret: CredentialSecret): CredentialSecret {
+    const wrong = "0".repeat(16);
+    const schema = Object.fromEntries(credentialSchema(provider));
+    const fields = Object.entries(secret.fields ?? {}).map(([name, value]) => [
+      name,
+      schema[name]?.secret === false ? value : wrong,
+    ]);
+    return {
+      ...secret,
+      ...(secret.apiKey !== undefined ? { apiKey: wrong } : {}),
+      ...(secret.username !== undefined ? { username: wrong, password: wrong } : {}),
+      ...(secret.accessToken !== undefined ? { accessToken: wrong } : {}),
+      ...(secret.fields ? { fields: Object.fromEntries(fields) } : {}),
+    };
+  }
+
   /**
    * Asks the provider whether a typed credential works, before it is stored: an MCP connector lists its
    * server's tools with it; anything else makes the catalog's check request. Undefined when nothing can
-   * be asked: no check is declared, or a login already proved the credential (TWO_STEP, BILL).
+   * be asked: no check is declared, the credential isn't in a header open-connect fills (so the request
+   * would go out without it), or a login already proved it (TWO_STEP, BILL).
    */
   async function tryKey(
     connection: string,
@@ -2579,32 +2602,31 @@ export function createEngine(options: OpenConnectOptions) {
     if (options.checkKeys === false || !CHECKED_MODES.has(provider.auth_mode)) return undefined;
     const def = definition(connection);
     const headers = headersFor(provider, secret, def);
+    const madeUp = headersFor(provider, madeUpSecret(provider, secret), def);
+    if (JSON.stringify(headers) === JSON.stringify(madeUp)) return undefined;
+    // One limit for every request of the check: a person waits on the form meanwhile.
+    const signal = AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS);
     if (snapshot.connectors.get(connection)?.def.protocol === "mcp") {
-      try {
-        await mcpFor(connection).listTools(provider, headers, 1);
-        return { result: "accepted" };
-      } catch (error) {
-        const status = isRefusal(error) ? (error.providerStatus ?? 0) : 0;
-        const result = status === 401 || status === 403 ? "refused" : "unknown";
-        return { result, status, why: status ? `HTTP ${status}` : "the MCP server couldn't be asked" };
-      }
+      const status = (sent: Record<string, string>) =>
+        mcpFor(connection)
+          .listTools(provider, sent, 1, signal)
+          .then(
+            () => 200,
+            (error: unknown) => (isRefusal(error) ? (error.providerStatus ?? 0) : 0),
+          );
+      return judgeKey(await status(headers), () => status(madeUp), "listing the MCP server's tools");
     }
     const verification = provider.proxy?.verification;
     // A check on a host of the catalog's own isn't for a key that belongs to a host set in code.
     if (verification?.base_url_override && def.overrides?.proxy?.base_url) return undefined;
-    const madeUp: CredentialSecret = {
-      ...secret,
-      ...(secret.apiKey !== undefined ? { apiKey: "0".repeat(16) } : {}),
-      ...(secret.username !== undefined ? { username: "0".repeat(16), password: "0".repeat(16) } : {}),
-      ...(secret.accessToken !== undefined ? { accessToken: "0".repeat(16) } : {}),
-    };
     return checkKey(
       isStatic(connection) ? orgProviderFetch : fetchFor(connection),
       verification,
       provider.proxy?.base_url,
       { connectionConfig: def.connectionConfig ?? {} },
       headers,
-      headersFor(provider, madeUp, def),
+      madeUp,
+      signal,
     );
   }
 
@@ -2617,6 +2639,15 @@ export function createEngine(options: OpenConnectOptions) {
     checkPrincipal(input.principal);
     await ensureDefinitions();
     const provider = providerFor(input.connection);
+    // The connector these credentials were typed for. An admin can repoint it while the lock or the check
+    // is waited for, and a key typed for one host must never be stored for another.
+    const typedFor = connectorData(input.connection);
+    const checkUnchanged = () => {
+      if (Object.hasOwn(snapshot.connections, input.connection)) {
+        if (connectorIdOf(input.connection) === typedFor.connectorId) return;
+      }
+      throw new OpenConnectError("flow_error", CONNECTOR_CHANGED);
+    };
     if (!FORM_MODES.has(provider.auth_mode) || isSignedProvider(definition(input.connection).provider)) {
       throw new OpenConnectError(
         "bad_request",
@@ -2636,6 +2667,7 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     await storage.withCredentialLock(input.connection, input.principal, async () => {
+      checkUnchanged();
       const previous = await storage.getCredential(input.connection, input.principal);
       const at = now();
       let made: { secret: CredentialSecret; expiresAt: number | null; metadata: Record<string, unknown> } = {
@@ -2684,6 +2716,8 @@ export function createEngine(options: OpenConnectOptions) {
           ),
         );
       }
+      await ensureDefinitions();
+      checkUnchanged();
       await storage.saveCredential({
         id: previous?.id ?? randomToken(16),
         connection: input.connection,
@@ -2691,7 +2725,7 @@ export function createEngine(options: OpenConnectOptions) {
         provider: provider.name,
         status: "active",
         scopes: [],
-        metadata: { ...made.metadata, ...connectorData(input.connection) },
+        metadata: { ...made.metadata, ...typedFor },
         secret: sealSecret(input.connection, input.principal, made.secret),
         expiresAt: made.expiresAt,
         createdAt: previous?.createdAt ?? at,
@@ -2728,8 +2762,9 @@ export function createEngine(options: OpenConnectOptions) {
   const issuedAt = (row: CredentialRow) => row.refreshedAt ?? row.createdAt;
 
   /**
-   * When a stored token ends: what its answer said, or else what the catalog says of the provider's
-   * tokens. That second one is only for a row stored before the catalog said so.
+   * When a stored token may end: what its answer said, or else what the catalog guesses for a provider
+   * whose answers never say. A guess (`row.expiresAt` is null) is only a reason to refresh early: past it,
+   * the token stays in use until the provider turns it down.
    */
   function endsAt(provider: ResolvedProvider, row: CredentialRow): number | null {
     if (row.expiresAt !== null || provider.auth_mode !== "OAUTH2" || !provider.token_expires_in_ms) {
@@ -3227,7 +3262,7 @@ export function createEngine(options: OpenConnectOptions) {
   function dueForRefresh(provider: ResolvedProvider, row: CredentialRow): boolean {
     if (!needsRefresh(provider, row, now())) return false;
     const failedAt = failedRefreshes.get(refreshKey(row)) ?? Number.NEGATIVE_INFINITY;
-    return endsAt(provider, row)! <= now() || now() - failedAt >= REFRESH_RETRY_MS;
+    return (row.expiresAt !== null && row.expiresAt <= now()) || now() - failedAt >= REFRESH_RETRY_MS;
   }
 
   /** refresh(), but a passing failure leaves the token in hand in use while it is valid (design §4). */
@@ -3239,8 +3274,7 @@ export function createEngine(options: OpenConnectOptions) {
     links: boolean,
     rejected: string | undefined,
   ): Promise<CredentialRow> {
-    const ends = endsAt(provider, row);
-    const usable = ends !== null && ends > now() && !turnedDown(provider, row, rejected);
+    const usable = (row.expiresAt === null || row.expiresAt > now()) && !turnedDown(provider, row, rejected);
     /** Goes on with the token in hand; the next try waits REFRESH_RETRY_MS. */
     const keep = (): CredentialRow => {
       for (const [key, at] of failedRefreshes)
@@ -3248,7 +3282,12 @@ export function createEngine(options: OpenConnectOptions) {
       failedRefreshes.set(refreshKey(row), now());
       return row;
     };
-    if (otherClient(connection, openSecret(row))) {
+    const secret = openSecret(row);
+    // Due by the catalog's guess, with nothing to refresh it with.
+    if (row.expiresAt === null && usable && provider.auth_mode === "OAUTH2" && !secret.refreshToken) {
+      return keep();
+    }
+    if (otherClient(connection, secret)) {
       if (usable) return keep();
       const code = "reconsent_required";
       await audit({ action: "refresh", decision: "refused", connection, principal, code });

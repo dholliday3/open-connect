@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { catalog, type KeyVerification } from "../src/catalog.js";
+import { KEY_CHECK_TIMEOUT_MS } from "../src/key-check.js";
 import { OWNED_PROVIDERS } from "../src/providers/catalog/index.js";
 import { memoryStorage } from "../src/storage.js";
 import type { ConnectionDefinition, OpenConnectOptions } from "../src/types.js";
@@ -186,6 +187,59 @@ describe("a typed key is tried before it is stored", () => {
     expect(sent).toEqual([`ada:${WRONG}`, `${"0".repeat(16)}:${"0".repeat(16)}`]);
   });
 
+  it("asks nothing when the key isn't in a header it fills, since the check would go out without it", async () => {
+    const provider = await api(() => ({ status: 401 }));
+    // The documented way to use a provider that takes its key in the URL: your own code places it.
+    const placed = keyed(provider.url, undefined, {
+      provider: "opencage",
+      overrides: { proxy: { base_url: provider.url, query: {} } },
+    });
+    await save(placed, "0123456789abcdef".repeat(2));
+    expect(await stored(placed)).not.toBeNull();
+    expect(provider.seen).toEqual([]);
+    expect(placed.errors).toEqual([]);
+  });
+
+  it("replaces every secret field in the made-up credential, and no field that isn't one", async () => {
+    const provider = await api(() => ({ status: 403 }));
+    const s = keyed(provider.url, undefined, {
+      provider: "trello",
+      overrides: { proxy: { base_url: provider.url } },
+    });
+    const fields = Object.keys(catalog.spec("trello")!.credentials!);
+    await expect(
+      s.connect.engine.saveCredentials({
+        connection: "keyed",
+        principal: alice,
+        credentials: Object.fromEntries(fields.map((name) => [name, "a".repeat(64)])),
+      }),
+    ).rejects.toThrow(/HTTP 403/);
+    expect(JSON.stringify(provider.seen[0]!.headers)).toContain("a".repeat(64));
+    expect(JSON.stringify(provider.seen[1]!.headers)).not.toContain("a".repeat(64));
+  });
+
+  it("gives up after one limit for the whole check, however many requests it takes", async () => {
+    const server = createServer(() => undefined);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const hung = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const s = open(hung, { endpoints: ["/a", "/b", "/c"] });
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 200);
+      return controller.signal;
+    });
+    try {
+      await save(s, KEY);
+      // The guarded fetch has a limit of its own for each request.
+      expect(timeout.mock.calls.filter(([ms]) => ms === KEY_CHECK_TIMEOUT_MS)).toHaveLength(1);
+    } finally {
+      timeout.mockRestore();
+      server.closeAllConnections();
+    }
+    expect(s.errors.map(String)).toEqual([expect.stringContaining("got no answer")]);
+  });
+
   it("doesn't send a self-hosted server's key to the check host the catalog names", async () => {
     const provider = await api(() => ({ status: 401 }));
     const s = open(provider.url, { endpoints: ["/me"], base_url_override: "https://elsewhere.example" });
@@ -214,6 +268,49 @@ describe("a key pasted for an MCP server", () => {
       expect(server.calls.tools_list).toBe(1);
       expect(s.errors).toEqual([]);
     }
+  });
+
+  it("saves one that a server knows but gives no permission: a made-up key gets another answer", async () => {
+    const seen: (string | undefined)[] = [];
+    const provider = await api((request) => {
+      seen.push(request.headers["x-api-key"] as string | undefined);
+      return { status: request.headers["x-api-key"] === KEY ? 403 : 401 };
+    });
+    const s = setup({ allowHosts: ["127.0.0.1"], checkKeys: true });
+    await s.connect.admin.saveConnector(
+      connector({ serverUrl: `${provider.url}/mcp` } as Awaited<ReturnType<typeof mcpServer>>),
+      root,
+    );
+    await paste(s, KEY);
+    expect(await s.storage.getCredential("notes", alice)).not.toBeNull();
+    expect(seen).toEqual([KEY, "0".repeat(16)]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it("never stores a key typed for one server after an admin repoints the connector during the check", async () => {
+    const other = await mcpServer({ keyHeaders: { "x-api-key": KEY } });
+    const s = setup({ allowHosts: ["127.0.0.1"], checkKeys: true, definitionsRefreshMs: 0 });
+    // The first server answers the check only once an admin has pointed the connector at another one.
+    const first = createServer((request, response) => {
+      request.resume();
+      void s.connect.admin.saveConnector(connector(other), root).then(() => response.writeHead(500).end());
+    });
+    servers.push(first);
+    await new Promise<void>((resolve) => first.listen(0, "127.0.0.1", resolve));
+    const serverUrl = `http://127.0.0.1:${(first.address() as AddressInfo).port}/mcp`;
+    await s.connect.admin.saveConnector(
+      connector({ serverUrl } as Awaited<ReturnType<typeof mcpServer>>),
+      root,
+    );
+    const saved = vi.spyOn(s.storage, "saveCredential");
+    const link = await s.connect.connectUrl({ connection: "notes", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "form") throw new Error("expected a form");
+    const error = await s.connect.engine.submitForm(begun.formToken, { apiKey: KEY }).catch((e: Error) => e);
+    expect(error).toMatchObject({ code: "flow_error" });
+    expect(saved).not.toHaveBeenCalled();
+    expect(await s.storage.getCredential("notes", alice)).toBeNull();
+    expect(other.calls.tools_list ?? 0).toBe(0);
   });
 
   it("refuses one a server with an open handshake turns down at tools/list", async () => {

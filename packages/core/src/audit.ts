@@ -63,6 +63,8 @@ export async function pruneAudit(options: {
   now?: (() => Date) | undefined;
 }): Promise<PruneAuditResult> {
   const { storage, maxMs } = options;
+  if (maxMs !== undefined && !(maxMs >= 0))
+    throw configError("maxMs must be a number of milliseconds, 0 or more.");
   const days = checkRetentionDays(options.retentionDays, "retentionDays");
   if (!storage.pruneAudit) throw configError("This storage has no pruneAudit.");
   const before = (options.now?.() ?? new Date()).getTime() - days * DAY_MS;

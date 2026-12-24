@@ -12,12 +12,33 @@ export const KEY_CHECK_TIMEOUT_MS = 10_000;
 export type KeyCheck =
   { result: "accepted" } | { result: "refused" | "unknown"; status: number; why: string };
 
+/**
+ * What one answer to a check request says of the key. A 403 alone doesn't say: `control` asks the same
+ * with a made-up key, and a provider that answers that one 401 knows this key, which only lacks a
+ * permission. `status` 0 is no answer.
+ */
+export async function judgeKey(
+  status: number,
+  control: () => Promise<number>,
+  what: string,
+): Promise<KeyCheck> {
+  if (status >= 200 && status < 300) return { result: "accepted" };
+  if (status === 401) return { result: "refused", status, why: `HTTP ${status}` };
+  if (status === 403) {
+    const other = await control();
+    if (other === 401) return { result: "accepted" };
+    if (other === 403) return { result: "refused", status, why: `HTTP ${status}` };
+  }
+  return { result: "unknown", status, why: `${what} got ${status === 0 ? "no answer" : `HTTP ${status}`}` };
+}
+
 /** One catalog check request, filled in; undefined when a template needs a value open-connect doesn't hold. */
 function checkRequests(
   verification: KeyVerification,
   baseUrl: string,
   vars: TemplateVars,
   headers: Record<string, string>,
+  signal: AbortSignal,
 ): { url: string; init: RequestInit }[] | undefined {
   try {
     const base = verification.base_url_override
@@ -46,7 +67,7 @@ function checkRequests(
           ...headers,
         },
         ...(data !== undefined ? { body: data } : {}),
-        signal: AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS),
+        signal,
       },
     }));
   } catch {
@@ -57,8 +78,8 @@ function checkRequests(
 /**
  * Asks the provider whether a typed key is good, with the request its catalog entry declares
  * (`proxy.verification`), through a guarded fetch: any endpoint that answers 2xx accepts it. Undefined
- * when there is nothing to ask. `madeUp` are the same headers around a key that can't be right: a
- * provider that answers it 401 and this key 403 knows the key, which only lacks a permission.
+ * when there is nothing to ask. `madeUp` are the same headers around a key that can't be right (see
+ * judgeKey); `signal` ends the whole check.
  */
 export async function checkKey(
   fetchFn: typeof fetch,
@@ -67,9 +88,10 @@ export async function checkKey(
   vars: TemplateVars,
   headers: Record<string, string>,
   madeUp: Record<string, string>,
+  signal: AbortSignal,
 ): Promise<KeyCheck | undefined> {
   if (!verification?.endpoints?.length || baseUrl === undefined) return undefined;
-  const requests = checkRequests(verification, baseUrl, vars, headers);
+  const requests = checkRequests(verification, baseUrl, vars, headers, signal);
   if (!requests) return undefined;
   /** The answer's status, or 0 for none. Its body is never read: it can hold more keys. */
   const ask = async (url: string, init: RequestInit): Promise<number> => {
@@ -81,30 +103,16 @@ export async function checkKey(
       return 0;
     }
   };
-  let refused: number | undefined;
-  let unknown: number | undefined;
+  const answers: KeyCheck[] = [];
   for (const { url, init } of requests) {
-    const status = await ask(url, init);
-    if (status >= 200 && status < 300) return { result: "accepted" };
-    if (status === 401) refused = status;
-    else if (status === 403) {
-      const control = await ask(url, {
-        ...init,
-        headers: { ...(init.headers as Record<string, string>), ...madeUp },
-        signal: AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS),
-      });
-      if (control === 401) return { result: "accepted" };
-      if (control === 403) refused = status;
-      else unknown = status;
-    } else unknown = status;
+    const answer = await judgeKey(
+      await ask(url, init),
+      () => ask(url, { ...init, headers: { ...(init.headers as Record<string, string>), ...madeUp } }),
+      "the check request",
+    );
+    if (answer.result === "accepted") return answer;
+    answers.push(answer);
   }
-  if (unknown !== undefined || refused === undefined) {
-    const status = unknown ?? 0;
-    return {
-      result: "unknown",
-      status,
-      why: status === 0 ? "the check request got no answer" : `the check request got HTTP ${status}`,
-    };
-  }
-  return { result: "refused", status: refused, why: `HTTP ${refused}` };
+  // Refused only when nothing else was said: one endpoint that couldn't be asked might have accepted it.
+  return answers.find((answer) => answer.result === "unknown") ?? answers[0];
 }

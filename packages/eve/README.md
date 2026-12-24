@@ -80,7 +80,7 @@ eve's caller becomes an open-connect principal through `principal`, which defaul
 
 A person or other caller also carries `login`, the login eve authenticated, whole (`EveLogin`), so a directory can map several logins to one person ([docs/eve.md](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#people-who-sign-in-more-than-one-way)). Pass your own `principal` to use another id, or to name a bot or service caller, for example `{ type: "agent", id: "triage-bot" }`. Return `null` to refuse. On a `user` tool the mapping must return a `user`: the person connects their own account to it, so an `app` or `agent` principal is refused with `principal_required` and no link is made. A mapping that throws fails closed as `unavailable`; its error goes to `onError`, never to the model.
 
-**A token the provider turned down.** On a 401 eve calls the auth's `evict`, asks for a token again and retries once. open-connect then makes another token where it can (a refresh token, a login, client credentials), so the person notices nothing; where it can't, eve asks them to connect.
+**A token the provider turned down.** On a 401 eve calls the auth's `evict`, asks for a token again and retries once. open-connect then makes another token where it can (a refresh token, client credentials, or a login whose token is a bearer token), so the person notices nothing. Where it can't, eve asks the person to connect again; for a shared credential the call fails and an admin connects it again. eve tells the bridge nothing about a credential sent in another header (`sendAs`), so a refused one stays refused until it is replaced or its lifetime ends.
 
 Refusals become eve's errors. Messages are open-connect's own: they say what to do and never carry a token or secret.
 

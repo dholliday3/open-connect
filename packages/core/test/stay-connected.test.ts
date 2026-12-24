@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { catalog } from "../src/catalog.js";
 import { createEngine } from "../src/engine.js";
 import { openConnect } from "../src/open-connect.js";
+import type { ConnectionDefinition } from "../src/types.js";
 import { alice, bob, type Harness, harness } from "./helpers.js";
 
 let h: Harness | undefined;
@@ -87,29 +88,78 @@ describe("a provider that never says how long a token lives", () => {
   const omitted = (extra = {}) =>
     harness({}, { fetch: through(async (_form, real) => without(await real(), "expires_in")), ...extra });
 
-  it("Salesforce tokens are refreshed as if they lasted the shortest session timeout", async () => {
+  /** The connection with the catalog's guess for Salesforce, on the same storage. */
+  function guessing(s: Harness, extra: Partial<ConnectionDefinition> = {}) {
+    const def = s.engine.definition("linear");
+    const overrides = { ...def.overrides, token_expires_in_ms: 15 * MINUTE };
+    return createEngine({
+      ...s.engine.options,
+      connections: { linear: { ...def, ...extra, overrides } },
+    });
+  }
+
+  it("Salesforce tokens are refreshed at half the shortest session timeout", async () => {
     for (const name of ["salesforce", "salesforce-sandbox"]) {
       expect(catalog.spec(name)!.token_expires_in_ms).toBe(15 * MINUTE);
     }
     h = await omitted();
     const { fake, clock } = h;
-    const def = h.engine.definition("linear");
-    const engine = createEngine({
-      ...h.engine.options,
-      connections: {
-        linear: { ...def, overrides: { ...def.overrides, token_expires_in_ms: 15 * MINUTE } },
-      },
-    });
+    const engine = guessing(h);
     // Stored by a version whose catalog said nothing: no expiry on the row.
     await h.connect();
-    const old = (await h.storage.getCredential("linear", alice))!;
-    expect(old.expiresAt).toBeNull();
+    expect((await h.storage.getCredential("linear", alice))!.expiresAt).toBeNull();
     clock.now += 7 * MINUTE;
-    await engine.access("linear", alice);
+    const first = await engine.access("linear", alice);
     expect(fake.calls.refresh_token).toBe(0);
     clock.now += 30 * DAY;
-    expect((await engine.access("linear", alice)).expiresAt).toBe(clock.now + 15 * MINUTE);
+    const next = await engine.access("linear", alice);
+    expect(next.token).not.toBe(first.token);
+    // A guess is no expiry: the caller isn't told one.
+    expect(next.expiresAt).toBeUndefined();
+    clock.now += 7 * MINUTE;
+    await engine.access("linear", alice);
     expect(fake.calls.refresh_token).toBe(1);
+    clock.now += 1 * MINUTE;
+    await engine.access("linear", alice);
+    expect(fake.calls.refresh_token).toBe(2);
+  });
+
+  it("goes on with the token past the guess when it can't be refreshed, until it is turned down", async () => {
+    // No refresh token at all.
+    h = await harness(
+      {},
+      {
+        fetch: through(async (_form, real) =>
+          without(await without(await real(), "expires_in"), "refresh_token"),
+        ),
+      },
+    );
+    await h.connect();
+    const only = guessing(h);
+    const { token } = await only.access("linear", alice);
+    h.clock.now += 30 * DAY;
+    expect((await only.access("linear", alice)).token).toBe(token);
+    expect(await status(h)).toBe("active");
+    await h.fake.close();
+
+    // A passing outage at the token endpoint.
+    let down = false;
+    h = await omitted({
+      fetch: through(async (form, real) =>
+        down && isRefresh(form) ? json({}, 503) : without(await real(), "expires_in"),
+      ),
+    });
+    await h.connect();
+    const engine = guessing(h);
+    const first = await engine.access("linear", alice);
+    down = true;
+    h.clock.now += 30 * DAY;
+    expect((await engine.access("linear", alice)).token).toBe(first.token);
+    const refused = await refusalOf(engine.access("linear", alice, undefined, { rejected: first.token }));
+    expect(refused.code).toBe("provider_error");
+    down = false;
+    h.clock.now += 5 * MINUTE;
+    expect((await engine.access("linear", alice)).token).not.toBe(first.token);
   });
 
   it("leaves a token alone where nobody knows its lifetime, until it is turned down", async () => {
@@ -169,6 +219,39 @@ describe("an OAuth client id edited in code", () => {
 
     expect((await h.engine.access("linear", alice)).token).not.toBe(first.token);
     expect(sent).toEqual([CLIENT_ID]);
+  });
+
+  it("doesn't tie client credentials to the client that got them, whatever their answer holds", async () => {
+    h = await harness(
+      {},
+      {
+        fetch: through(async (_form, real) => {
+          const body = (await (await real()).json()) as Record<string, unknown>;
+          return json({ ...body, refresh_token: "useless" });
+        }),
+      },
+    );
+    const app = { type: "app", id: "app" } as const;
+    const def = h.engine.definition("linear");
+    const engine = (clientId: string) =>
+      createEngine({
+        ...h!.engine.options,
+        connections: {
+          linear: { ...def, clientId, overrides: { ...def.overrides, auth_mode: "OAUTH2_CC" } },
+        },
+      });
+    const first = await engine(CLIENT_ID).access("linear", app);
+    const secret = (await h.storage.getCredential("linear", app))!.secret;
+    const { credentialAad } = await import("../src/crypto.js");
+    expect(Object.keys(JSON.parse(h.engine.keyring.open(secret, credentialAad("linear", app))))).toEqual([
+      "accessToken",
+    ]);
+    // Kept with another client, then refreshed with the one configured now.
+    await engine(CLIENT_ID).storage.saveCredential({
+      ...(await h.storage.getCredential("linear", app))!,
+      expiresAt: h.clock.now,
+    });
+    expect((await engine(CLIENT_ID).access("linear", app)).token).not.toBe(first.token);
   });
 
   it("asks at once when the provider has turned the token down", async () => {

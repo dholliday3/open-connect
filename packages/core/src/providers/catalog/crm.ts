@@ -56,7 +56,7 @@ function salesforce(display_name: string, login: string): OwnedProvider {
     spec,
     source: [SALESFORCE_ENDPOINTS, SALESFORCE_REVOKE, SALESFORCE_SCOPES, SALESFORCE_TIMEOUT],
     verified: true,
-    note: "The API base URL is the token response's instance_url, filled per credential. The token answer states no lifetime, so tokens are refreshed as if they lasted 15 minutes, the shortest session timeout. Where yours is longer: set overrides.token_expires_in_ms.",
+    note: "The API base URL is the token response's instance_url, filled per credential. The token answer states no lifetime, so a token is refreshed after about 7 minutes, half the shortest session timeout. Where yours is longer: set overrides.token_expires_in_ms.",
   };
 }
 

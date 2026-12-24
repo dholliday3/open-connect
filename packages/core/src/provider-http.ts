@@ -188,8 +188,8 @@ function expiryFrom(provider: ResolvedProvider, body: Record<string, unknown>, n
   const seconds = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
   const unit = provider.expires_in_unit === "milliseconds" ? 1 : 1000;
   if (Number.isFinite(seconds) && seconds > 0) return now + seconds * unit;
-  // Some catalog entries give a fixed lifetime instead of an expires_in.
-  return provider.token_expires_in_ms ? now + provider.token_expires_in_ms : null;
+  // The catalog's token_expires_in_ms is a guess, not an answer: the engine refreshes by it, and never expires a token by it.
+  return null;
 }
 
 /**

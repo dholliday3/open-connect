@@ -44,6 +44,7 @@ describe("audit retention", () => {
   it("goes on until no old row is left, and stops early at maxMs with the rest for the next run", async () => {
     const { connect, storage } = app({ retentionDays: 1 });
     for (let i = 0; i < AUDIT_PRUNE_BATCH * 2 + 5; i++) await old(storage, 2);
+    await expect(connect.audit.prune({ maxMs: Number.NaN })).rejects.toThrow(/maxMs must be a number/);
     expect(await connect.audit.prune({ maxMs: 0 })).toEqual({ deleted: AUDIT_PRUNE_BATCH, done: false });
     expect(await connect.audit.prune()).toEqual({ deleted: AUDIT_PRUNE_BATCH + 5, done: true });
   });

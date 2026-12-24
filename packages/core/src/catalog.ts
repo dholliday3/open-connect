@@ -140,6 +140,11 @@ export interface ProviderSpec {
     token_expiration_strategy?: "expireAt" | "expireIn";
     refresh_token?: string;
   };
+  /**
+   * How long tokens last where the provider's answer never says. For OAUTH2 it is a guess: a token older
+   * than half of it is refreshed, and one that can't be is used until the provider turns it down. For
+   * TWO_STEP and BILL it is the token's lifetime, and 0 is no fixed one.
+   */
   token_expires_in_ms?: number;
   /**
    * TWO_STEP and BILL, open-connect's own field: the longest a token made by login is used, from

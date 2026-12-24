@@ -58,7 +58,7 @@ That file is all the code. The extension adds:
 | the connect routes a person's browser goes through (Continue, the provider, the callback) | `GET` and `POST /eve/v1/open-connect/:path` |
 | one eve connection per `eveConnections` entry, with open-connect's auth | `connect__<name>`, tools `connect__<name>__<tool>`; from eve 1.26, `<name>` and `<name>__<tool>` |
 | the self-serve connectors each caller may use, with `connectors: true` | `connect__<slug>`; from eve 1.26, `<slug>` |
-| a daily clean-up of old audit events, which does nothing unless you set `audit: { retentionDays }` | the schedule `connect__audit-retention`, 03:17 |
+| a daily clean-up of old audit events, which does nothing unless you set `audit: { retentionDays }` | the schedule `connect__audit-retention`, 03:17 (UTC on Vercel, the server's time zone elsewhere) |
 | eve's sign-in callback origins, added to the allowed return origins | read from `VERCEL_*` and `WORKFLOW_LOCAL_BASE_URL`, as eve does |
 | its tables, created on first use | the `open_connect` schema, or `schema` |
 

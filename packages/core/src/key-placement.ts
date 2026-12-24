@@ -59,7 +59,7 @@ export function misplacedKeyProblem(spec: ProviderSpec): string | undefined {
 
 export function misplacedKeyMessage(field: string, place: string): string {
   const part = field.split(".")[1];
-  return `the catalog's ${field} puts this provider's key in ${place}, and open-connect sends credentials in headers only, so every call would go out without it. A connector can't use it. A connection in code can, when your own code adds the key: set overrides: { proxy: { ${part}: {} } } and place token() yourself, where no model reads the request.`;
+  return `the catalog's ${field} puts this provider's key in ${place}, and open-connect hands out keys for headers only: redirects, next-page links and errors repeat the rest of a request, and a model can read those. A connector can't use this provider. A connection in code can, when your own code adds the key: set overrides: { proxy: { ${part}: {} } } and place token() yourself, where no model reads the request.`;
 }
 
 /** How a request carries the credential token() returns for this provider. */

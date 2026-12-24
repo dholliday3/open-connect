@@ -89,6 +89,8 @@ describe("connectors through the service and the client", () => {
       allowHosts: ["127.0.0.1"],
       allowUserConnectors: true,
       definitionsRefreshMs: 0,
+      // One test saves a key for a real provider's entry: nothing here may call it.
+      checkKeys: false,
       callers: {
         web: { token: WEB_TOKEN, connections: [], connectors: true, manageConnectors: true },
         bot: { token: BOT_TOKEN, connections: [], connectors: false },

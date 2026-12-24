@@ -621,6 +621,29 @@ describe("a token the provider turned down", () => {
     expect(s.provider.calls.refresh_token).toBe(1);
   });
 
+  it("is the one eve had: a leftover evict costs a later good token nothing", async () => {
+    const s = await setup();
+    const auth = userAuth(s.connect);
+    await (await connectThroughEve(s, auth, alice)).complete();
+    const call = { principal: alice, connection: MCP };
+    const first = await auth.getToken(call);
+    s.clock.now += OLD_ENOUGH;
+    // eve evicts, and the turn ends before it asks again; the host refreshes meanwhile.
+    await auth.evict!(call);
+    await auth.evict!(call);
+    const fresh = await s.connect.token({
+      connection: "linear",
+      principal: ocAlice,
+      tool: "linear.read",
+      rejectedToken: first.token,
+    });
+    s.clock.now += OLD_ENOUGH;
+    expect((await auth.getToken(call)).token).toBe(fresh.token);
+    s.clock.now += OLD_ENOUGH;
+    expect((await auth.getToken(call)).token).toBe(fresh.token);
+    expect(s.provider.calls.refresh_token).toBe(1);
+  });
+
   it("asks for a sign-in when the refresh is refused too", async () => {
     const s = await setup();
     const auth = userAuth(s.connect);

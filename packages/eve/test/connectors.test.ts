@@ -710,6 +710,8 @@ describe("connectors whose credential isn't an OAuth token", () => {
       credentials: { apiKey: KEY },
     });
     expect(await definition.headers!(turn(ALICE))).toEqual({ authorization: `Token ${KEY}` });
+    // Someone else joined the turn: eve has no auth here to refuse with, so the bridge does.
+    expect(await thrown(definition.headers!(turn(ALICE, true)))).toMatchObject({ reason: "turn_steered" });
   });
 
   it("checks the grant and audits a server with no sign-in, and sends it nothing", async () => {

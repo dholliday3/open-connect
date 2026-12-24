@@ -51,7 +51,7 @@ describe("keys the catalog puts outside a header", () => {
       root,
     );
     await expect(save).rejects.toMatchObject({ code: "bad_request" });
-    await expect(save).rejects.toThrow(/proxy\.query\.key .*A connector can't use it/);
+    await expect(save).rejects.toThrow(/proxy\.query\.key .*A connector can't use this provider/);
     expect((await s.connect.admin.listConnectors()).connectors).toEqual([]);
   });
 

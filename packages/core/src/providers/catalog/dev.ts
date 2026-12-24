@@ -48,14 +48,12 @@ export const DEV: OwnedCatalog = {
       proxy: {
         base_url: "https://api.vercel.com",
         headers: { authorization: "Bearer ${apiKey}" },
-        verification: { endpoints: ["/v7/deployments?limit=1"] },
+        // The one listing that works with account, team and project tokens alike.
+        verification: { endpoints: ["/v10/projects?limit=1"] },
       },
       credentials: { apiKey: { type: "string", title: "Access token", secret: true } },
     },
-    source: [
-      "https://vercel.com/docs/rest-api/getting-started.md",
-      "https://vercel.com/docs/rest-api/deployments/list-deployments",
-    ],
+    source: ["https://vercel.com/docs/rest-api/getting-started.md"],
     verified: true,
   },
   pagerduty: {

@@ -6,6 +6,7 @@ import {
   startFakeProvider,
 } from "@dholliday3/open-connect-fake-provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { credentialAad } from "../src/crypto.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { type OpenConnect, openConnect } from "../src/open-connect.js";
 import { memoryStorage } from "../src/storage.js";
@@ -182,5 +183,24 @@ describe("Google user OAuth: scopes per tool and incremental consent", () => {
     await connect.token({ connection: "drive", principal: alice, tool: "drive.read" });
     expect(fake!.calls.refresh_token).toBe(refreshes + 1);
     expect(await connect.listTools(alice)).toEqual(["drive.read", "drive.write"]);
+  });
+
+  it("asks for a new refresh token when the one it holds is another OAuth client's", async () => {
+    const { connect } = await setup();
+    const { storage, keyring } = connect.engine;
+    await consent(connect, alice, { scopes: [READONLY] });
+    // As it was stored before the connection's clientId was edited in code.
+    const aad = credentialAad("drive", alice);
+    const row = (await storage.getCredential("drive", alice))!;
+    const old = { ...JSON.parse(keyring.open(row.secret, aad)), clientId: "the-old-client" };
+    await storage.saveCredential({ ...row, secret: keyring.seal(JSON.stringify(old), aad) });
+    const url = await consent(connect, alice, { scopes: [READONLY, FILE] });
+    expect(url.searchParams.get("prompt")).toContain("consent");
+    expect(url.searchParams.get("login_hint")).toBeNull();
+    const secret = (await storage.getCredential("drive", alice))!.secret;
+    const held = JSON.parse(keyring.open(secret, aad));
+    expect(held.clientId).toBe(CLIENT_ID);
+    expect(held.refreshToken).toEqual(expect.any(String));
+    expect(held.refreshToken).not.toBe(old.refreshToken);
   });
 });
