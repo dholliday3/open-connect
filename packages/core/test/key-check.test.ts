@@ -253,6 +253,7 @@ describe("open-connect's own check requests", () => {
         "mixpanel",
         "neon",
         "postmark",
+        "sendgrid",
         "shortcut",
         "sybill",
         "trello",

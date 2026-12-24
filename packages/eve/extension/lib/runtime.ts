@@ -522,14 +522,14 @@ const TOOL_SEPARATOR = "__";
 const MOUNT_NAME = /^[a-z][a-z0-9-]*$/;
 
 /**
- * The tool name without the mount's prefix. eve names a dynamic connection from an extension
- * `<mount>__<name>` (eve 1.16.0, `namedEntries`), so its tools are `<mount>__<name>__<tool>`.
- * A name with no mount prefix comes back empty, so it matches no connection.
+ * What the tool's name may be on its own connection. Up to 1.25 eve names a dynamic connection from an
+ * extension `<mount>__<name>`, so its tools are `<mount>__<name>__<tool>`; from 1.26 it leaves the mount
+ * out. A mount can have a connection's own name, so both readings count.
  */
-function ownName(toolName: string, mounted: boolean): string {
-  if (!mounted) return toolName;
-  const at = toolName.indexOf(TOOL_SEPARATOR);
-  return at > 0 && MOUNT_NAME.test(toolName.slice(0, at)) ? toolName.slice(at + TOOL_SEPARATOR.length) : "";
+function ownNames(toolName: string, mounted: boolean): string[] {
+  const at = mounted ? toolName.indexOf(TOOL_SEPARATOR) : -1;
+  if (at <= 0 || !MOUNT_NAME.test(toolName.slice(0, at))) return [toolName];
+  return [toolName, toolName.slice(at + TOOL_SEPARATOR.length)];
 }
 
 /** eve's own policy for one open-connect approval mode. */
@@ -615,7 +615,8 @@ function approvalModes(
  * renames operations, and a name eve changed can only make approval stricter than the default (see
  * docs/eve.md). A tool name that doesn't start with `<connectionName>__` (so isn't this
  * connection's) asks every time. `mounted`: the connection comes from an extension's dynamic
- * connections, so eve puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
+ * connections, so eve up to 1.25 puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
+ * A name that can be read with and without a mount gets the stricter mode.
  */
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & {
@@ -629,9 +630,9 @@ export function approvalFor(
   const policies = new Map<ApprovalMode, ApprovalPolicy>();
   const strict = always();
   return (ctx: ApprovalContext) => {
-    const own = ownName(ctx.toolName, options.mounted === true);
-    if (!own.startsWith(prefix)) return strict(ctx);
-    const mode = modeOf(own.slice(prefix.length));
+    const own = ownNames(ctx.toolName, options.mounted === true).filter((name) => name.startsWith(prefix));
+    if (own.length === 0) return strict(ctx);
+    const mode = strictest(...own.map((name) => modeOf(name.slice(prefix.length))));
     let policy = policies.get(mode);
     if (!policy) {
       policy = policyOf(mode);

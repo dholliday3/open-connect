@@ -92,6 +92,8 @@ export interface FakeMcpServer {
   clients: Map<string, Client>;
   /** Drops every registered client, as an authorization server that lost or expired them. */
   forgetClients(): void;
+  /** Ends every access token before its time, as a provider that closed the sessions. Refresh tokens stay. */
+  endAccessTokens(): void;
   /** Follows an authorize URL like a person clicking Allow, and returns the callback URL. */
   approve(authorizeUrl: string): Promise<string>;
   close(): Promise<void>;
@@ -454,6 +456,7 @@ export async function startFakeMcpServer(quirks: Partial<McpQuirks> = {}): Promi
     mcpRequests,
     clients,
     forgetClients: () => clients.clear(),
+    endAccessTokens: () => accessTokens.clear(),
     async approve(authorizeUrl) {
       const page = await fetch(authorizeUrl);
       if (!page.ok) throw new Error(`authorize page answered ${page.status}: ${await page.text()}`);

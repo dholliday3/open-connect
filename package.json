@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc -b packages/*/tsconfig.json && node scripts/bundle-internal.mjs packages/open-connect && pnpm --filter @dholliday3/open-connect-eve run build:extension",
     "type-check": "tsc -b packages/*/tsconfig.json && tsc -p tsconfig.test.json && tsc -p packages/eve/tsconfig.test.json && tsc -p examples/hono && tsc -p examples/next && tsc -p testing/e2e",
-    "type-check:example": "tsc -p examples/eve-minimal",
+    "type-check:example": "tsc -p examples/eve-minimal && tsc -p testing/eve-agent",
     "lint": "biome check --error-on-warnings .",
     "format": "biome check --write .",
     "test": "vitest run",

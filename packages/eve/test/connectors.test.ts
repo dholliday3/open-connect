@@ -254,8 +254,12 @@ describe("approvalFor", () => {
     );
     expect(mounted(approvalContext("connect__notes__search"))).toBe("not-applicable");
     expect(mounted(approvalContext("connect__notes__delete_note"))).toBe("user-approval");
-    // Without a mount's prefix, or under another connection, it asks every time.
-    expect(mounted(approvalContext("notes__search"))).toBe("user-approval");
+    // eve 1.26 leaves the mount's name out.
+    expect(mounted(approvalContext("notes__search"))).toBe("not-applicable");
+    expect(mounted(approvalContext("notes__delete_note"))).toBe("user-approval");
+    // A mount and a connection both named notes: the stricter of the two readings.
+    expect(mounted(approvalContext("notes__notes__delete_note"))).toBe("user-approval");
+    // Under another connection it asks every time.
     expect(mounted(approvalContext("connect__other__search"))).toBe("user-approval");
     expect(mounted(approvalContext("Connect__notes__search"))).toBe("user-approval");
   });

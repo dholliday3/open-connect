@@ -32,8 +32,9 @@ export default connect({
 ## What the mount adds
 
 - **Routes:** `GET` and `POST /eve/v1/open-connect/:path`, open-connect's connect routes (Continue, the form, the provider callback), under `EVE_PUBLIC_ROUTE_PREFIX` when set.
-- **Connections:** one per `eveConnections` entry, named `<mount>__<name>` by eve (`connect__linear`), and with `connectors` the self-serve connectors each caller may use.
+- **Connections:** one per `eveConnections` entry, named `<mount>__<name>` by eve (`connect__linear`; from eve 1.26 `linear`), and with `connectors` the self-serve connectors each caller may use.
 - **Origins:** eve's sign-in callback origins (`VERCEL_PROJECT_PRODUCTION_URL` on Vercel production, `WORKFLOW_LOCAL_BASE_URL`, `VERCEL_URL`) join `allowedReturnOrigins`.
+- **A schedule:** `<mount>__audit-retention`, once a day. It deletes audit events older than `audit.retentionDays` and does nothing without that option.
 - **Tables:** created or upgraded on first use, as the role in `databaseUrl`.
 
 Nothing is built when the module loads. The first request that needs open-connect builds it, once per process. A key or URL that isn't set is a `config_error`: the routes answer `503` and log it, and a tool call fails with it as eve's `ConnectionAuthorizationFailedError` (`reason: "config_error"`). A database that's down is tried again on the next request.
@@ -79,6 +80,8 @@ eve's caller becomes an open-connect principal through `principal`, which defaul
 
 A person or other caller also carries `login`, the login eve authenticated, whole (`EveLogin`), so a directory can map several logins to one person ([docs/eve.md](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#people-who-sign-in-more-than-one-way)). Pass your own `principal` to use another id, or to name a bot or service caller, for example `{ type: "agent", id: "triage-bot" }`. Return `null` to refuse. On a `user` tool the mapping must return a `user`: the person connects their own account to it, so an `app` or `agent` principal is refused with `principal_required` and no link is made. A mapping that throws fails closed as `unavailable`; its error goes to `onError`, never to the model.
 
+**A token the provider turned down.** On a 401 eve calls the auth's `evict`, asks for a token again and retries once. open-connect then makes another token where it can (a refresh token, a login, client credentials), so the person notices nothing; where it can't, eve asks them to connect.
+
 Refusals become eve's errors. Messages are open-connect's own: they say what to do and never carry a token or secret.
 
 | open-connect refusal | user tool | bot or app tool |
@@ -100,12 +103,14 @@ For an agent that writes its own connection files, or a host that builds its own
 
 - `openConnectAuth(connect | () => connect, { connection, tool, principal? })`: eve's connection `auth`. Pass a getter so `eve build` needs no secrets; a getter that throws becomes a `config_error` or `unavailable` refusal on the token request.
 - `connectorConnections(connect | () => connect, ctx, { principal?, includePersonal?, filter?, connectionName?, mounted?, reserved? })`: for a `defineDynamic` in `eve/connections`.
-- `connectorConnection`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn`, `toolFilterFor`: the pieces. `mounted` reads eve's tool names under an extension mount's prefix (`<mount>__<connection>__<tool>`).
+- `connectorConnection`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn`, `toolFilterFor`: the pieces. `mounted` reads eve's tool names under an extension mount's prefix (`<mount>__<connection>__<tool>`), and without it, as eve 1.26 names them.
+- `openConnectCredentials(connect | () => connect, { connection, tool, sendAs, perPerson, principal? })`: `{ auth?, headers? }` to spread into a connection whose server may not read a bearer token. `sendAsOf` from `@dholliday3/open-connect` gives `sendAs` for a catalog entry.
 - `evePrincipal`, `groupsFromAccess`, `eveCallbackOrigins()`, `evePublicUrl()`, `connectRoutePath()`, `EVE_CONNECTION_NAME`, and the types `EveCaller`, `EveLogin`, `PrincipalMapper`, `ConnectSource`.
 
 ## Limits
 
-- eve sends the token as `Authorization: Bearer`. A provider that wants another header (an API key header) needs eve's `headers` option on a connection you write with the runtime.
+- A person's own key that goes in `Authorization` with a scheme other than Bearer can't use eve's sign-in: eve refuses that header beside `auth`. Before they connect, the tool call fails and says where to.
+- A provider whose key goes in the query string isn't supported ([self-serve.md](../../docs/self-serve.md#the-model) says why).
 - The adapter takes the library (`openConnect`). The HTTP client for the open-connect service is not supported yet.
 - One eve connection maps to one open-connect tool. For read and write with different grants, add two `eveConnections` entries.
-- Nothing here has run against a real provider or inside a turn of a deployed agent yet. CI builds [examples/eve-minimal](../../examples/eve-minimal) with no env vars and checks its built server's routes and token refusals.
+- Nothing here has run against a real provider that needs a credential, with a real model, or in a deployed agent yet. CI builds [examples/eve-minimal](../../examples/eve-minimal) with no env vars and checks its built server's routes and token refusals, and builds [testing/eve-agent](../../testing/eve-agent), whose scripted model calls tools on fake MCP servers in real turns.

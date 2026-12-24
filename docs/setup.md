@@ -8,52 +8,21 @@ Every name below (options, routes, commands, env vars, refusal codes) is the cod
 
 ## 1. Install
 
-The packages aren't on npm yet. Build them from this repository:
-
 ```sh
-git clone https://github.com/dholliday3/open-connect && cd open-connect
-pnpm install && pnpm build
-```
-
-Then pack the three published packages into `dist-pack/` (gitignored) and copy the ones you need into your app. `pnpm pack` turns each `workspace:*` dependency into the version, `0.1.0`:
-
-```sh
-pnpm pack:all            # builds, then writes dist-pack/dholliday3-open-connect{,-server,-eve}-0.1.0.tgz
-cp dist-pack/*.tgz /path/to/your-app/vendor/
+npm install @dholliday3/open-connect pg         # the library
+npm install @dholliday3/open-connect-eve        # for an eve agent (pg comes as a peer)
+npm install @dholliday3/open-connect-server     # the standalone service
 ```
 
 | Package | What it is |
 |---|---|
-| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, the connect routes, in-memory storage); `/postgres`, Postgres storage and `migrate()`; `/client`, the service's HTTP client; and the `open-connect` CLI (`migrate`, `rotate-key`, `generate-key`) |
+| `@dholliday3/open-connect` | the library: the engine (`openConnect()`, `token()`, the connect routes, in-memory storage); `/postgres`, Postgres storage and `migrate()`; `/client`, the service's HTTP client; and the `open-connect` CLI (`migrate`, `rotate-key`, `prune-audit`, `generate-key`) |
 | `@dholliday3/open-connect-eve` | the eve extension; it depends on `@dholliday3/open-connect` |
 | `@dholliday3/open-connect-server` | the standalone service; it depends on `@dholliday3/open-connect` |
 
-The library alone is one tarball:
+`pg` is an optional peer of `@dholliday3/open-connect`: install it when you use `/postgres` or the CLI, not for the in-memory storage or the client alone. `eve` has `eve` and `pg` as peer dependencies, and eve itself needs Node 24. A backend that only calls the service needs just `@dholliday3/open-connect`, for `/client`, `isRefusal` and the `Refusal` type.
 
-```sh
-npm install ./vendor/dholliday3-open-connect-0.1.0.tgz pg
-```
-
-`eve` and `server` depend on `@dholliday3/open-connect` 0.1.0, which isn't on npm yet. With npm, install them in one command with that tarball, so npm finds it among them rather than on the registry:
-
-```sh
-npm install ./vendor/dholliday3-open-connect-0.1.0.tgz ./vendor/dholliday3-open-connect-eve-0.1.0.tgz pg
-```
-
-With pnpm, point the dependencies and an override at the tarballs:
-
-```jsonc
-// your app's package.json
-"dependencies": {
-  "@dholliday3/open-connect": "file:vendor/dholliday3-open-connect-0.1.0.tgz",
-  "@dholliday3/open-connect-eve": "file:vendor/dholliday3-open-connect-eve-0.1.0.tgz",
-  "pg": "^8.0.0"
-},
-// open-connect-eve depends on @dholliday3/open-connect 0.1.0, which isn't on npm: point it at the tarball.
-"pnpm": { "overrides": { "@dholliday3/open-connect": "file:vendor/dholliday3-open-connect-0.1.0.tgz" } }
-```
-
-`pg` is an optional peer of `@dholliday3/open-connect`: install it when you use `/postgres` or the CLI, not for the in-memory storage or the client alone. `eve` has `eve` and `pg` as peer dependencies, and eve itself needs Node 24. A backend that only calls the service needs just `@dholliday3/open-connect`, for `/client`, `isRefusal` and the `Refusal` type. Once the packages are published, the library is `npm install @dholliday3/open-connect pg`.
+**From this repository instead** (an unreleased change, say): `pnpm install && pnpm pack:all` writes the three tarballs to `dist-pack/`. Install the ones you need in one command, the library's always among them, since the other two depend on it at exactly their own version: `npm install ./open-connect.tgz ./open-connect-eve.tgz pg`. With pnpm, also add an override that points `@dholliday3/open-connect` at its tarball.
 
 The three tarballs were checked by installing them with npm into an empty project and importing each package and subpath (a `Refusal` from `/client` is an instance of the main entry's `Refusal`, migrations into a throwaway schema with `/postgres`, the service and the eve runtime import), type-checking those imports, and running both CLIs' `--help`.
 
@@ -64,7 +33,7 @@ The three tarballs were checked by installing them with npm into an empty projec
 1. Set the same `version` in `packages/open-connect`, `packages/eve` and `packages/server` (eve and server depend on the main package at exactly that version once packed). Keep the private packages' versions in step too.
 2. `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
 3. Run the `publish` workflow. It runs the type-check, lint, tests, build and `scripts/check-pack.mjs`, then `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
-4. Tag the commit (`git tag v0.1.0 && git push origin v0.1.0`).
+4. Tag the commit (`git tag v0.2.0 && git push origin v0.2.0`, with the version you set).
 
 `@dholliday3/open-connect` and `-server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
 
@@ -114,6 +83,32 @@ OPEN_CONNECT_DATABASE_URL=postgres://open_connect:…@host/db pnpm exec open-con
 It prints `Applied migrations 1, 2, 3, 4, 5 to open_connect.` or `open_connect is up to date.` Running it again is safe; concurrent runs wait on a transaction-scoped advisory lock, and each run is one transaction, so it works through a transaction-mode pooler too. After a rollback to an older version, it applies nothing and leaves the newer migrations in place: migrations only add.
 
 From code, `migrate(pool)` (or `migrate(pool, { schema })`) from `@dholliday3/open-connect/postgres` does the same; the examples call it at startup.
+
+### Audit retention
+
+Every `token()` call writes a row to `audit_events`, and by default none is ever deleted. To keep a number of days:
+
+```ts
+openConnect({ …, audit: { retentionDays: 90 } });
+```
+
+That says what to keep; open-connect runs no timer, so something has to run the clean-up. Pick one:
+
+- **An eve agent:** put `audit: { retentionDays: 90 }` in the mount. The extension's schedule does it once a day.
+- **Your own scheduler:** call `await connect.audit.prune()`. It returns `{ deleted, done }`. On a host with a time limit pass `{ maxMs: 60_000 }`; `done: false` means the next run goes on from there.
+- **A command,** by hand or from cron: `open-connect prune-audit --days 90`, or for the service `open-connect-server prune-audit` (its config's `audit.retentionDays`, or `--days`).
+
+It deletes 1,000 rows at a time, oldest first, one short statement each, and skips rows another process is deleting, so it is safe beside the running app, through a transaction-mode pooler, and in several processes at once. Rows it deletes are gone: export them first if you must keep them. The first run on a table that has grown for long may take minutes; let autovacuum, or a `VACUUM`, make the space reusable.
+
+### Upgrading
+
+**From 0.1.0 to 0.2.0.** No migration. Upgrade every process on a database before you save a connector with `mcpAuth`.
+
+- **A key in the query string or body.** A connection in code to a provider whose catalog entry puts its key only there now fails at startup, where before every call went out without the key ([which ones](self-serve.md#the-model)). If your own code places `token()`, add `overrides: { proxy: { query: {} } }` (or `body`).
+- **Typed keys are tried before they are stored** ([how](self-serve.md#a-typed-key-is-tried-first)), so tests that save made-up keys may fail: set `checkKeys: false` there.
+- **Salesforce tokens** are refreshed about every 7 minutes of use, since Salesforce doesn't say how long they last. Where your org's session timeout is longer than 15 minutes you can set `overrides: { token_expires_in_ms }`.
+- **eve approvals.** On eve 1.26 and later, connectors with `approval` `never` or `once` asked every time; they now follow their setting.
+- **A custom `Storage`** needs `pruneAudit` only for `audit.retentionDays`.
 
 **Upgrading to a version with migration 4.** Migration 4 adds two audit columns: `tool_filter_enforced` (a connector token the eve bridge asked for, which applies the tool filter itself) and `host` (the host an MCP probe reached). Until it runs, audit events are written without them.
 
@@ -344,7 +339,7 @@ try {
 
 It returns `{ token, headers, expiresAt?, baseUrl?, metadata? }`:
 - `headers` are ready to send (`authorization: Bearer …`, or the provider's API-key header).
-- `expiresAt` is milliseconds since the epoch. A token that expires within the catalog's `token_expiration_buffer` is refreshed first, under the credential's lock, so two callers make one refresh. When the catalog sets no buffer, the window is half the token's lifetime (from when it was issued or last refreshed). None of the providers in the README's table sets one; a few other catalog entries do (`exact-online` 30 seconds, `hibob-oauth` and `hoursquare` 60).
+- `expiresAt` is milliseconds since the epoch. A token that expires within the catalog's `token_expiration_buffer` is refreshed first, under the credential's lock, so two callers make one refresh. When the catalog sets no buffer, the window is half the token's lifetime (from when it was issued or last refreshed). A refresh answer that leaves the lifetime out keeps the last one. When the provider never says and the catalog doesn't either, the token is used until you report it with `rejectedToken`. None of the providers in the README's table sets one; a few other catalog entries do (`exact-online` 30 seconds, `hibob-oauth` and `hoursquare` 60).
 - `baseUrl` is the provider's API base with this connection's host filled in (self-hosted PostHog, Metabase).
 - `metadata` holds only allowlisted keys, today HubSpot's `portalId`.
 - GitHub App tools take `repositories` (required unless the tool sets `allRepositories: true`) and, optionally, narrower `permissions`.
@@ -361,7 +356,7 @@ Every call writes an audit event, allowed or refused: `connect.audit.list({ limi
 | `not_granted` | the principal doesn't hold the tool's capability; or the tool isn't enabled, is on another connection, or asks for GitHub permissions or repositories outside what it declared | grant the capability, or fix the call. No link |
 | `missing_scope` | the credential lacks scopes the tool declares; `missingScopes` names them | for a `user` tool, send the person `connectUrl`: it asks for the union of the enabled tools' scopes. For a shared credential, an admin connects again |
 | `not_connected` | no credential for this connection and principal | send the person `connectUrl` |
-| `reconsent_required` | the credential was revoked: the provider refused the refresh token, the MCP server URL in config changed, or the GitHub App installation is gone | send the person `connectUrl` |
+| `reconsent_required` | the credential was revoked: the provider refused the refresh token, the OAuth client id or the MCP server URL in config changed, or the GitHub App installation is gone | send the person `connectUrl` |
 | `provider_error` | the provider failed or timed out (30 seconds); `providerStatus` and `providerError` carry its status and OAuth error code, never a secret | retry later |
 | `unavailable` | storage is down, a stored row can't be decrypted, the groups resolver threw, or the config is wrong; the cause goes to `onError` | check `onError`; retry |
 
