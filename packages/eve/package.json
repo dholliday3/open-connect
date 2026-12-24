@@ -1,6 +1,6 @@
 {
   "name": "@dholliday3/open-connect-eve",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "open-connect for eve agents: one mount file gives an agent connect links and provider tokens from its own Postgres.",
   "type": "module",
   "license": "MIT",

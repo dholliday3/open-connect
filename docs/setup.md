@@ -33,7 +33,7 @@ The three tarballs were checked by installing them with npm into an empty projec
 1. Set the same `version` in `packages/open-connect`, `packages/eve` and `packages/server` (eve and server depend on the main package at exactly that version once packed). Keep the private packages' versions in step too.
 2. `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
 3. Run the `publish` workflow. It runs the type-check, lint, tests, build and `scripts/check-pack.mjs`, then `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
-4. Tag the commit (`git tag v0.2.0 && git push origin v0.2.0`, with the version you set).
+4. Tag the commit (`git tag v0.2.1 && git push origin v0.2.1`, with the version you set).
 
 `@dholliday3/open-connect` and `-server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
 
@@ -101,6 +101,8 @@ That says what to keep; open-connect runs no timer, so something has to run the 
 It deletes 1,000 rows at a time, oldest first, one short statement each, and skips rows another process is deleting, so it is safe beside the running app, through a transaction-mode pooler, and in several processes at once. Rows it deletes are gone: export them first if you must keep them. The first run on a table that has grown for long may take minutes; let autovacuum, or a `VACUUM`, make the space reusable.
 
 ### Upgrading
+
+**From 0.2.0 to 0.2.1.** No migration. The eve mount's `connectors` option takes `connectionName`. Moving an agent to eve 1.26 or later changes the names of its connector tools: read [names from eve 1.26](eve.md#names-from-eve-126) first.
 
 **From 0.1.0 to 0.2.0.** No migration. Upgrade every process on a database before you save a connector with `mcpAuth`.
 

@@ -11,6 +11,7 @@ export default connect({
   connections: {},
   groups: { team: ["ada", "bob"] },
 
-  connectors: true,
+  // The agent has a notes__list tool of its own, and from eve 1.26 a connection called `notes` would claim it.
+  connectors: { connectionName: ({ slug }) => (slug === "notes" ? "notes-app" : slug) },
   audit: { retentionDays: 90 },
 });

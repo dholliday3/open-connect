@@ -1,7 +1,7 @@
 {
   "name": "@dholliday3/open-connect-core",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Per-user and per-agent OAuth and API-key credentials for AI agent tools: connect, store sealed, refresh and hand out narrowed tokens.",
   "type": "module",
   "license": "MIT",

@@ -44,7 +44,7 @@ export default connect({
   // ...permission in config. groups takes your access list as it is: group name → member ids.
   grants: { "linear.read": ["group:support", "group:engineering"] },
   groups: { support: ["slack:T0123:U0456"], engineering: ["slack:T0123:U0789"] },
-  // The connections the model gets. Mounted as connect.ts, this one is eve's `connect__linear`.
+  // The connections the model gets. Mounted as connect.ts, this one is eve's `connect__linear` (`linear` from eve 1.26).
   eveConnections: {
     linear: { tool: "linear.read", url: "https://mcp.linear.app/mcp", description: "Linear: issues and projects." },
   },
@@ -244,7 +244,7 @@ A tool with `token: "bot"` or `"app"` uses one credential held by `app:app`. The
 
 ## Self-serve connectors
 
-Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or `connectors: { includePersonal, filter }`, and every turn the agent gets the connectors the caller may use, as `connect__<slug>`. Under the mount's prefix a connector can't replace one of the agent's own connections. eve 1.26 dropped that prefix for connections made each turn, so there a connector is `<slug>` and does replace a connection of the agent's own with that name: give them different names. a connector whose slug one of `eveConnections` already uses is left out and reported to `onError`.
+Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or `connectors: { includePersonal, filter, connectionName }`, and every turn the agent gets the connectors the caller may use, as `connect__<slug>` (`<slug>` from eve 1.26, [below](#names-from-eve-126)). A connector with a name one of `eveConnections` already uses is left out and reported to `onError`.
 
 | Connector | eve connection |
 |---|---|
@@ -262,6 +262,24 @@ Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no e
 It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call.
 
 What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter; the audit event records it. The list is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
+
+### Names from eve 1.26
+
+Up to 1.25, eve puts the mount's name in front of every connection an extension makes, so nothing in the agent can share its name. From 1.26 (seen on 1.26.0 and 1.27.0; eve's docs still describe the prefix) it leaves the mount's name out for connections made each turn, which open-connect's all are. Before you move an agent to 1.26 or later:
+
+- **Update anything that names these tools.** `connect__linear__list_issues` is now `linear__list_issues` in an agent-wide approval policy, instructions, skills and evals. A model finds the new name with `eve__search`; a policy that matches the old one stops matching.
+- **Don't reuse a name of the agent's own connections.** A `linear` from open-connect replaces the agent's own `agent/connections/linear.ts`. If the agent's own one comes from `defineDynamic`, every turn that offers both fails.
+- **Don't use a name the agent's tools or subagents use.** Every turn that offers both fails, whichever connector it needs: a connection `lookup` beside a tool `lookup`, `bash` beside eve's own tool, or `notes` beside a tool `notes__write` (from another extension's mount, or a memory), since eve reserves `<connection>__` for the connection. `eve` is reserved too.
+
+You choose the names in `eveConnections`. For self-serve connectors, `connectionName` names each one, and stored connectors and credentials stay as they are:
+
+```ts
+connectors: { connectionName: ({ slug }) => `oc-${slug}` },
+```
+
+A call waiting for an approval or a sign-in when a name changes has to be asked for again. eve takes at most 64 characters, so a prefix leaves out a connector whose slug is too long for it, reported to `onError`.
+
+One more change on the way, from eve 1.25: when another person answers a question the agent asked in someone's turn, eve counts them as having joined it, so a tool on the shared credential is refused (`turn_steered`) until the caller sends a message.
 
 ### Approval and eve's OpenAPI names
 
