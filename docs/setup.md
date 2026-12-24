@@ -106,7 +106,7 @@ It deletes 1,000 rows at a time, oldest first, one short statement each, and ski
 
 - **A key in the query string or body.** A connection in code to a provider whose catalog entry puts its key only there now fails at startup ([which ones](self-serve.md#the-model)). If your own code places `token()`, or eve's OpenAPI client places it by the spec's security scheme, add `overrides: { proxy: { query: {} } }` (or `body`). A stored connector to one is ignored and reported to `onError`; there is no override for it, so move it to a connection in code.
 - **Typed keys are tried before they are stored** ([how](self-serve.md#a-typed-key-is-tried-first)), so tests that save made-up keys may fail: set `checkKeys: false` there.
-- **Salesforce tokens** are refreshed about every 7 minutes of use, since Salesforce doesn't say how long they last. One that can't be refreshed is used until Salesforce turns it down. Where your org's session timeout is longer than 15 minutes you can set `overrides: { token_expires_in_ms }`.
+- **Salesforce tokens** are refreshed about every 7 minutes of use, since Salesforce doesn't say how long they last. One with no refresh token (the `refresh_token` scope wasn't granted) is handed out as it is; when Salesforce turns it down, ask the person to connect again. Where your org's session timeout is longer than 15 minutes you can set `overrides: { token_expires_in_ms }`.
 - **eve approvals.** On eve 1.26 and later, connectors with `approval` `never` or `once` asked every time; they now follow their setting.
 - **A custom `Storage`** needs `pruneAudit` only for `audit.retentionDays`.
 

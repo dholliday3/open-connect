@@ -270,6 +270,55 @@ describe("a key pasted for an MCP server", () => {
     }
   });
 
+  it("never sends a key to a server the connector was pointed at after the form was made", async () => {
+    const [first, other] = [
+      await mcpServer({ keyHeaders: { "x-api-key": KEY } }),
+      await mcpServer({ keyHeaders: { "x-api-key": KEY } }),
+    ];
+    const s = setup({ allowHosts: ["127.0.0.1"], checkKeys: true, definitionsRefreshMs: 0 });
+    // Another process, on the same storage.
+    const admin = setup({ allowHosts: ["127.0.0.1"], storage: s.storage });
+    await s.connect.admin.saveConnector(connector(first), root);
+    const link = await s.connect.connectUrl({ connection: "notes", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "form") throw new Error("expected a form");
+    // Pointed elsewhere at the last moment before the form's own check reads the connectors again.
+    const take = s.storage.takeFlow.bind(s.storage);
+    vi.spyOn(s.storage, "takeFlow").mockImplementation(async (...args) => {
+      const flow = await take(...args);
+      await admin.connect.admin.saveConnector(connector(other), root);
+      return flow;
+    });
+    const error = await s.connect.engine.submitForm(begun.formToken, { apiKey: KEY }).catch((e: Error) => e);
+    expect(error).toMatchObject({ code: "flow_error" });
+    expect(other.calls.tools_list ?? 0).toBe(0);
+    expect(await s.storage.getCredential("notes", alice)).toBeNull();
+  });
+
+  it("doesn't take a 200 with an error in it for a yes: stored, and the operator is told", async () => {
+    for (const body of [
+      (id: unknown) => JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32001, message: "no" } }),
+      () => "<html>Sign in</html>",
+    ]) {
+      const server = createServer(async (request, response) => {
+        let text = "";
+        for await (const chunk of request) text += chunk;
+        const id = text ? JSON.parse(text).id : null;
+        response.writeHead(200, { "content-type": "application/json" }).end(body(id));
+      });
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+      const s = setup({ allowHosts: ["127.0.0.1"], checkKeys: true });
+      await s.connect.admin.saveConnector(
+        connector({ serverUrl } as Awaited<ReturnType<typeof mcpServer>>),
+        root,
+      );
+      await paste(s, KEY);
+      expect(s.errors.map(String)).toEqual([expect.stringContaining("tools got HTTP 200")]);
+    }
+  });
+
   it("saves one that a server knows but gives no permission: a made-up key gets another answer", async () => {
     const seen: (string | undefined)[] = [];
     const provider = await api((request) => {

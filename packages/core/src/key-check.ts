@@ -13,19 +13,28 @@ export type KeyCheck =
   { result: "accepted" } | { result: "refused" | "unknown"; status: number; why: string };
 
 /**
+ * One answer to a check: `ok` when it did what was asked, which an MCP server's 200 alone doesn't say (its
+ * body can hold an error). `status` 0 is no answer.
+ */
+export interface CheckAnswer {
+  ok: boolean;
+  status: number;
+}
+
+/**
  * What one answer to a check request says of the key. A 403 alone doesn't say: `control` asks the same
  * with a made-up key, and a provider that answers that one 401 knows this key, which only lacks a
- * permission. `status` 0 is no answer.
+ * permission.
  */
 export async function judgeKey(
-  status: number,
-  control: () => Promise<number>,
+  { ok, status }: CheckAnswer,
+  control: () => Promise<CheckAnswer>,
   what: string,
 ): Promise<KeyCheck> {
-  if (status >= 200 && status < 300) return { result: "accepted" };
+  if (ok) return { result: "accepted" };
   if (status === 401) return { result: "refused", status, why: `HTTP ${status}` };
   if (status === 403) {
-    const other = await control();
+    const other = (await control()).status;
     if (other === 401) return { result: "accepted" };
     if (other === 403) return { result: "refused", status, why: `HTTP ${status}` };
   }
@@ -93,14 +102,14 @@ export async function checkKey(
   if (!verification?.endpoints?.length || baseUrl === undefined) return undefined;
   const requests = checkRequests(verification, baseUrl, vars, headers, signal);
   if (!requests) return undefined;
-  /** The answer's status, or 0 for none. Its body is never read: it can hold more keys. */
-  const ask = async (url: string, init: RequestInit): Promise<number> => {
+  /** Only the status: the answer's body is never read, since it can hold more keys. */
+  const ask = async (url: string, init: RequestInit): Promise<CheckAnswer> => {
     try {
       const response = await fetchFn(url, init);
       await response.body?.cancel().catch(() => undefined);
-      return response.status;
+      return { ok: response.ok, status: response.status };
     } catch {
-      return 0;
+      return { ok: false, status: 0 };
     }
   };
   const answers: KeyCheck[] = [];

@@ -644,6 +644,22 @@ describe("a token the provider turned down", () => {
     expect(s.provider.calls.refresh_token).toBe(1);
   });
 
+  it("isn't given out again while the provider can't make another", async () => {
+    const s = await setup();
+    const auth = userAuth(s.connect);
+    await (await connectThroughEve(s, auth, alice)).complete();
+    const call = { principal: alice, connection: MCP };
+    const first = await auth.getToken(call);
+    s.clock.now += OLD_ENOUGH;
+    await auth.evict!(call);
+    s.provider.quirks.failRefresh = true;
+    for (const _ of [1, 2]) {
+      expect(await thrown(auth.getToken(call))).toMatchObject({ reason: "provider_error", retryable: true });
+    }
+    s.provider.quirks.failRefresh = false;
+    expect((await auth.getToken(call)).token).not.toBe(first.token);
+  });
+
   it("asks for a sign-in when the refresh is refused too", async () => {
     const s = await setup();
     const auth = userAuth(s.connect);

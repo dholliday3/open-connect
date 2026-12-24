@@ -275,7 +275,7 @@ function credentialsOf(
 }
 
 /** How many principals' last tokens a bridge remembers, to name one the provider turned down. */
-const MAX_GIVEN = 1000;
+const MAX_REMEMBERED = 1000;
 
 type Mode = "user" | "app" | "complete" | "direct";
 
@@ -366,14 +366,16 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
   // The last token given to eve for each principal, and those the provider has since turned down.
   const given = new Map<string, string>();
   const rejected = new Map<string, string>();
+  function remember(tokens: Map<string, string>, key: string, value: string): void {
+    tokens.delete(key);
+    tokens.set(key, value);
+    // Our choice: enough for everyone in a busy process, and few enough not to grow without end.
+    if (tokens.size > MAX_REMEMBERED) tokens.delete(tokens.keys().next().value!);
+  }
 
   async function token(principal: Principal, mode: Mode, rejectedToken?: string): Promise<TokenResult> {
     const result = await issue(principal, mode, rejectedToken);
-    const key = principalKey(principal);
-    given.delete(key);
-    given.set(key, result.token);
-    // Our choice: enough for everyone in a busy process, and few enough not to grow without end.
-    if (given.size > MAX_GIVEN) given.delete(given.keys().next().value!);
+    remember(given, principalKey(principal), result.token);
     return result.expiresAt === undefined
       ? { token: result.token }
       : { token: result.token, expiresAt: result.expiresAt };
@@ -389,18 +391,17 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     // eve wants no error from here; getToken gives the same one.
     const principal = await principalFor(who, person).catch(() => undefined);
     const last = principal && given.get(principalKey(principal));
-    if (principal && last !== undefined) rejected.set(principalKey(principal), last);
+    if (principal && last !== undefined) remember(rejected, principalKey(principal), last);
   }
 
   async function retoken(principal: Principal, mode: Mode): Promise<TokenResult> {
     const key = principalKey(principal);
     const turnedDown = rejected.get(key);
-    try {
-      return await token(principal, mode, turnedDown);
-    } finally {
-      // Calls that asked meanwhile named it too. A later evict may have named another.
-      if (rejected.get(key) === turnedDown) rejected.delete(key);
-    }
+    const result = await token(principal, mode, turnedDown);
+    // Named until a token came back, so calls that ask meanwhile, or after a failed refresh, aren't given
+    // it again. A later evict may have named another.
+    if (rejected.get(key) === turnedDown) rejected.delete(key);
+    return result;
   }
 
   /** eve added steering in 1.4.0; before that no one else can steer a turn. */

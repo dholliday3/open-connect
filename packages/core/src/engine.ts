@@ -2607,14 +2607,14 @@ export function createEngine(options: OpenConnectOptions) {
     // One limit for every request of the check: a person waits on the form meanwhile.
     const signal = AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS);
     if (snapshot.connectors.get(connection)?.def.protocol === "mcp") {
-      const status = (sent: Record<string, string>) =>
+      const list = (sent: Record<string, string>) =>
         mcpFor(connection)
           .listTools(provider, sent, 1, signal)
           .then(
-            () => 200,
-            (error: unknown) => (isRefusal(error) ? (error.providerStatus ?? 0) : 0),
+            () => ({ ok: true, status: 200 }),
+            (error: unknown) => ({ ok: false, status: isRefusal(error) ? (error.providerStatus ?? 0) : 0 }),
           );
-      return judgeKey(await status(headers), () => status(madeUp), "listing the MCP server's tools");
+      return judgeKey(await list(headers), () => list(madeUp), "listing the MCP server's tools");
     }
     const verification = provider.proxy?.verification;
     // A check on a host of the catalog's own isn't for a key that belongs to a host set in code.
@@ -2631,23 +2631,24 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   /** Stores an API key or basic-auth credential, checked against the catalog's credentials schema. */
-  async function saveCredentials(input: {
-    connection: string;
-    principal: Principal;
-    credentials: Record<string, string>;
-  }): Promise<void> {
+  async function saveCredentials(
+    input: { connection: string; principal: Principal; credentials: Record<string, string> },
+    /** The connector the form was made for (connectorData); without it, the one configured now. */
+    formFor?: { connectorId?: string },
+  ): Promise<void> {
     checkPrincipal(input.principal);
     await ensureDefinitions();
     const provider = providerFor(input.connection);
     // The connector these credentials were typed for. An admin can repoint it while the lock or the check
     // is waited for, and a key typed for one host must never be stored for another.
-    const typedFor = connectorData(input.connection);
+    const typedFor = formFor ?? connectorData(input.connection);
     const checkUnchanged = () => {
       if (Object.hasOwn(snapshot.connections, input.connection)) {
         if (connectorIdOf(input.connection) === typedFor.connectorId) return;
       }
       throw new OpenConnectError("flow_error", CONNECTOR_CHANGED);
     };
+    checkUnchanged();
     if (!FORM_MODES.has(provider.auth_mode) || isSignedProvider(definition(input.connection).provider)) {
       throw new OpenConnectError(
         "bad_request",
@@ -2749,7 +2750,10 @@ export function createEngine(options: OpenConnectOptions) {
     }
     checkFlowConnector(flow);
     try {
-      await saveCredentials({ connection: flow.connection, principal: flow.principal, credentials: values });
+      await saveCredentials(
+        { connection: flow.connection, principal: flow.principal, credentials: values },
+        typeof flow.data.connectorId === "string" ? { connectorId: flow.data.connectorId } : {},
+      );
     } catch (error) {
       // Give the person another try with the same form while it is still valid.
       if (error instanceof OpenConnectError && error.code === "bad_request") await storage.saveFlow(flow);
@@ -2767,7 +2771,8 @@ export function createEngine(options: OpenConnectOptions) {
    * the token stays in use until the provider turns it down.
    */
   function endsAt(provider: ResolvedProvider, row: CredentialRow): number | null {
-    if (row.expiresAt !== null || provider.auth_mode !== "OAUTH2" || !provider.token_expires_in_ms) {
+    // A login's token (CREDENTIAL_MODES) got its catalog lifetime when it was made: there it is no guess.
+    if (row.expiresAt !== null || !provider.token_expires_in_ms || CREDENTIAL_MODES.has(provider.auth_mode)) {
       return row.expiresAt;
     }
     return issuedAt(row) + provider.token_expires_in_ms;
@@ -3284,7 +3289,13 @@ export function createEngine(options: OpenConnectOptions) {
     };
     const secret = openSecret(row);
     // Due by the catalog's guess, with nothing to refresh it with.
-    if (row.expiresAt === null && usable && provider.auth_mode === "OAUTH2" && !secret.refreshToken) {
+    if (
+      row.expiresAt === null &&
+      usable &&
+      !secret.refreshToken &&
+      provider.auth_mode !== "OAUTH2_CC" &&
+      !CREDENTIAL_MODES.has(provider.auth_mode)
+    ) {
       return keep();
     }
     if (otherClient(connection, secret)) {
