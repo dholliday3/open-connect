@@ -6,6 +6,9 @@ const SALESFORCE_ENDPOINTS =
 const SALESFORCE_REVOKE =
   "https://help.salesforce.com/s/articleView?id=xcloud.remoteaccess_revoke_token.htm&type=5";
 
+const SALESFORCE_TIMEOUT =
+  "https://developer.salesforce.com/docs/platform/api-metadata/references/meta-types/metadata-profilesessionsetting.html";
+
 // oauth-scope-parameter-values: "refresh_token, offline_access" are synonyms that allow a refresh token.
 const SALESFORCE_SCOPES =
   "https://developer.salesforce.com/docs/platform/mobile-sdk/guide/oauth-scope-parameter-values.html";
@@ -42,6 +45,8 @@ function salesforce(display_name: string, login: string): OwnedProvider {
     default_scopes: ["offline_access"],
     // The API host is the org's instance_url from the token response.
     token_response_metadata: ["instance_url", "id"],
+    // The answer has no expires_in: a token ends with the org's session timeout, and 15 minutes is the shortest an admin can pick.
+    token_expires_in_ms: 15 * 60 * 1000,
     proxy: { base_url: "${connectionConfig.instance_url}" },
     // My Domain hosts: *.my.salesforce.com, *.lightning.force.com, *.my.salesforce-setup.com, *.my.salesforce-sites.com.
     allowed_hosts: ["salesforce.com", "force.com", "salesforce-setup.com", "salesforce-sites.com"],
@@ -49,9 +54,9 @@ function salesforce(display_name: string, login: string): OwnedProvider {
   };
   return {
     spec,
-    source: [SALESFORCE_ENDPOINTS, SALESFORCE_REVOKE, SALESFORCE_SCOPES],
+    source: [SALESFORCE_ENDPOINTS, SALESFORCE_REVOKE, SALESFORCE_SCOPES, SALESFORCE_TIMEOUT],
     verified: true,
-    note: "The API base URL is the token response's instance_url, filled per credential.",
+    note: "The API base URL is the token response's instance_url, filled per credential. The token answer states no lifetime, so tokens are refreshed as if they lasted 15 minutes, the shortest session timeout. Where yours is longer: set overrides.token_expires_in_ms.",
   };
 }
 

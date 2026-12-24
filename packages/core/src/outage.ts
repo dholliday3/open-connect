@@ -19,6 +19,8 @@ export function isPassing(error: unknown): boolean {
   return (
     status === 0 ||
     status === 429 ||
+    // A 2xx that is neither a token nor an error with a code: a maintenance page, say.
+    (status !== undefined && status >= 200 && status < 300 && providerError === undefined) ||
     (status !== undefined && status >= 500) ||
     (providerError !== undefined && TRANSIENT_ERRORS.has(providerError))
   );

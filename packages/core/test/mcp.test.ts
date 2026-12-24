@@ -417,6 +417,28 @@ describe("MCP OAuth against the fake MCP authorization server", () => {
     expect(await call(server, second.token)).toBe(200);
   });
 
+  it("reads a refresh error sent with HTTP 200, and offers to connect again", async () => {
+    const server = await mcpServer();
+    let broken = false;
+    const s = setup(
+      { linear: linear(server) },
+      {
+        fetch: (async (input: string, init: RequestInit) =>
+          broken && (await new Response(init.body).text()).includes("grant_type=refresh_token")
+            ? Response.json({ error: "invalid_grant" })
+            : fetch(input, init)) as typeof fetch,
+      },
+    );
+    await connect(s, server);
+    const { expiresAt } = await s.engine.access("linear", alice);
+    broken = true;
+    s.clock.now = expiresAt! + 1000;
+    await expect(s.engine.access("linear", alice)).rejects.toMatchObject({
+      code: "reconsent_required",
+      connectUrl: expect.stringContaining("session="),
+    });
+  });
+
   it("uses the token in hand while the authorization server can't be reached", async () => {
     const server = await mcpServer();
     const s = setup({ linear: linear(server) });

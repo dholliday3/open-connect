@@ -587,6 +587,73 @@ describe("eve's connection auth", () => {
   });
 });
 
+/** What eve does on a 401 (docs/connections/mcp.mdx): `evict`, then `getToken` again, then one retry. */
+describe("a token the provider turned down", () => {
+  const OLD_ENOUGH = 5 * 60_000;
+
+  it("is replaced on eve's retry, with no new sign-in", async () => {
+    const s = await setup();
+    const auth = userAuth(s.connect);
+    await (await connectThroughEve(s, auth, alice)).complete();
+    const first = await auth.getToken({ principal: alice, connection: MCP });
+    s.clock.now += OLD_ENOUGH;
+    await auth.evict!({ principal: alice, connection: MCP });
+    const second = await auth.getToken({ principal: alice, connection: MCP });
+    expect(second.token).not.toBe(first.token);
+    expect(s.provider.calls.refresh_token).toBe(1);
+    // Only that once: the next call uses the new token as it is.
+    s.clock.now += OLD_ENOUGH;
+    expect((await auth.getToken({ principal: alice, connection: MCP })).token).toBe(second.token);
+    expect(s.provider.calls.refresh_token).toBe(1);
+  });
+
+  it("costs one refresh when several calls got the same 401 at once", async () => {
+    const s = await setup({ tokenDelayMs: 20 });
+    const auth = userAuth(s.connect);
+    await (await connectThroughEve(s, auth, alice)).complete();
+    s.clock.now += OLD_ENOUGH;
+    const retry = async () => {
+      await auth.evict!({ principal: alice, connection: MCP });
+      return (await auth.getToken({ principal: alice, connection: MCP })).token;
+    };
+    const tokens = await Promise.all([retry(), retry(), retry()]);
+    expect(new Set([...tokens, await retry()]).size).toBe(1);
+    expect(s.provider.calls.refresh_token).toBe(1);
+  });
+
+  it("asks for a sign-in when the refresh is refused too", async () => {
+    const s = await setup();
+    const auth = userAuth(s.connect);
+    await (await connectThroughEve(s, auth, alice)).complete();
+    s.clock.now += OLD_ENOUGH;
+    s.provider.quirks.rejectRefresh = true;
+    await auth.evict!({ principal: alice, connection: MCP });
+    const error = await thrown(auth.getToken({ principal: alice, connection: MCP }));
+    expect(isConnectionAuthorizationRequiredError(error)).toBe(true);
+  });
+
+  it("is replaced for the shared credential too, and only for whoever got the 401", async () => {
+    const s = await setup();
+    await connectApp(s);
+    const auth = await appAuth(s.connect, slackBot, false, () => ocAlice);
+    const first = await auth.getToken({ principal: { type: "app" }, connection: MCP });
+    s.clock.now += OLD_ENOUGH;
+    await auth.evict!({ principal: { type: "app" }, connection: MCP });
+    expect((await auth.getToken({ principal: { type: "app" }, connection: MCP })).token).not.toBe(
+      first.token,
+    );
+    expect(s.provider.calls.refresh_token).toBe(1);
+  });
+
+  it("evict never throws, whoever eve names", async () => {
+    const s = await setup();
+    const nobody = userAuth(s.connect, "linear.read", () => null);
+    await nobody.evict!({ principal: alice, connection: MCP });
+    const error = await thrown(nobody.getToken({ principal: alice, connection: MCP }));
+    expect(isConnectionAuthorizationFailedError(error)).toBe(true);
+  });
+});
+
 describe("openConnectAuth with a getter, as at build time", () => {
   it("builds nothing until a token is asked for, then refuses with the config_error, not a TypeError", async () => {
     let calls = 0;

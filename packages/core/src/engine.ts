@@ -130,6 +130,11 @@ export interface CredentialSecret {
   fields?: Record<string, string>;
   /** MCP: the secret of the OAuth client that holds this grant, so refresh doesn't depend on a later registration. */
   clientSecret?: string;
+  /**
+   * OAUTH2: the client this refresh token was issued to; only that client can use it (RFC 6749 §6).
+   * An MCP credential keeps it in its binding, and one stored by 0.1.0 has none until its next refresh.
+   */
+  clientId?: string;
   /** Token-response metadata that is itself a secret, such as Slack's incoming webhook URL. */
   metadata?: Record<string, unknown>;
   /** OAUTH1: the access token's secret, which signs each request. */
@@ -181,8 +186,9 @@ export const FLOW_TTL_MS = 10 * 60 * 1000;
  */
 export const REJECTED_MIN_AGE_MS = 60_000;
 
-// RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token.
-const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token"]);
+// RFC 6749 §5.2 names invalid_grant for a refresh token that is revoked or expired; Slack's token rotation uses invalid_refresh_token,
+// and GitHub bad_refresh_token (docs.github.com, "Generating a user access token for a GitHub App").
+const REVOKED_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_refresh_token", "bad_refresh_token"]);
 // RFC 6749 §5.2: invalid_client means the server no longer knows the client; for an MCP registration that is for good.
 const DEAD_CLIENT_ERROR = "invalid_client";
 
@@ -1802,6 +1808,10 @@ export function createEngine(options: OpenConnectOptions) {
     const metadata: Record<string, unknown> = { ...kept?.metadata, ...tokens.metadata };
     for (const key of SECRET_METADATA) delete metadata[key];
     const secretMetadata = { ...(kept ? openSecret(kept).metadata : undefined), ...tokens.secretMetadata };
+    const clientId = MCP_MODES.has(provider.auth_mode) ? undefined : definition(connection).clientId;
+    // A refresh answer may leave the lifetime out (RFC 6749 §5.1): the new token is then taken to live as long as the last.
+    const before = kept ?? (provider.auth_mode === "OAUTH2_CC" ? previous : null);
+    const lifetime = before?.expiresAt ? before.expiresAt - issuedAt(before) : 0;
     const row: CredentialRow = {
       id: previous?.id ?? randomToken(16),
       connection,
@@ -1814,11 +1824,12 @@ export function createEngine(options: OpenConnectOptions) {
       secret: sealSecret(connection, principal, {
         accessToken: tokens.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
+        ...(refreshToken && clientId !== undefined ? { clientId } : {}),
         ...(extra.clientSecret ? { clientSecret: extra.clientSecret } : {}),
         ...(extra.tokenSecret !== undefined ? { tokenSecret: extra.tokenSecret } : {}),
         ...(Object.keys(secretMetadata).length > 0 ? { metadata: secretMetadata } : {}),
       }),
-      expiresAt: tokens.expiresAt,
+      expiresAt: tokens.expiresAt ?? (lifetime > 0 ? at + lifetime : null),
       createdAt: previous?.createdAt ?? at,
       updatedAt: at,
       refreshedAt: previous ? at : null,
@@ -2714,15 +2725,37 @@ export function createEngine(options: OpenConnectOptions) {
     return { connection: flow.connection, principal: flow.principal, ...(returnTo ? { returnTo } : {}) };
   }
 
+  const issuedAt = (row: CredentialRow) => row.refreshedAt ?? row.createdAt;
+
+  /**
+   * When a stored token ends: what its answer said, or else what the catalog says of the provider's
+   * tokens. That second one is only for a row stored before the catalog said so.
+   */
+  function endsAt(provider: ResolvedProvider, row: CredentialRow): number | null {
+    if (row.expiresAt !== null || provider.auth_mode !== "OAUTH2" || !provider.token_expires_in_ms) {
+      return row.expiresAt;
+    }
+    return issuedAt(row) + provider.token_expires_in_ms;
+  }
+
+  /**
+   * Whether a credential's refresh token was issued to another OAuth client than the one its connection
+   * names now. Sending it would get invalid_grant and read as the person having revoked it, so it isn't
+   * sent: naming the first client again brings the credential back.
+   */
+  function otherClient(connection: string, secret: CredentialSecret | undefined): boolean {
+    return secret?.clientId !== undefined && secret.clientId !== definition(connection).clientId;
+  }
+
   /** How long before expiry a token is refreshed: the catalog's buffer, or else half the token's lifetime (design §4). */
   function needsRefresh(provider: ResolvedProvider, row: CredentialRow, at: number): boolean {
-    if (row.expiresAt === null) return false;
-    const issuedAt = row.refreshedAt ?? row.createdAt;
+    const expiresAt = endsAt(provider, row);
+    if (expiresAt === null) return false;
     const buffer =
       provider.token_expiration_buffer !== undefined
         ? provider.token_expiration_buffer * 1000
-        : Math.max(0, (row.expiresAt - issuedAt) / 2);
-    return row.expiresAt - at <= buffer;
+        : Math.max(0, (expiresAt - issuedAt(row)) / 2);
+    return expiresAt - at <= buffer;
   }
 
   /**
@@ -3144,8 +3177,12 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     const tokens = parseTokenResponse(provider, body, now());
-    if (!tokens)
-      throw new Refusal("provider_error", `${provider.display_name} answered the refresh without a token.`);
+    if (!tokens) {
+      await audit({ action: "refresh", decision: "refused", connection, principal, code: "provider_error" });
+      throw new Refusal("provider_error", `${provider.display_name} answered the refresh without a token.`, {
+        providerStatus: 200,
+      });
+    }
     if (def.exactScopes === true) {
       // What the connection asks for now, and what it was granted at connect (which passed this check).
       const extra = extraScopes(tokens.scopes, [...consentScopes(connection, provider), ...row.scopes]);
@@ -3190,7 +3227,7 @@ export function createEngine(options: OpenConnectOptions) {
   function dueForRefresh(provider: ResolvedProvider, row: CredentialRow): boolean {
     if (!needsRefresh(provider, row, now())) return false;
     const failedAt = failedRefreshes.get(refreshKey(row)) ?? Number.NEGATIVE_INFINITY;
-    return row.expiresAt! <= now() || now() - failedAt >= REFRESH_RETRY_MS;
+    return endsAt(provider, row)! <= now() || now() - failedAt >= REFRESH_RETRY_MS;
   }
 
   /** refresh(), but a passing failure leaves the token in hand in use while it is valid (design §4). */
@@ -3202,17 +3239,29 @@ export function createEngine(options: OpenConnectOptions) {
     links: boolean,
     rejected: string | undefined,
   ): Promise<CredentialRow> {
+    const ends = endsAt(provider, row);
+    const usable = ends !== null && ends > now() && !turnedDown(provider, row, rejected);
+    /** Goes on with the token in hand; the next try waits REFRESH_RETRY_MS. */
+    const keep = (): CredentialRow => {
+      for (const [key, at] of failedRefreshes)
+        if (now() - at >= REFRESH_RETRY_MS) failedRefreshes.delete(key);
+      failedRefreshes.set(refreshKey(row), now());
+      return row;
+    };
+    if (otherClient(connection, openSecret(row))) {
+      if (usable) return keep();
+      const code = "reconsent_required";
+      await audit({ action: "refresh", decision: "refused", connection, principal, code });
+      const why = `The ${provider.display_name} connection was made with another OAuth client than the one configured now.`;
+      throw await reconsentRefusal(connection, principal, why, links);
+    }
     try {
       const renewed = await refresh(connection, principal, provider, row, links);
       failedRefreshes.delete(refreshKey(row));
       return renewed;
     } catch (error) {
-      const valid = row.expiresAt !== null && row.expiresAt > now();
-      if (!valid || turnedDown(provider, row, rejected) || !isPassing(error)) throw error;
-      for (const [key, at] of failedRefreshes)
-        if (now() - at >= REFRESH_RETRY_MS) failedRefreshes.delete(key);
-      failedRefreshes.set(refreshKey(row), now());
-      return row;
+      if (!usable || !isPassing(error)) throw error;
+      return keep();
     }
   }
 
@@ -3525,7 +3574,8 @@ export function createEngine(options: OpenConnectOptions) {
       if (revokeUrl && ours && !(await holdsSharedGrant(def, provider.token_url, principal, connection))) {
         const secret = secretIfReadable(row);
         const token = secret?.refreshToken ?? secret?.accessToken;
-        if (token) {
+        // Nor can this client revoke a token another one was given (RFC 7009 §2.1).
+        if (token && !otherClient(connection, secret)) {
           try {
             await postTokenEndpoint(
               fetchFor(connection),

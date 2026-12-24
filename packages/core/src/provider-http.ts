@@ -8,7 +8,8 @@ export class ProviderCallError extends Error {
     readonly status: number,
     readonly errorCode: string | undefined,
   ) {
-    super(`The provider answered ${status}${errorCode ? ` (${errorCode})` : ""}.`);
+    const said = errorCode ? ` (${errorCode})` : status >= 200 && status < 300 ? " with an error" : "";
+    super(`The provider answered ${status}${said}.`);
     this.name = "ProviderCallError";
   }
 }
@@ -122,6 +123,10 @@ export async function postTokenEndpoint(
   const parsed = parseBody(text ?? "");
   // Slack answers 200 with `ok: false` for a failed exchange.
   if (!response.ok || parsed.ok === false) throw new ProviderCallError(response.status, errorCode(parsed));
+  // GitHub, for one, answers 200 with an `error` and no token. Some answer a token beside an empty `error`.
+  if (typeof parsed.error === "string" && parsed.error !== "" && !parseTokenResponse(provider, parsed, 0)) {
+    throw new ProviderCallError(response.status, errorCode(parsed));
+  }
   return parsed;
 }
 

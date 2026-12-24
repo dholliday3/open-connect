@@ -200,6 +200,22 @@ export function createMcp(deps: {
     return devMode(provider) ? DEV_ALLOWANCE : allowance;
   }
 
+  /** An OAuth error sent with a 2xx, made the 400 it should have been: the SDK reads an error from a failure only. */
+  async function asOAuthError(response: Response): Promise<Response> {
+    if (!/\bjson\b/i.test(response.headers.get("content-type") ?? "")) return response;
+    const text = await response.text();
+    const { status, headers } = response;
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return new Response(text || null, { status, headers });
+    }
+    const { error, access_token } = (body ?? {}) as Record<string, unknown>;
+    const failed = typeof error === "string" && error !== "" && !access_token;
+    return new Response(text, { status: failed ? 400 : status, headers });
+  }
+
   /**
    * Runs SDK calls through the guarded fetch: the provider timeout, the host rules on every URL the SDK
    * fetches, and only same-origin redirects, since a request can carry a code, a verifier, a refresh token
@@ -214,7 +230,7 @@ export function createMcp(deps: {
         // The SDK asks for manual redirects so it can follow them; the guarded fetch follows them instead.
         const response = await guardedFetch(input, { ...init, redirect: "follow" });
         status = response.status;
-        return response;
+        return response.ok && init?.method === "POST" ? await asOAuthError(response) : response;
       } catch (error) {
         // Not a TypeError: the SDK takes one for a CORS refusal and goes on as if nothing were published.
         if (!(error instanceof BlockedUrl)) throw new ProviderCallError(0, undefined);

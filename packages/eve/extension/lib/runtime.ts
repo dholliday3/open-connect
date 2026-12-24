@@ -360,11 +360,47 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     }
   }
 
-  async function token(principal: Principal, mode: Mode): Promise<TokenResult> {
-    const result = await issue(principal, mode);
+  async function token(principal: Principal, mode: Mode, rejectedToken?: string): Promise<TokenResult> {
+    const result = await issue(principal, mode, rejectedToken);
     return result.expiresAt === undefined
       ? { token: result.token }
       : { token: result.token, expiresAt: result.expiresAt };
+  }
+
+  // Whose token the provider turned down, with how many calls said so, until each has asked again.
+  const rejected = new Map<string, number>();
+  // The tokens being replaced now: a call that asks meanwhile waits for the new one.
+  const replacing = new Map<string, Promise<TokenResult>>();
+
+  /**
+   * On a 401 eve calls `evict`, asks for a token again and retries the call once. The next `getToken`
+   * then says the token open-connect holds was turned down, so it makes another where it can (a refresh
+   * token, a login, client credentials). One made in the last minute, for another call that got the same
+   * 401, is handed out as it is.
+   */
+  async function evict(who: EveCaller, person: boolean): Promise<void> {
+    // eve wants no error from here; getToken gives the same one.
+    const principal = await principalFor(who, person).catch(() => undefined);
+    if (!principal) return;
+    const key = principalKey(principal);
+    rejected.set(key, (rejected.get(key) ?? 0) + 1);
+  }
+
+  async function retoken(principal: Principal, mode: Mode): Promise<TokenResult> {
+    const key = principalKey(principal);
+    const calls = rejected.get(key) ?? 0;
+    if (calls > 1) rejected.set(key, calls - 1);
+    else rejected.delete(key);
+    const underway = replacing.get(key);
+    if (underway) return underway;
+    if (calls === 0) return token(principal, mode);
+    const replaced = (async () => token(principal, mode, (await token(principal, mode)).token))();
+    replacing.set(key, replaced);
+    try {
+      return await replaced;
+    } finally {
+      replacing.delete(key);
+    }
   }
 
   /** eve added steering in 1.4.0; before that no one else can steer a turn. */
@@ -394,7 +430,8 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
       return {
         principalType: "app",
         displayName,
-        getToken: async () => token(await principalFor(who, false), "app"),
+        getToken: async () => retoken(await principalFor(who, false), "app"),
+        evict: () => evict(who, false),
       };
     };
     return { auth, headers };
@@ -403,7 +440,9 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
   const interactive = (current: SessionAuthContext | null): InteractiveAuthorizationDefinition => ({
     principalType: "user",
     displayName,
-    getToken: async ({ principal }) => token(await principalFor(withLogin(principal, current), true), "user"),
+    getToken: async ({ principal }) =>
+      retoken(await principalFor(withLogin(principal, current), true), "user"),
+    evict: ({ principal }) => evict(withLogin(principal, current), true),
     async startAuthorization({ principal, callbackUrl }) {
       const who = await principalFor(withLogin(principal, current), true);
       if (!connect.engine.hasConnectFlow(connection)) {
