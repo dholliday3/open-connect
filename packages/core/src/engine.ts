@@ -3310,7 +3310,9 @@ export function createEngine(options: OpenConnectOptions) {
       failedRefreshes.delete(refreshKey(row));
       return renewed;
     } catch (error) {
-      if (!usable || !isPassing(error)) throw error;
+      // A guess never ends a token: whatever stops its refresh but the grant's own end, it stays in use.
+      const guessed = row.expiresAt === null && isRefusal(error) && error.code === "provider_error";
+      if (!usable || !(isPassing(error) || guessed)) throw error;
       return keep();
     }
   }

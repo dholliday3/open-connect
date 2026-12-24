@@ -163,19 +163,23 @@ describe("a provider that never says how long a token lives", () => {
   });
 
   it("client credentials are made again by the guess, and the old token serves while that fails", async () => {
-    let down = false;
+    let down: Response | undefined;
     h = await omitted({
-      fetch: through(async (_form, real) => (down ? json({}, 503) : without(await real(), "expires_in"))),
+      fetch: through(async (_form, real) => down ?? without(await real(), "expires_in")),
     });
     const def = h.engine.definition("linear");
     const overrides = { ...def.overrides, auth_mode: "OAUTH2_CC" as const, token_expires_in_ms: 60 * MINUTE };
     const engine = createEngine({ ...h.engine.options, connections: { linear: { ...def, overrides } } });
     const app = { type: "app", id: "app" } as const;
     const first = await engine.access("linear", app);
-    down = true;
     h.clock.now += 30 * DAY;
-    expect((await engine.access("linear", app)).token).toBe(first.token);
-    down = false;
+    // Down for now, or refusing the client: either way the token in hand may still work.
+    for (const answer of [json({}, 503), json({ error: "invalid_client" }, 401)]) {
+      down = answer;
+      expect((await engine.access("linear", app)).token).toBe(first.token);
+      h.clock.now += 5 * MINUTE;
+    }
+    down = undefined;
     h.clock.now += 5 * MINUTE;
     expect((await engine.access("linear", app)).token).not.toBe(first.token);
   });

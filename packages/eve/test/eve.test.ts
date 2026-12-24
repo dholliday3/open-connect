@@ -653,10 +653,16 @@ describe("a token the provider turned down", () => {
     s.clock.now += OLD_ENOUGH;
     await auth.evict!(call);
     s.provider.quirks.failRefresh = true;
-    for (const _ of [1, 2]) {
+    const asked = s.provider.calls.refresh_token ?? 0;
+    for (const _ of [1, 2, 3]) {
       expect(await thrown(auth.getToken(call))).toMatchObject({ reason: "provider_error", retryable: true });
     }
+    // The provider isn't asked on every call, nor is the token held back for good: the 401 may have passed.
+    expect(s.provider.calls.refresh_token).toBe(asked + 1);
+    s.clock.now += 61_000;
+    expect((await auth.getToken(call)).token).toBe(first.token);
     s.provider.quirks.failRefresh = false;
+    await auth.evict!(call);
     expect((await auth.getToken(call)).token).not.toBe(first.token);
   });
 
