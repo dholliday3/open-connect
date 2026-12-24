@@ -45,10 +45,17 @@ export const DEV: OwnedCatalog = {
     spec: {
       display_name: "Vercel (access token)",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.vercel.com", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://api.vercel.com",
+        headers: { authorization: "Bearer ${apiKey}" },
+        verification: { endpoints: ["/v7/deployments?limit=1"] },
+      },
       credentials: { apiKey: { type: "string", title: "Access token", secret: true } },
     },
-    source: ["https://vercel.com/docs/rest-api/getting-started.md"],
+    source: [
+      "https://vercel.com/docs/rest-api/getting-started.md",
+      "https://vercel.com/docs/rest-api/deployments/list-deployments",
+    ],
     verified: true,
   },
   pagerduty: {

@@ -92,6 +92,17 @@ export interface TwoStepStep {
   token_headers?: Record<string, string>;
 }
 
+/** A check request for a typed key: any endpoint that answers 2xx accepts it. */
+export interface KeyVerification {
+  method?: "GET" | "POST";
+  /** Paths under the entry's `proxy.base_url`, or under `base_url_override`. */
+  endpoints: string[];
+  headers?: Record<string, string>;
+  /** Sent as JSON. */
+  data?: Record<string, unknown>;
+  base_url_override?: string;
+}
+
 /** The catalog fields open-connect reads. Field names match `@nangohq/providers`. */
 export interface ProviderSpec {
   display_name: string;
@@ -143,6 +154,8 @@ export interface ProviderSpec {
     /** Parts of every request open-connect doesn't send; an entry whose key is only here is refused. */
     query?: Record<string, string>;
     body?: Record<string, unknown>;
+    /** A request that says whether a typed key is good (key-check.ts). Set it to undefined to skip the check. */
+    verification?: KeyVerification | undefined;
   };
   /** OAUTH1: the request-token endpoint, its extra parameters, and how requests are signed. */
   request_url?: string;

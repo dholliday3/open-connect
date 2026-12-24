@@ -32,7 +32,7 @@ export const DATA: OwnedCatalog = {
     spec: {
       display_name: "ClickHouse Cloud",
       auth_mode: "BASIC",
-      proxy: { base_url: "https://api.clickhouse.cloud" },
+      proxy: { base_url: "https://api.clickhouse.cloud", verification: { endpoints: ["/v1/organizations"] } },
       credentials: {
         username: { type: "string", title: "Key ID" },
         password: { type: "string", title: "Key Secret", secret: true },
@@ -179,12 +179,16 @@ export const DATA: OwnedCatalog = {
     spec: {
       display_name: "Sybill",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.sybill.ai", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://api.sybill.ai",
+        headers: { authorization: "Bearer ${apiKey}" },
+        verification: { endpoints: ["/v1/health"] },
+      },
       credentials: {
         apiKey: { type: "string", title: "API key", secret: true, pattern: "^sk_live_\\S+$" },
       },
     },
-    source: ["https://api.sybill.ai/docs/authentication"],
+    source: ["https://api.sybill.ai/docs/authentication", "https://api.sybill.ai/docs/endpoints.html"],
     verified: true,
   },
 };

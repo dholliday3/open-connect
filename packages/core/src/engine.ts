@@ -51,6 +51,7 @@ import {
 } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import { loadRsaKey } from "./jwt.js";
+import { checkKey, type KeyCheck } from "./key-check.js";
 import { misplacedKeyProblem } from "./key-placement.js";
 import {
   createMcp,
@@ -204,6 +205,8 @@ export const FORM_MODES: ReadonlySet<AuthMode> = new Set([
   "BILL",
   "TBA",
 ]);
+/** Form modes whose credential nothing has tried yet when it is saved (a TWO_STEP or BILL one just logged in). */
+const CHECKED_MODES: ReadonlySet<AuthMode> = new Set(["API_KEY", "BASIC", "JWT", "SIGNATURE"]);
 /** Auth modes whose every request is signed (OAuth 1.0a), so token() needs the request. */
 const SIGNING_MODES: ReadonlySet<AuthMode> = new Set(["OAUTH1", "TBA"]);
 
@@ -578,6 +581,9 @@ export function createEngine(options: OpenConnectOptions) {
       const problem = connectRuleProblem(def, provider, typeof options.emailOf === "function", shared);
       if (problem) throw new OpenConnectError("config_error", `Connection "${name}": ${problem}`);
     }
+  }
+  if (options.checkKeys !== undefined && typeof options.checkKeys !== "boolean") {
+    throw new OpenConnectError("config_error", "checkKeys must be true or false.");
   }
   const refreshMs = options.definitionsRefreshMs ?? DEFAULT_DEFINITIONS_REFRESH_MS;
   if (!Number.isSafeInteger(refreshMs) || refreshMs < 0) {
@@ -2547,6 +2553,48 @@ export function createEngine(options: OpenConnectOptions) {
     return saved;
   }
 
+  /**
+   * Asks the provider whether a typed credential works, before it is stored: an MCP connector lists its
+   * server's tools with it; anything else makes the catalog's check request. Undefined when nothing can
+   * be asked: no check is declared, or a login already proved the credential (TWO_STEP, BILL).
+   */
+  async function tryKey(
+    connection: string,
+    provider: ResolvedProvider,
+    secret: CredentialSecret,
+  ): Promise<KeyCheck | undefined> {
+    if (options.checkKeys === false || !CHECKED_MODES.has(provider.auth_mode)) return undefined;
+    const def = definition(connection);
+    const headers = headersFor(provider, secret, def);
+    if (snapshot.connectors.get(connection)?.def.protocol === "mcp") {
+      try {
+        await mcpFor(connection).listTools(provider, headers, 1);
+        return { result: "accepted" };
+      } catch (error) {
+        const status = isRefusal(error) ? (error.providerStatus ?? 0) : 0;
+        const result = status === 401 || status === 403 ? "refused" : "unknown";
+        return { result, status, why: status ? `HTTP ${status}` : "the MCP server couldn't be asked" };
+      }
+    }
+    const verification = provider.proxy?.verification;
+    // A check on a host of the catalog's own isn't for a key that belongs to a host set in code.
+    if (verification?.base_url_override && def.overrides?.proxy?.base_url) return undefined;
+    const madeUp: CredentialSecret = {
+      ...secret,
+      ...(secret.apiKey !== undefined ? { apiKey: "0".repeat(16) } : {}),
+      ...(secret.username !== undefined ? { username: "0".repeat(16), password: "0".repeat(16) } : {}),
+      ...(secret.accessToken !== undefined ? { accessToken: "0".repeat(16) } : {}),
+    };
+    return checkKey(
+      isStatic(connection) ? orgProviderFetch : fetchFor(connection),
+      verification,
+      provider.proxy?.base_url,
+      { connectionConfig: def.connectionConfig ?? {} },
+      headers,
+      headersFor(provider, madeUp, def),
+    );
+  }
+
   /** Stores an API key or basic-auth credential, checked against the catalog's credentials schema. */
   async function saveCredentials(input: {
     connection: string;
@@ -2600,6 +2648,28 @@ export function createEngine(options: OpenConnectOptions) {
             `${provider.display_name} didn't accept these credentials (${error.message.replace(/\.$/, "")}). Check them and try again.`,
           );
         }
+      }
+      const checked = await tryKey(input.connection, provider, made.secret);
+      if (checked?.result === "refused") {
+        await audit({
+          action: "connect",
+          decision: "refused",
+          connection: input.connection,
+          principal: input.principal,
+          code: "provider_error",
+        });
+        const name = snapshot.connectors.get(input.connection)?.def.name ?? provider.display_name;
+        throw new OpenConnectError(
+          "bad_request",
+          `${name} turned this down (${checked.why}), so it wasn't saved. Check that you copied all of it and that it hasn't been revoked, then try again.`,
+        );
+      }
+      if (checked?.result === "unknown") {
+        report(
+          new Error(
+            `open-connect saved the credential typed for "${input.connection}" without knowing whether it works: ${checked.why}.`,
+          ),
+        );
       }
       await storage.saveCredential({
         id: previous?.id ?? randomToken(16),

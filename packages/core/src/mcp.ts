@@ -724,10 +724,10 @@ export function createMcp(deps: {
   }
 
   /** The MCP server's tools, asked with the credential's headers (which go to the server URL only). */
-  async function listTools(provider: ResolvedProvider, headers: Record<string, string>) {
+  async function listTools(provider: ResolvedProvider, headers: Record<string, string>, maxPages?: number) {
     const serverUrl = mcpServerUrl(provider);
     requireSecure(provider, serverUrl, "an MCP server URL");
-    return listMcpTools(devMode(provider) ? devToolsFetch : strictToolsFetch, serverUrl, headers);
+    return listMcpTools(devMode(provider) ? devToolsFetch : strictToolsFetch, serverUrl, headers, maxPages);
   }
 
   return { discover, probe, client, authorize, exchange, refresh, listTools };

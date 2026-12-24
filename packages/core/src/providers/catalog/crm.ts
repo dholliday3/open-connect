@@ -250,7 +250,10 @@ export const CRM: OwnedCatalog = {
     spec: {
       display_name: "Freshdesk",
       auth_mode: "BASIC",
-      proxy: { base_url: "https://${connectionConfig.subdomain}.freshdesk.com" },
+      proxy: {
+        base_url: "https://${connectionConfig.subdomain}.freshdesk.com",
+        verification: { endpoints: ["/api/v2/agents/me"] },
+      },
       connection_config: {
         subdomain: {
           type: "string",

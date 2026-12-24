@@ -210,6 +210,7 @@ export const WORK: OwnedCatalog = {
         headers: {
           authorization: 'OAuth oauth_consumer_key="${apiKey}", oauth_token="${credentials.apiToken}"',
         },
+        verification: { endpoints: ["/1/members/me"] },
       },
       credentials: {
         apiKey: { type: "string", title: "API key", secret: false },
@@ -242,10 +243,17 @@ export const WORK: OwnedCatalog = {
     spec: {
       display_name: "Airtable (personal access token)",
       auth_mode: "API_KEY",
-      proxy: { base_url: "https://api.airtable.com", headers: { authorization: "Bearer ${apiKey}" } },
+      proxy: {
+        base_url: "https://api.airtable.com",
+        headers: { authorization: "Bearer ${apiKey}" },
+        verification: { endpoints: ["/v0/meta/whoami"] },
+      },
       credentials: { apiKey: { type: "string", title: "Personal access token", secret: true } },
     },
-    source: ["https://airtable.com/developers/web/api/authentication.md"],
+    source: [
+      "https://airtable.com/developers/web/api/authentication.md",
+      "https://airtable.com/developers/web/api/get-user-id-scopes",
+    ],
     verified: true,
   },
   "airtable-mcp": {
@@ -306,6 +314,7 @@ export const WORK: OwnedCatalog = {
           // 2022-11-28 is GitHub's default version, supported until March 10, 2028.
           "x-github-api-version": "${connectionConfig.version} || 2022-11-28",
         },
+        verification: { endpoints: ["/user"] },
       },
       connection_config: {
         version: {
@@ -321,6 +330,7 @@ export const WORK: OwnedCatalog = {
     source: [
       "https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api",
       "https://docs.github.com/en/rest/about-the-rest-api/api-versions",
+      "https://docs.github.com/en/rest/users/users",
       "https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps",
     ],
     verified: true,
@@ -355,6 +365,7 @@ export const WORK: OwnedCatalog = {
       proxy: {
         base_url: "https://${connectionConfig.hostname} || https://gitlab.com",
         headers: { "private-token": "${apiKey}" },
+        verification: { endpoints: ["/api/v4/personal_access_tokens/self"] },
       },
       connection_config: {
         hostname: {
@@ -366,7 +377,7 @@ export const WORK: OwnedCatalog = {
       },
       credentials: { apiKey: { type: "string", title: "Personal access token", secret: true } },
     },
-    source: ["https://docs.gitlab.com/api/rest/"],
+    source: ["https://docs.gitlab.com/api/rest/", "https://docs.gitlab.com/api/personal_access_tokens/"],
     verified: true,
     note: "REST paths are under /api/v4.",
   },
@@ -419,7 +430,10 @@ export const WORK: OwnedCatalog = {
     spec: {
       display_name: "Jira (API token)",
       auth_mode: "BASIC",
-      proxy: { base_url: "https://${connectionConfig.subdomain}.atlassian.net" },
+      proxy: {
+        base_url: "https://${connectionConfig.subdomain}.atlassian.net",
+        verification: { endpoints: ["/rest/api/3/myself"] },
+      },
       connection_config: {
         subdomain: ATLASSIAN_SUBDOMAIN,
       },

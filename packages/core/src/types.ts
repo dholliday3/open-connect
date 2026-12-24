@@ -196,6 +196,12 @@ export interface OpenConnectOptions {
    * Personal connectors never get it.
    */
   allowHosts?: string[];
+  /**
+   * Try a typed API key or login against the provider before it is stored, with the check request its
+   * catalog entry declares, or an MCP server's own tools/list. One the provider turns down isn't stored.
+   * Default true; false stores whatever is typed (an agent with no route to the provider, say).
+   */
+  checkKeys?: boolean;
   /** Let a user add a connector only they can use (`ownerScope: "user"`). Off by default. */
   allowUserConnectors?: boolean;
   /**
