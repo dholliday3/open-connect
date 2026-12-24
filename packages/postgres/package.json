@@ -1,7 +1,7 @@
 {
   "name": "@dholliday3/open-connect-postgres",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Postgres storage and migrations for open-connect, and the open-connect CLI (migrate, rotate-key).",
   "type": "module",
   "license": "MIT",
