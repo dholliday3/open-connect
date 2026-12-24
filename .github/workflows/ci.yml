@@ -72,6 +72,21 @@ jobs:
           pnpm run check
           OPEN_CONNECT_TEST_DATABASE_URL=$OPEN_CONNECT_TEST_POOLER_URL pnpm run check
 
+  # Real MCP servers that need no account (testing/smoke/suites/public-mcp.smoke.ts). They are other people's, so a
+  # failure here warns and never blocks.
+  public-mcp:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: OPEN_CONNECT_SMOKE=1 pnpm smoke public-mcp
+
   # A real browser through both example apps, and through the service with its client, against
   # the fake provider (PLAN.md M4 and M8). The service keeps credentials in its own Postgres.
   e2e:
