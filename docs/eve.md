@@ -268,14 +268,18 @@ What still happens on each tool call: `connect.token()` with the grant check, th
 Up to 1.25, eve puts the mount's name in front of every connection an extension makes, so nothing in the agent can share its name. From 1.26 (seen on 1.26.0 and 1.27.0; eve's docs still describe the prefix) it leaves the mount's name out for connections made each turn, which open-connect's all are. Before you move an agent to 1.26 or later:
 
 - **Update anything that names these tools.** `connect__linear__list_issues` is now `linear__list_issues` in an agent-wide approval policy, instructions, skills and evals. A model finds the new name with `eve__search`; a policy that matches the old one stops matching.
-- **Don't reuse a name of the agent's own connections.** A `linear` from open-connect replaces the agent's own `agent/connections/linear.ts`.
-- **Don't use a name that starts the agent's other tools.** eve reserves `<connection>__` for the connection, so a connection called `notes` in an agent with a tool `notes__write` (from another extension's mount, or a memory) fails every turn that offers both.
+- **Don't reuse a name of the agent's own connections.** A `linear` from open-connect replaces the agent's own `agent/connections/linear.ts`. If the agent's own one comes from `defineDynamic`, every turn that offers both fails.
+- **Don't use a name the agent's tools or subagents use.** Every turn that offers both fails, whichever connector it needs: a connection `lookup` beside a tool `lookup`, `bash` beside eve's own tool, or `notes` beside a tool `notes__write` (from another extension's mount, or a memory), since eve reserves `<connection>__` for the connection. `eve` is reserved too.
 
-You choose the names in `eveConnections`. For self-serve connectors, `connectionName` names each one without touching the stored connector or anyone's sign-in:
+You choose the names in `eveConnections`. For self-serve connectors, `connectionName` names each one, and stored connectors and credentials stay as they are:
 
 ```ts
 connectors: { connectionName: ({ slug }) => `oc-${slug}` },
 ```
+
+A call waiting for an approval or a sign-in when a name changes has to be asked for again. eve takes at most 64 characters, so a prefix leaves out a connector whose slug is too long for it, reported to `onError`.
+
+One more change on the way, from eve 1.25: when another person answers a question the agent asked in someone's turn, eve counts them as having joined it, so a tool on the shared credential is refused (`turn_steered`) until the caller sends a message.
 
 ### Approval and eve's OpenAPI names
 
