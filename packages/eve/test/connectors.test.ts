@@ -200,13 +200,12 @@ describe("connectorConnections refusals", () => {
     expect(allowedIn({ dmOnly: false }, "shared")).toBe(true);
   });
 
-  it("leaves out personal connectors unless the host opts in, and a shared connector nobody connected", async () => {
+  it("leaves out personal connectors unless the host opts in, and what the host filters out", async () => {
     const s = setup({ allowUserConnectors: true });
     await s.connect.admin.saveConnector(
       connector({ slug: "mine", ownerScope: "user", owner: alice, allowedGroups: [] }),
       alice,
     );
-    await s.connect.admin.saveConnector(connector({ slug: "shared-notes", authMode: "app" }), root);
     expect(await connectorConnections(s.connect, dynamicContext(ALICE))).toEqual({});
     const opted = await connectorConnections(s.connect, dynamicContext(ALICE), { includePersonal: true });
     expect(Object.keys(opted!)).toEqual(["mine"]);

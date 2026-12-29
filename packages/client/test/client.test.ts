@@ -121,7 +121,7 @@ describe("client", () => {
         return Response.json(
           sent.url?.endsWith("/probe")
             ? { authRequired: false, authorizationServers: [], suggestion: { kind: "no_auth", message: "" } }
-            : { slug: "a/b", protocol: "mcp", tools: [], truncated: false, skipped: 0 },
+            : { slug: "a/b", protocol: "mcp", tools: [], missing: [], truncated: false, skipped: 0 },
         );
       },
     });

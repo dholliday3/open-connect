@@ -1,4 +1,5 @@
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import type { SettledApproval } from "./connectors.js";
 import { isRefusal, Refusal } from "./errors.js";
 
 /**
@@ -42,14 +43,23 @@ export interface RemoteToolInfo {
 export interface RemoteTool extends RemoteToolInfo {
   /** The name is a tool name as the MCP spec shapes it, so a tool filter and token() can name it. */
   usable: boolean;
-  /** Usable, and the connector's tool filter lets it through. */
+  /** Usable, and the connector's tool filter (and `newTools`) lets it through. */
   allowed: boolean;
+  /** When the caller asks a person before running it. */
+  approval: SettledApproval;
+  /** The connector has `reviewedTools` and this isn't one of them. */
+  new?: true;
 }
 
 export interface RemoteToolList {
   slug: string;
   protocol: "mcp" | "openapi";
   tools: RemoteTool[];
+  /**
+   * Names in the connector's toolFilter, approval.perTool or reviewedTools that the server doesn't list,
+   * such as a tool it renamed. Always empty when the list is `truncated`.
+   */
+  missing: string[];
   /** The server kept paging past MCP_TOOLS_MAX_PAGES (MCP only). */
   truncated: boolean;
   /** Entries left out: an MCP tool with no name, an operation that isn't an object, a path item that is a $ref. */

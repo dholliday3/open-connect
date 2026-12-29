@@ -177,10 +177,18 @@ describe("listRemoteTools", () => {
           annotations: { readOnlyHint: true, openWorldHint: false },
           usable: true,
           allowed: true,
+          approval: "always",
         },
-        { name: "delete_note", annotations: { destructiveHint: true }, usable: true, allowed: false },
-        { name: "bad name!", usable: false, allowed: false },
+        {
+          name: "delete_note",
+          annotations: { destructiveHint: true },
+          usable: true,
+          allowed: false,
+          approval: "always",
+        },
+        { name: "bad name!", usable: false, allowed: false, approval: "always" },
       ],
+      missing: [],
     });
     expect(server.calls.initialize).toBe(1);
     const audit = await s.storage.listAudit({});
@@ -254,6 +262,7 @@ describe("listRemoteTools", () => {
     expect(list).toEqual({
       slug: "crm",
       protocol: "openapi",
+      missing: [],
       truncated: false,
       skipped: 1,
       tools: [
@@ -265,8 +274,17 @@ describe("listRemoteTools", () => {
           title: "List deals",
           usable: true,
           allowed: true,
+          approval: "always",
         },
-        { name: "createDeal", method: "POST", path: "/deals", readOnly: false, usable: true, allowed: false },
+        {
+          name: "createDeal",
+          method: "POST",
+          path: "/deals",
+          readOnly: false,
+          usable: true,
+          allowed: false,
+          approval: "always",
+        },
         {
           name: "DELETE /deals/{id}",
           method: "DELETE",
@@ -275,6 +293,7 @@ describe("listRemoteTools", () => {
           title: "Delete a deal",
           usable: false,
           allowed: false,
+          approval: "always",
         },
         {
           name: "HEAD /deals/{id}",
@@ -283,6 +302,7 @@ describe("listRemoteTools", () => {
           readOnly: true,
           usable: false,
           allowed: false,
+          approval: "always",
         },
       ],
     });

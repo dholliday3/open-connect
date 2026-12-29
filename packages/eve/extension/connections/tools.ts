@@ -7,7 +7,7 @@ import {
 } from "eve/connections";
 import extension from "../extension.js";
 import type { ConnectExtensionConfig, EveConnectionConfig } from "../lib/config.js";
-import { ready } from "../lib/connect.js";
+import { ready, report } from "../lib/connect.js";
 import { connectorConnections, openConnectCredentials } from "../lib/runtime.js";
 
 let built: Record<string, DynamicConnectionDefinition> | undefined;
@@ -24,8 +24,7 @@ function configured(c: ConnectExtensionConfig): Record<string, DynamicConnection
         "config_error",
         `eveConnections.${name} has no URL: set its url (MCP), or its spec and baseUrl (OpenAPI).`,
       );
-      if (c.onError) c.onError(error);
-      else console.error(`open-connect: ${error.message}`);
+      report(c, error);
     }
   }
   built = set;
@@ -53,6 +52,7 @@ function definition(c: ConnectExtensionConfig, def: EveConnectionConfig): Dynami
       tool: def.tool,
       sendAs: sendAs(c, connection, def),
       perPerson: tool?.token === "user",
+      allowJoinedTurns: def.allowJoinedTurns === true,
       ...(c.principal ? { principal: c.principal } : {}),
     }),
     ...(def.approval ? { approval: def.approval } : {}),
@@ -64,7 +64,7 @@ function definition(c: ConnectExtensionConfig, def: EveConnectionConfig): Dynami
 }
 
 // Mounted as connect.ts, `linear` is eve's `connect__linear`. This runs before every model call, so it never
-// throws: a failure leaves connectors out for the turn, and each token request says what's wrong.
+// throws: a failure leaves connectors out for the turn and is reported.
 export default defineDynamic(async (ctx) => {
   const c = extension.config as ConnectExtensionConfig;
   const set = { ...configured(c) };
@@ -72,6 +72,8 @@ export default defineDynamic(async (ctx) => {
   const options = typeof c.connectors === "object" ? c.connectors : {};
   const more = await connectorConnections(ready, ctx, {
     ...options,
+    // Here, since there is no engine to report to when open-connect itself couldn't be built.
+    onUnavailable: options.onUnavailable ?? (({ error, message }) => report(c, error ?? new Error(message))),
     ...(c.principal ? { principal: c.principal } : {}),
     mounted: true,
     reserved: Object.keys(set),

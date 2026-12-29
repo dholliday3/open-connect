@@ -33,7 +33,7 @@ The three tarballs were checked by installing them with npm into an empty projec
 1. Set the same `version` in `packages/open-connect`, `packages/eve` and `packages/server` (eve and server depend on the main package at exactly that version once packed). Keep the private packages' versions in step too.
 2. `pnpm pack:all` and look over the tarballs' contents (`tar -tf dist-pack/<file>`). Each package's `prepublishOnly` runs the workspace build, so a publish never ships without `dist`.
 3. Run the `publish` workflow. It runs the type-check, lint, tests, build and `scripts/check-pack.mjs`, then `pnpm -r publish --access public` with npm provenance, which skips the private packages, publishes `@dholliday3/open-connect` before `-eve` and `-server`, skips a version already on npm and rewrites `workspace:*` as `pnpm pack` does. It needs the `NPM_TOKEN` repo secret: a granular npm token that can publish to `@dholliday3`.
-4. Tag the commit (`git tag v0.2.2 && git push origin v0.2.2`, with the version you set).
+4. Tag the commit (`git tag v0.3.0 && git push origin v0.3.0`, with the version you set).
 
 `@dholliday3/open-connect` and `-server` need Node 22.18 or later. `@dholliday3/open-connect-eve`, and building this workspace (eve's `eve extension build`), need Node 24; CI runs Node 24.
 
@@ -101,6 +101,26 @@ That says what to keep; open-connect runs no timer, so something has to run the 
 It deletes 1,000 rows at a time, oldest first, one short statement each, and skips rows another process is deleting, so it is safe beside the running app, through a transaction-mode pooler, and in several processes at once. Rows it deletes are gone: export them first if you must keep them. The first run on a table that has grown for long may take minutes; let autovacuum, or a `VACUUM`, make the space reusable.
 
 ### Upgrading
+
+**From 0.2.2 to 0.3.0.** No migration, and nobody connects again. Stored connectors keep their settings. Upgrade every process on a database, and the service before its clients, before you save a connector with `reviewedTools` or mode `writes`: an older process ignores `reviewedTools`, and asks every time for `writes`.
+
+Breaking changes:
+
+- **`connectorPolicy`** (and the client's `connectors.policy`) takes the tool as an object, and answers `always`, `once` or `never` only:
+
+  ```ts
+  await connect.connectorPolicy("notes", alice, "search"); // before
+  await connect.connectorPolicy("notes", alice, { name: "search", readOnly: true }); // after; readOnly if the server marks it so
+  ```
+- **A shared (`app`) connector that nobody connected, or that must be connected again, is now offered to an eve agent**, whose call fails with the reason. To leave it out as before, set `connectors: { offerDisconnected: false }` in the mount.
+- **`onError` hears of more.** A connector an eve agent can't use is reported once a turn, also when open-connect itself can't be built. Give `connectors: { onUnavailable }` to get these apart from other errors.
+- **The mount refuses a `connectors` option it doesn't know,** or one of the wrong type.
+- **`listAvailableConnectors`** returns the rules to enforce: `toolFilter` and `approval` with `newTools` worked in. Read the admin's own settings with `admin.getConnector`. `ApprovalMode` has a fourth value, `writes`; code that handles each mode by name should ask for one it doesn't know.
+- **A custom reader of `listRemoteTools`** gets `approval` on each tool and `missing` on the list.
+
+New: [tools nobody has reviewed](self-serve.md#tools-nobody-has-reviewed), [mode `writes`](self-serve.md#when-a-tool-asks), and for eve agents [your own approval rule](eve.md#your-own-approval-rule), [turns other people join](eve.md#turns-other-people-join) and [connectors something is wrong with](eve.md#connectors-something-is-wrong-with).
+
+To protect a connector you already have against renamed tools, list its tools, check them, and save it again with their names in `reviewedTools`.
 
 **From 0.2.0 to 0.2.2.** No migration (0.2.1 was never published). Tool sources now list the server of every catalog MCP entry with a fixed URL, and `highlevel-mcp`, `justworks-mcp`, `lattice-mcp`, `noon-mcp`, `ramp-mcp`, `campfire-mcp`, `prosperstack-mcp` and `salesmsg-mcp` are new. Upgrade every process on a database before you save a connector for `meta-mcp`, `google-calendar-mcp`, `google-mail-mcp` or `stitch-mcp`. The eve mount's `connectors` option takes `connectionName`. Moving an agent to eve 1.26 or later changes the names of its connector tools: read [names from eve 1.26](eve.md#names-from-eve-126) first.
 
@@ -529,6 +549,9 @@ Everything above is tested only against `testing/fake-provider` (a local OAuth2 
 - Whether a refresh token comes back and refresh works. An expired credential with no refresh token drops out of `listTools()`.
 - Whether `mcp.linear.app` accepts an access token from your own Linear OAuth app (the `linear` provider), or needs one registered through `linear-mcp`.
 - An eve agent reading Linear through open-connect in Slack: the private Connect button, eve's callback origin in `allowedReturnOrigins`, and the turn resuming.
+
+**Rules for tools**
+- Whether the MCP servers you use mark their read-only tools with `readOnlyHint: true`. One that marks none makes mode `writes` ask every time: `listRemoteTools` shows each tool's `annotations`.
 
 **MCP OAuth** (PLAN.md M5 manual check: Notion's and Linear's MCP servers)
 - Discovery is strict: the protected-resource metadata must exist and cover the server URL, the authorization server must list `S256` and the `code` response type, and its `issuer` must match. A real server that skips one is refused with `provider_error`.

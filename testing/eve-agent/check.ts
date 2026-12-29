@@ -1,11 +1,15 @@
 // Drives the built agent as a deploy runs it (node .output/server/index.mjs), against fake MCP servers on
 // 127.0.0.1 and a real Postgres: each kind of MCP credential, a key or token the server turns down, and the
-// daily audit clean-up. No provider and no real model is contacted. It fails if a key or token shows up in
+// daily audit clean-up; and the rules for tools: a server that renames them, approval before writes, the host's own
+// rule, turns other people join, and a connector nobody connected. No provider and no real model is contacted. It fails if a key or token shows up in
 // anything the model was sent, the event stream, the agent's log, or a request to another server.
 // Needs OPEN_CONNECT_TEST_DATABASE_URL (a transaction-mode pooler URL works), and `pnpm run build` first.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openConnect, type Principal } from "@dholliday3/open-connect";
@@ -24,8 +28,12 @@ const DEV_PORT = PORT + 1;
 const AGENT = `http://127.0.0.1:${PORT}`;
 const schema = `oc_agent_${randomBytes(4).toString("hex")}`;
 const key = randomBytes(32).toString("base64");
-const modelLog = join(await mkdtemp(join(tmpdir(), "oc-agent-")), "model.jsonl");
-await writeFile(modelLog, "");
+const files = await mkdtemp(join(tmpdir(), "oc-agent-"));
+const modelLog = join(files, "model.jsonl");
+const unavailableLog = join(files, "unavailable.jsonl");
+const joinedFile = join(files, "joined");
+await Promise.all([modelLog, unavailableLog].map((file) => writeFile(file, "")));
+const eveVersion = createRequire(import.meta.url)("eve/package.json").version as string;
 
 const ADA: Principal = { type: "user", id: "ada" };
 const APP: Principal = { type: "app", id: "app" };
@@ -68,6 +76,8 @@ async function start(args: string[], port: number, ready: string): Promise<void>
       AGENT_URL: `http://127.0.0.1:${port}`,
       WORKFLOW_LOCAL_BASE_URL: `http://127.0.0.1:${port}`,
       MODEL_LOG: modelLog,
+      UNAVAILABLE_LOG: unavailableLog,
+      JOINED_FILE: joinedFile,
     },
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
@@ -92,10 +102,31 @@ async function say(user: string, message: string): Promise<string> {
   });
   const { sessionId } = (await created.json()) as { sessionId: string };
   if (!sessionId) throw new Error(`No session: ${created.status}`);
-  const stream = await fetch(`${AGENT}/eve/v1/session/${sessionId}/stream`, {
-    headers,
-    signal: AbortSignal.timeout(20_000),
-  });
+  return read(`${AGENT}/eve/v1/session/${sessionId}/stream`, headers);
+}
+
+/** Ada asks for something, and before the agent gets to it someone else joins her turn. */
+async function joined(message: string, by: string): Promise<string> {
+  await rm(joinedFile, { force: true });
+  const room = `${AGENT}/rooms/${randomBytes(4).toString("hex")}`;
+  const post = async (user: string, text: string) => {
+    const answer = await fetch(room, {
+      method: "POST",
+      headers: { "x-test-user": user, "content-type": "application/json" },
+      body: JSON.stringify({ message: text }),
+    });
+    return (await answer.json()) as { sessionId: string };
+  };
+  const { sessionId } = await post("ada", message);
+  const waiting = () => readFile(modelLog, "utf8").then((seen) => seen.includes(message));
+  for (let i = 0; i < 100 && !(await waiting()); i++) await new Promise((r) => setTimeout(r, 100));
+  await post(by, "and hurry");
+  await writeFile(joinedFile, "");
+  return read(`${AGENT}/rooms/stream/${sessionId}`, {});
+}
+
+async function read(url: string, headers: Record<string, string>): Promise<string> {
+  const stream = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
   let text = "";
   const decoder = new TextDecoder();
   for await (const chunk of stream.body!) {
@@ -195,6 +226,151 @@ try {
   }
   expect("shared-key: another person may use it", await say("bob", "call shared-key"), /ran with/);
 
+  // Tools a server renamed after someone set the rules for them, and what asks first.
+  const READ = { readOnlyHint: true };
+  const tool = (name: string, annotations?: object) => ({
+    ...TOOL,
+    name,
+    ...(annotations ? { annotations } : {}),
+  });
+  const original = [tool("list_issues", READ), tool("save_issue"), tool("delete_issue")];
+  const renamed = [tool("ListIssues", READ), tool("SaveIssue"), tool("DeleteIssue")];
+  const PAUSED = /"type":"turn\.paused"/;
+  const rules = {
+    authMode: "app",
+    mcpAuth: { type: "none" },
+    toolFilter: { block: ["delete_issue"] },
+    approval: { default: "never", perTool: { save_issue: "always" } },
+  };
+  const reviewedTools = original.map(({ name }) => name);
+  for (const [slug, extra, asks, blocked] of [
+    ["issues", { reviewedTools }, ["SaveIssue", "DeleteIssue"], []],
+    ["locked", { reviewedTools, newTools: "block" }, [], ["ListIssues", "SaveIssue", "DeleteIssue"]],
+    ["writes", { approval: { default: "writes" } }, ["SaveIssue", "DeleteIssue"], []],
+    ["loose", {}, [], []],
+  ] as [string, object, string[], string[]][]) {
+    const server = await mcp({ noAuth: true, noResourceMetadata: true, tools: original });
+    await save(slug, server, { ...rules, ...extra });
+    if (slug !== "writes") {
+      expect(
+        `${slug}: a reviewed tool set to always asks`,
+        await say("ada", `call ${slug} save_issue`),
+        PAUSED,
+      );
+      const refused = await say("ada", `call ${slug} delete_issue`);
+      expect(
+        `${slug}: a blocked tool isn't there`,
+        PAUSED.test(refused) || server.calls.tools_call > 0,
+        false,
+      );
+    }
+    server.quirks.tools = renamed;
+    for (const { name } of renamed) {
+      const calls = server.calls.tools_call;
+      const said = await say("ada", `call ${slug} ${name}`);
+      const what = PAUSED.test(said) ? "asks" : server.calls.tools_call > calls ? "ran" : "blocked";
+      const wanted = asks.includes(name) ? "asks" : blocked.includes(name) ? "blocked" : "ran";
+      expect(`${slug}: ${name}, after the rename`, what, wanted);
+    }
+  }
+
+  // The same for an OpenAPI connector: eve says nothing of a method, so open-connect reads the spec. The API is on
+  // a host that doesn't exist, so a call that isn't asked about fails instead.
+  const operation = (operationId: string) => ({ operationId, responses: { 200: { description: "ok" } } });
+  const spec = {
+    openapi: "3.0.0",
+    info: { title: "Billing", version: "1" },
+    paths: { "/invoices": { get: operation("invoices.list"), post: operation("invoices.create") } },
+  };
+  const specServer = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(spec));
+  });
+  await new Promise<void>((resolve) => specServer.listen(0, "127.0.0.1", resolve));
+  specServer.unref();
+  await admin.admin.saveConnector(
+    {
+      slug: "billing",
+      name: "billing",
+      protocol: "openapi",
+      specUrl: `http://127.0.0.1:${(specServer.address() as AddressInfo).port}/openapi.json`,
+      provider: "growthbook",
+      connectionConfig: { apiHost: "billing.invalid" },
+      authMode: "app",
+      allowedGroups: ["team"],
+      approval: { default: "writes" },
+    },
+    ROOT,
+  );
+  await admin.engine.saveCredentials({
+    connection: "billing",
+    principal: APP,
+    credentials: { apiKey: planted("billing") },
+  });
+  const listed = await say("ada", "call billing invoices_list");
+  expect("billing: a GET runs without asking", PAUSED.test(listed), false);
+  expect("billing: and only its host was missing", listed, /billing\.invalid|fetch failed|ENOTFOUND/);
+  expect("billing: a POST asks", await say("ada", "call billing invoices_create"), PAUSED);
+
+  // The host's own rule, in agent/extensions/connect.ts.
+  const ruled = await mcp({ noAuth: true, noResourceMetadata: true });
+  await save("ruled", ruled, { mcpAuth: { type: "none" }, authMode: "app" });
+  expect(
+    "ruled: denied, with the rule's reason",
+    await say("ada", "call ruled search theirs"),
+    /own comments/,
+  );
+  expect(
+    "ruled: denied when the rule throws",
+    await say("ada", "call ruled search broken"),
+    /own rule for ruled failed/,
+  );
+  expect("ruled: neither reached the server", ruled.calls.tools_call, 0);
+  expect(
+    "ruled: any other call goes by the connector's settings",
+    await say("ada", "call ruled"),
+    /search ran with/,
+  );
+
+  // A shared credential nobody connected: the agent can say so, and the host is told once a turn.
+  const broken = await mcp({ keyHeaders: { "x-api-key": "unset" } });
+  await save("broken", broken, {
+    authMode: "app",
+    mcpAuth: { type: "key", headers: [{ name: "X-Api-Key" }] },
+  });
+  await writeFile(unavailableLog, "");
+  expect(
+    "broken: the agent learns what's wrong",
+    await say("ada", "call broken"),
+    /isn't connected for this app/,
+  );
+  const told = (await readFile(unavailableLog, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(
+    "broken: the host is told once",
+    told.map((p) => `${p.connector.slug} ${p.reason} ${p.offered}`).join(),
+    "broken not_connected true",
+  );
+  await admin.admin.deleteConnector("broken", ROOT);
+
+  // eve lets someone else's message join a turn from 1.4.0.
+  if (!/^1\.[0-3]\./.test(eveVersion)) {
+    const steered = /can't be used until the caller sends a message/;
+    const together = await joined("pause then shared-key search", "bob");
+    expect("a turn bob joined: the shared key still works", together, /search ran with/);
+    expect(
+      "a turn zoe joined, who may not use it: refused",
+      await joined("pause then shared-key search a", "zoe"),
+      steered,
+    );
+    expect(
+      "a turn bob joined: refused where the host doesn't allow it",
+      await joined("pause then open search", "bob"),
+      steered,
+    );
+  }
+
   // The provider ends every session early. eve retries with a token made from the refresh token.
   const lastToken = () => oauth.mcpRequests.findLast((request) => request.authorization)!.authorization!;
   const before = lastToken();
@@ -229,7 +405,7 @@ try {
   expect(
     "every connection's calls are audited, the open server's too",
     audit.rows.map((row) => row.connection).join(),
-    "bearer-key,header-key,notes,oauth,open,shared-key",
+    "bearer-key,billing,header-key,issues,locked,loose,notes,oauth,open,ruled,shared-key,writes",
   );
 
   // `eve start` runs schedules by the clock; `eve dev` has a route that runs one now.

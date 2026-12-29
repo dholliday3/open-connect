@@ -100,7 +100,7 @@ function create(c: ConnectExtensionConfig): OpenConnect {
 type OpenConnectOptions = Parameters<typeof openConnect>[0];
 
 /** open-connect's errors never carry a secret, so the default prints them. */
-function report(c: ConnectExtensionConfig, error: Error): void {
+export function report(c: ConnectExtensionConfig, error: Error): void {
   if (c.onError) c.onError(error);
   else console.error(`open-connect: ${error.message}`);
 }

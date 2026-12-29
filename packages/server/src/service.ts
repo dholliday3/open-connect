@@ -593,10 +593,15 @@ export function createService(options: ServiceOptions): Service {
     if (!c.get("caller").connectors)
       return connectorsRefused(c, "connector_policy", slug, principal, "connectors");
     if (!principal) return badRequest(c, "Name whose policy this is with ?principal=user:alice.");
-    const remoteTool = c.req.query("remoteTool");
+    const name = c.req.query("remoteTool");
+    const readOnly = c.req.query("readOnly");
+    if (readOnly !== undefined && ((readOnly !== "true" && readOnly !== "false") || name === undefined)) {
+      return badRequest(c, "readOnly must be true or false, and says it of the remoteTool you name.");
+    }
+    const tool = name === undefined ? undefined : { name, readOnly: readOnly === "true" };
     try {
       // Refused not_granted unless the principal may use it, whether or not it exists.
-      return c.json(await connect.connectorPolicy(slug, principal, remoteTool));
+      return c.json(await connect.connectorPolicy(slug, principal, tool));
     } catch (error) {
       return failed(c, error);
     }

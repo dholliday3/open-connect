@@ -40,6 +40,15 @@ describe("the extension's config", () => {
     [{ ...atBuild, groups: { support: "U1" } }, "groups must be a function, or an access list"],
     [{ ...atBuild, audit: 90 }, "audit must be an object"],
     [{ ...atBuild, connectors: "all" }, "connectors must be true, false"],
+    [{ ...atBuild, connectors: { approval: "always" } }, "connectors.approval must be a function"],
+    [{ ...atBuild, connectors: { aproval: () => undefined } }, "connectors.aproval isn't an option"],
+    [
+      {
+        ...atBuild,
+        eveConnections: { linear: { ...atBuild.eveConnections.linear, allowJoinedTurns: true } },
+      },
+      "allowJoinedTurns is for a tool on the shared token",
+    ],
     [{ ...atBuild, eveConnections: { Linear: atBuild.eveConnections.linear } }, "isn't a name eve takes"],
     [
       { ...atBuild, eveConnections: { linear: { ...atBuild.eveConnections.linear, tool: "nope" } } },

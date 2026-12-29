@@ -10,11 +10,13 @@ import {
   type ConnectorPolicy,
   connectorInfo,
   isToolName,
+  openApiOperationToolName,
+  type PolicyTool,
   parseConnectorInput,
   policyFor,
-  remoteToolAllowed,
   type SendAs,
   storableText,
+  toolRules,
 } from "./connectors.js";
 import { connectorAad, connectorConfigAad, connectorKeyAad, randomToken } from "./crypto.js";
 import type { Engine } from "./engine.js";
@@ -114,6 +116,25 @@ function target(def: ConnectorFields): string {
         ]
       : []),
   ]);
+}
+
+/** The server says the tool only reads. */
+function onlyReads(tool: RemoteToolInfo): boolean {
+  return tool.readOnly === true || tool.annotations?.readOnlyHint === true;
+}
+
+/** The names a connector's settings hold that none of these tools goes by. */
+function missingNames(def: ConnectorFields, tools: RemoteToolInfo[]): string[] {
+  const listed = new Set(tools.map((tool) => tool.name));
+  // eve matches an OpenAPI filter against its own name for the operation too.
+  if (def.protocol === "openapi") for (const tool of tools) listed.add(openApiOperationToolName(tool));
+  const named = new Set([
+    ...(def.toolFilter?.allow ?? []),
+    ...(def.toolFilter?.block ?? []),
+    ...Object.keys(def.approval.perTool ?? {}),
+    ...(def.reviewedTools ?? []),
+  ]);
+  return [...named].filter((name) => !listed.has(name)).sort();
 }
 
 /** A provider an admin can make a connector for, and where tools for it could come from. */
@@ -559,8 +580,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           sendAs,
           ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
           ...(baseUrl ? { baseUrl } : {}),
-          ...(def.toolFilter ? { toolFilter: structuredClone(def.toolFilter) } : {}),
-          approval: structuredClone(def.approval),
+          ...structuredClone(toolRules(def)),
           dmOnly: def.dmOnly,
           ...(row
             ? {
@@ -586,7 +606,8 @@ export function createSelfServe(engine: Engine, checks: Checks) {
    * connector of that name exists). MCP: initialize and tools/list with the principal's own token
    * (grant and scope checks as token(); the token never leaves open-connect). OpenAPI: the operations
    * in its JSON spec, fetched from specUrl with no credential. Every tool is listed, each marked with
-   * whether its name is usable and whether the tool filter allows it. Audited (list_remote_tools).
+   * whether its name is usable, what the caller enforces for it and whether it is new; `missing` has the
+   * connector's names the server no longer lists. Audited (list_remote_tools).
    */
   async function listRemoteTools(
     slug: string,
@@ -630,8 +651,18 @@ export function createSelfServe(engine: Engine, checks: Checks) {
             protocol: def.protocol,
             tools: listed.tools.map((tool) => {
               const usable = isToolName(tool.name);
-              return { ...tool, usable, allowed: usable && remoteToolAllowed(def.toolFilter, tool.name) };
+              const { allowed, approval } = policyFor(def, { name: tool.name, readOnly: onlyReads(tool) });
+              return {
+                ...tool,
+                usable,
+                allowed: usable && allowed,
+                approval,
+                ...(def.reviewedTools && !def.reviewedTools.includes(tool.name)
+                  ? { new: true as const }
+                  : {}),
+              };
             }),
+            missing: listed.truncated === true ? [] : missingNames(def, listed.tools),
             truncated: listed.truncated === true,
             skipped: listed.skipped,
           };
@@ -644,24 +675,28 @@ export function createSelfServe(engine: Engine, checks: Checks) {
   }
 
   /**
-   * What the caller must enforce for one remote tool of a connector: approval and DM-only. Refused
+   * What the caller must enforce for one remote tool of a connector: approval, DM-only and whether it is
+   * offered at all. A tool not said to be `readOnly` counts as one that may write. Refused
    * (not_granted) unless the principal may use the connector, with the same answer whether or not
    * one of that name exists. open-connect never runs tools, so it can't enforce these.
    */
   async function connectorPolicy(
     slug: string,
     principal: Principal,
-    remoteTool?: string,
+    tool?: PolicyTool,
   ): Promise<ConnectorPolicy> {
-    if (remoteTool !== undefined && typeof remoteTool !== "string") {
-      throw new OpenConnectError("bad_request", "remoteTool must be a string.");
+    if (
+      tool !== undefined &&
+      (typeof tool?.name !== "string" || !["undefined", "boolean"].includes(typeof tool.readOnly))
+    ) {
+      throw new OpenConnectError("bad_request", "The tool must be { name, readOnly? }.");
     }
     try {
       checkActor(principal);
       await engine.ensureDefinitions();
       const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
       if (loaded && loaded.problem === undefined && checks.mayUse(await checks.holders(principal), slug)) {
-        return policyFor(loaded.def, remoteTool);
+        return policyFor(loaded.def, tool);
       }
     } catch (error) {
       if (error instanceof OpenConnectError && error.code === "bad_request") throw error;

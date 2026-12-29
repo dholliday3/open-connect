@@ -55,20 +55,32 @@ Everything in open-connect's own options ([setup.md, step 5](../../docs/setup.md
 | `publicUrl` | eve's callback origin | the agent's public URL; the connect routes live under it |
 | `allowedReturnOrigins` | | more origins a connect may return to, besides the agent's and eve's |
 | `groups` | | a resolver as in core, or an access list (group name → member ids) read with `groupsFromAccess` |
-| `eveConnections` | | eve name → `{ tool, description, url }` (MCP) or `{ tool, description, spec, baseUrl }` (OpenAPI), and optional `approval` |
+| `eveConnections` | | eve name → `{ tool, description, url }` (MCP) or `{ tool, description, spec, baseUrl }` (OpenAPI), and optional `approval` and `allowJoinedTurns` ([below](#connectors)) |
 | `principal` | `evePrincipal` | eve caller → open-connect principal, for every connection |
-| `connectors` | `false` | `true`, or `{ includePersonal, filter }`: offer the self-serve connectors each caller may use |
+| `connectors` | `false` | `true`, or an object with [the options below](#connectors): offer the self-serve connectors each caller may use |
 | `onReady` | | called with the built open-connect, for your own tools or admin pages |
 | `onError` | prints to stderr | open-connect's errors, which never carry a secret |
 
-The mount checks only the shape of what it's given, because env vars are unset while `eve build` runs: a function where a function goes, an `eveConnections` entry that names one of `tools` and has a URL key.
+The mount checks only the shape of what it's given, because env vars are unset while `eve build` runs: a function where a function goes, an `eveConnections` entry that names one of `tools` and has a URL key, no `connectors` option it doesn't know.
+
+### `connectors`
+
+| Option | Default | |
+|---|---|---|
+| `includePersonal` | `false` | offer connectors a person made for themselves |
+| `filter` | | `(connector) => boolean`: keep only these |
+| `connectionName` | the slug | `(connector) => string`: the name eve gets |
+| `approval` | | `(connector, base) => policy`: [your own rule](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#your-own-approval-rule) for a connector's tools. If it throws, the call is denied |
+| `allowJoinedTurns` | `false` | `true`, or `(connector) => boolean`: go on using a shared connector in [a turn other people joined](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#turns-other-people-join), when each of them may use it |
+| `offerDisconnected` | `true` | offer a shared connector that isn't connected, so the agent can say what's wrong; `false` leaves it out |
+| `onUnavailable` | `onError` | called once a turn for each connector [something is wrong with](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#connectors-something-is-wrong-with) |
 
 ## How a token is asked for
 
 Each eve connection's `auth` is `openConnectAuth(connect, { connection, tool, principal? })`. The open-connect `tool` decides its shape:
 
 - **A tool on the caller's own token (`token: "user"`)** becomes an interactive, user-scoped eve connection. eve passes the person; open-connect checks their grant and returns their token. When they haven't connected, or must connect again, eve pauses the turn and privately sends them an open-connect link. When they finish, open-connect sends the browser back to eve, which resumes the turn.
-- **A tool on the shared token (`token: "bot"` or `"app"`)** becomes an app-scoped eve connection that uses the app's one credential. The grant check still applies to whoever called the agent. Only a turn with no caller, or one that runs as eve's own app identity (`appAuth`, what schedules run as), is checked as `app:app`. Any other caller that isn't a person (a Slack bot's message, a service with a JWT, local development) is refused with `principal_required` unless your `principal` mapping names it. A turn another person has joined is refused with `turn_steered`, like eve's own user-scoped connections. That check runs when a token is fetched: eve caches the resolved auth and token per context, and keeps the MCP client for the turn, so a person who joins after the first call may still be served the token already fetched for the rest of that turn. eve 1.9.0 has no hook to drop it on a steer (its `evict` hook runs only when a token is rejected).
+- **A tool on the shared token (`token: "bot"` or `"app"`)** becomes an app-scoped eve connection that uses the app's one credential. The grant check still applies to whoever called the agent. Only a turn with no caller, or one that runs as eve's own app identity (`appAuth`, what schedules run as), is checked as `app:app`. Any other caller that isn't a person (a Slack bot's message, a service with a JWT, local development) is refused with `principal_required` unless your `principal` mapping names it. A turn another person has joined is refused with `turn_steered`, like eve's own user-scoped connections, unless `allowJoinedTurns` is on and each of them holds the grant too. That check runs when a token is fetched: eve caches the resolved auth and token per context, and keeps the MCP client for the turn, so a person who joins after the first call may still be served the token already fetched for the rest of that turn. eve 1.9.0 has no hook to drop it on a steer (its `evict` hook runs only when a token is rejected).
 
 eve's caller becomes an open-connect principal through `principal`, which defaults to `evePrincipal`:
 
@@ -101,10 +113,10 @@ The Failed error's `reason` is the refusal code. Just after a sign-in, every ref
 
 For an agent that writes its own connection files, or a host that builds its own connector set:
 
-- `openConnectAuth(connect | () => connect, { connection, tool, principal? })`: eve's connection `auth`. Pass a getter so `eve build` needs no secrets; a getter that throws becomes a `config_error` or `unavailable` refusal on the token request.
-- `connectorConnections(connect | () => connect, ctx, { principal?, includePersonal?, filter?, connectionName?, mounted?, reserved? })`: for a `defineDynamic` in `eve/connections`.
-- `connectorConnection`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn`, `toolFilterFor`: the pieces. `mounted` reads eve's tool names under an extension mount's prefix (`<mount>__<connection>__<tool>`), and without it, as eve 1.26 names them.
-- `openConnectCredentials(connect | () => connect, { connection, tool, sendAs, perPerson, principal? })`: `{ auth?, headers? }` to spread into a connection whose server may not read a bearer token. `sendAsOf` from `@dholliday3/open-connect` gives `sendAs` for a catalog entry.
+- `openConnectAuth(connect | () => connect, { connection, tool, principal?, allowJoinedTurns? })`: eve's connection `auth`. Pass a getter so `eve build` needs no secrets; a getter that throws becomes a `config_error` or `unavailable` refusal on the token request.
+- `connectorConnections(connect | () => connect, ctx, options?)`: for a `defineDynamic` in `eve/connections`. The options are those of [`connectors`](#connectors), with `principal`, `mounted` and `reserved`.
+- `connectorConnection`, `approvalFor(connector, connectionName?, { mounted?, operations? })`, `allowedIn`, `toolFilterFor`: the pieces. `mounted` reads eve's tool names under an extension mount's prefix (`<mount>__<connection>__<tool>`), and without it, as eve 1.26 names them.
+- `openConnectCredentials(connect | () => connect, { connection, tool, sendAs, perPerson, principal?, allowJoinedTurns? })`: `{ auth?, headers? }` to spread into a connection whose server may not read a bearer token. `sendAsOf` from `@dholliday3/open-connect` gives `sendAs` for a catalog entry.
 - `evePrincipal`, `groupsFromAccess`, `eveCallbackOrigins()`, `evePublicUrl()`, `connectRoutePath()`, `EVE_CONNECTION_NAME`, and the types `EveCaller`, `EveLogin`, `PrincipalMapper`, `ConnectSource`.
 
 ## Limits
@@ -112,5 +124,7 @@ For an agent that writes its own connection files, or a host that builds its own
 - A person's own key that goes in `Authorization` with a scheme other than Bearer can't use eve's sign-in: eve refuses that header beside `auth`. Before they connect, the tool call fails and says where to.
 - A provider whose key goes in the query string isn't supported ([self-serve.md](../../docs/self-serve.md#the-model) says why).
 - The adapter takes the library (`openConnect`). The HTTP client for the open-connect service is not supported yet.
+- Approval mode `writes` and `newTools: "ask"` go by the MCP server's own `readOnlyHint`. For an OpenAPI connector they go by the spec, which must be JSON; with one open-connect can't read, every call asks.
+- With `allowJoinedTurns`, someone who joins after eve fetched the token isn't checked until the next turn, and the audit event names only the caller.
 - One eve connection maps to one open-connect tool. For read and write with different grants, add two `eveConnections` entries.
-- Nothing here has run against a real provider that needs a credential, with a real model, or in a deployed agent yet. CI builds [examples/eve-minimal](../../examples/eve-minimal) with no env vars and checks its built server's routes and token refusals, and builds [testing/eve-agent](../../testing/eve-agent), whose scripted model calls tools on fake MCP servers in real turns.
+- Nothing here has run against a real provider that needs a credential, with a real model, or in a deployed agent yet. CI builds [examples/eve-minimal](../../examples/eve-minimal) with no env vars and checks its built server's routes and token refusals, and builds [testing/eve-agent](../../testing/eve-agent), whose scripted model calls tools on fake MCP servers in real turns, renamed tools and turns other people join included.

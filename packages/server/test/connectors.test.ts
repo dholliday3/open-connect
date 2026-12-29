@@ -300,12 +300,12 @@ describe("connectors through the service and the client", () => {
     expect(unnamed.status).toBe(403);
     expect(await unnamed.text()).not.toMatch(/mcp_at/);
     expect(await web.listTools(alice)).toEqual(["notes"]);
-    expect(await web.connectors.policy("notes", alice, "search")).toEqual({
+    expect(await web.connectors.policy("notes", alice, { name: "search" })).toEqual({
       approval: "once",
       dmOnly: true,
       allowed: true,
     });
-    expect(await web.connectors.policy("notes", alice, "delete")).toMatchObject({ allowed: false });
+    expect(await web.connectors.policy("notes", alice, { name: "delete" })).toMatchObject({ allowed: false });
     // carol isn't in support: no policy for her, the same answer as for a connector that doesn't exist.
     const carol: Principal = { type: "user", id: "carol" };
     const unusable = await refusal(web.connectors.policy("notes", carol));

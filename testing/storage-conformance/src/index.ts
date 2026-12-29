@@ -62,6 +62,8 @@ function connector(slug: string, overrides: Partial<ConnectorRow> = {}): Connect
     scopes: ["read", "write"],
     toolFilter: { allow: ["search"], block: ["delete"] },
     approval: { default: "always", perTool: { search: "never" } },
+    reviewedTools: ["search", "delete"],
+    newTools: "block",
     dmOnly: true,
     allowedGroups: ["support"],
     ownerScope: "org",

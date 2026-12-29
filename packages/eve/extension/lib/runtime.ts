@@ -2,17 +2,23 @@ import {
   APP_PRINCIPAL,
   type ApprovalMode,
   type AvailableConnector,
+  approvalModeOf,
   FLOW_TTL_MS,
   type GroupResolver,
   isRefusal,
   OPENAPI_TOOL_NAME_MAX,
   type OpenConnect,
   OpenConnectError,
+  openApiOperationToolName,
   openApiToolName,
   type Principal,
   parsePrincipal,
   principalKey,
+  type RemoteToolInfo,
   type SendAs,
+  type SettledApproval,
+  settleApproval,
+  strictestApproval,
   type ToolFilter,
 } from "@dholliday3/open-connect";
 import {
@@ -33,7 +39,15 @@ import {
   type TokenResult,
   type ToolFilterDefinition,
 } from "eve/connections";
-import { type ApprovalContext, type ApprovalPolicy, always, never, once } from "eve/tools/approval";
+import {
+  type Approval,
+  type ApprovalContext,
+  type ApprovalPolicy,
+  type ApprovalStatus,
+  always,
+  never,
+  once,
+} from "eve/tools/approval";
 
 /**
  * A caller eve authenticated that isn't a person: a Slack bot (`slack:<team>:bot:<id>`), a service
@@ -73,6 +87,11 @@ export interface OpenConnectAuthOptions {
   tool: string;
   /** Defaults to {@link evePrincipal}. */
   principal?: PrincipalMapper;
+  /**
+   * A tool on the shared token: go on using it in a turn other people joined, when each of them may use it
+   * too. Off by default, so such a turn is refused with `turn_steered`. A person's own token always is.
+   */
+  allowJoinedTurns?: boolean;
 }
 
 /**
@@ -90,9 +109,13 @@ function isEveApp(auth: SessionAuthContext): boolean {
   return auth.authenticator === "app" && auth.principalId === "eve:app" && auth.principalType === "runtime";
 }
 
-/** Who called the agent this turn. Only a turn with no caller, or eve's own app identity, is eve's app. */
+/** Who called the agent this turn. */
 function caller(ctx: { session: { auth: SessionContext["session"]["auth"] } }): EveCaller {
-  const current = ctx.session.auth.current;
+  return callerOf(ctx.session.auth.current);
+}
+
+/** Only a turn with no caller, or eve's own app identity, is eve's app. */
+function callerOf(current: SessionAuthContext | null): EveCaller {
   if (!current || isEveApp(current)) return { type: "app" };
   const issuer = current.issuer ?? current.authenticator;
   if (current.principalType === "user") {
@@ -203,6 +226,7 @@ function toolBridge(connect: OpenConnect, options: OpenConnectAuthOptions): Brid
     displayName: connect.engine.providerFor(connection).display_name,
     map: options.principal ?? evePrincipal,
     toolFilterEnforced: false,
+    allowJoinedTurns: options.allowJoinedTurns === true,
   });
 }
 
@@ -291,6 +315,7 @@ interface AuthSpec {
   map: PrincipalMapper;
   /** Only where eve was given the connector's tool filter: see TokenRequest.toolFilterEnforced. */
   toolFilterEnforced: boolean;
+  allowJoinedTurns: boolean;
 }
 
 /** One open-connect tool as eve sees it: its connection auth, and its credential as request headers. */
@@ -352,16 +377,26 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     return failed(error.code, error.message, mode !== "complete" && RETRYABLE.has(error.code));
   }
 
-  async function issue(principal: Principal, mode: Mode, rejectedToken?: string) {
+  interface Ask {
+    principal: Principal;
+    mode: Mode;
+    /** The others who joined the turn. */
+    joined?: Principal[];
+    rejectedToken?: string | undefined;
+  }
+
+  async function issue({ principal, mode, joined = [], rejectedToken }: Ask) {
     try {
       return await connect.token({
         connection,
         principal,
         tool: toolName,
         ...(spec.toolFilterEnforced ? { toolFilterEnforced: true } : {}),
+        ...(joined.length > 0 ? { alsoFor: joined } : {}),
         ...(rejectedToken !== undefined ? { rejectedToken } : {}),
       });
     } catch (error) {
+      if (joined.length > 0 && isRefusal(error) && error.code === "not_granted") throw steeredRefusal();
       throw eveError(error, mode);
     }
   }
@@ -381,9 +416,9 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     if (entries.size > MAX_REMEMBERED) entries.delete(entries.keys().next().value!);
   }
 
-  async function token(principal: Principal, mode: Mode, rejectedToken?: string): Promise<TokenResult> {
-    const result = await issue(principal, mode, rejectedToken);
-    remember(given, principalKey(principal), result.token);
+  async function token(ask: Ask): Promise<TokenResult> {
+    const result = await issue(ask);
+    remember(given, principalKey(ask.principal), result.token);
     return result.expiresAt === undefined
       ? { token: result.token }
       : { token: result.token, expiresAt: result.expiresAt };
@@ -402,8 +437,8 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     if (principal && last !== undefined) remember(rejected, principalKey(principal), { token: last });
   }
 
-  async function retoken(principal: Principal, mode: Mode): Promise<TokenResult> {
-    const key = principalKey(principal);
+  async function retoken(ask: Ask): Promise<TokenResult> {
+    const key = principalKey(ask.principal);
     let named = rejected.get(key);
     if (named?.failed) {
       // Not asked again on every call meanwhile. After that the token gets another chance: the 401 may have passed.
@@ -412,7 +447,7 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
       named = undefined;
     }
     try {
-      const result = await token(principal, mode, named?.token);
+      const result = await token({ ...ask, rejectedToken: named?.token });
       // Named until then, so calls that ask meanwhile get the new one too. A later evict may have named another.
       if (rejected.get(key) === named) rejected.delete(key);
       return result;
@@ -426,35 +461,43 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     }
   }
 
-  /** eve added steering in 1.4.0; before that no one else can steer a turn. */
-  function steered(ctx: SessionContext): boolean {
-    return !!(ctx.session.auth as { steeredBy?: readonly unknown[] }).steeredBy?.length;
-  }
   const steeredRefusal = () =>
     failed(
       "turn_steered",
       `Another person joined this turn, so ${displayName} can't be used until the caller sends a message.`,
     );
 
+  /** The others who joined the turn, or a refusal when it can't go on for them. eve has steering from 1.4.0. */
+  async function joinedBy(ctx: SessionContext): Promise<Principal[]> {
+    const { steeredBy = [] } = ctx.session.auth as { steeredBy?: readonly SessionAuthContext[] };
+    if (steeredBy.length === 0) return [];
+    if (!spec.shared || !spec.allowJoinedTurns) throw steeredRefusal();
+    try {
+      return await Promise.all(steeredBy.map((auth) => principalFor(callerOf(auth), false)));
+    } catch (error) {
+      const unknown = isConnectionAuthorizationFailedError(error) && error.reason === "principal_required";
+      throw unknown ? steeredRefusal() : error;
+    }
+  }
+
   async function headers(ctx: SessionContext, sendAs: Exclude<SendAs, "bearer">) {
     const person = !spec.shared && sendAs !== "none";
     // Whoever's credential it is: eve's own check covers only what goes through its auth.
-    if (steered(ctx)) throw steeredRefusal();
+    const joined = await joinedBy(ctx);
     const mode = !person ? "app" : sendAs === "headers" ? "user" : "direct";
-    return (await issue(await principalFor(caller(ctx), person), mode)).headers;
+    return (await issue({ principal: await principalFor(caller(ctx), person), mode, joined })).headers;
   }
 
   if (spec.shared) {
     const auth: ConnectionAuthResolver = (ctx) => {
-      if (steered(ctx)) {
-        const refusal = steeredRefusal();
-        return { principalType: "app", displayName, getToken: () => Promise.reject(refusal) };
-      }
       const who = caller(ctx);
       return {
         principalType: "app",
         displayName,
-        getToken: async () => retoken(await principalFor(who, false), "app"),
+        getToken: async () => {
+          const joined = await joinedBy(ctx);
+          return retoken({ principal: await principalFor(who, false), mode: "app", joined });
+        },
         evict: () => evict(who, false),
       };
     };
@@ -465,7 +508,7 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     principalType: "user",
     displayName,
     getToken: async ({ principal }) =>
-      retoken(await principalFor(withLogin(principal, current), true), "user"),
+      retoken({ principal: await principalFor(withLogin(principal, current), true), mode: "user" }),
     evict: ({ principal }) => evict(withLogin(principal, current), true),
     async startAuthorization({ principal, callbackUrl }) {
       const who = await principalFor(withLogin(principal, current), true);
@@ -503,7 +546,7 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
       }
       const who = await principalFor(withLogin(principal, current), true);
       rejected.delete(principalKey(who));
-      return token(who, "complete");
+      return token({ principal: who, mode: "complete" });
     },
   });
   // Only a mapping of the host's own can read the login, which eve gives a resolver.
@@ -559,28 +602,15 @@ function ownNames(toolName: string, mounted: boolean): string[] {
 }
 
 /** eve's own policy for one open-connect approval mode. */
-function policyOf(mode: ApprovalMode): ApprovalPolicy {
+function policyOf(mode: SettledApproval): ApprovalPolicy {
   switch (mode) {
     case "never":
       return never();
     case "once":
       return once();
-    default:
-      // "always", and anything a newer core might add: ask every time.
+    case "always":
       return always();
   }
-}
-
-const STRICTNESS: Record<ApprovalMode, number> = { never: 0, once: 1, always: 2 };
-
-/** The stricter of the modes; a mode this version doesn't know counts as `always`. */
-function strictest(...modes: ApprovalMode[]): ApprovalMode {
-  let out: ApprovalMode = "never";
-  for (const mode of modes) {
-    const rank = Object.hasOwn(STRICTNESS, mode) ? STRICTNESS[mode] : STRICTNESS.always;
-    if (rank > STRICTNESS[out]) out = rank === STRICTNESS.always ? "always" : mode;
-  }
-  return out;
 }
 
 /** eve's `_2`, `_3`… on an OpenAPI tool name an earlier operation took. */
@@ -602,10 +632,8 @@ function approvalModes(
   approval: AvailableConnector["approval"],
   protocol: AvailableConnector["protocol"] | undefined,
 ): (remote: string) => ApprovalMode {
+  if (protocol === "mcp") return (remote) => approvalModeOf(approval, remote);
   const perTool = approval.perTool ?? {};
-  if (protocol === "mcp") {
-    return (remote) => (Object.hasOwn(perTool, remote) ? perTool[remote]! : approval.default);
-  }
   const byName = new Map<string, ApprovalMode>();
   // Modes whose operation eve names by method and path: any name could be theirs.
   const unnamed: ApprovalMode[] = [];
@@ -615,13 +643,13 @@ function approvalModes(
       unnamed.push(mode);
       continue;
     }
-    const own = name === operationId ? mode : strictest(mode, approval.default);
+    const own = name === operationId ? mode : strictestApproval(mode, approval.default);
     const before = byName.get(name);
-    byName.set(name, before === undefined ? own : strictest(before, own));
+    byName.set(name, before === undefined ? own : strictestApproval(before, own));
   }
   return (remote) => {
     const exact = byName.get(remote);
-    if (exact !== undefined) return strictest(exact, ...unnamed);
+    if (exact !== undefined) return strictestApproval(exact, ...unnamed);
     const candidates = [approval.default, ...unnamed];
     const suffix = DUPLICATE_SUFFIX.exec(remote)?.[0];
     if (suffix !== undefined) {
@@ -630,8 +658,50 @@ function approvalModes(
         if (name.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === stem) candidates.push(mode);
       }
     }
-    return strictest(...candidates);
+    return strictestApproval(...candidates);
   };
+}
+
+/**
+ * How long the operations read from a spec answer approvals. Our choice: long enough for a turn's calls, and
+ * short enough that a changed spec counts soon.
+ */
+const OPERATIONS_TTL_MS = 60_000;
+
+interface ReadOperations {
+  id: string;
+  until: number;
+  operations: Promise<RemoteToolInfo[] | undefined>;
+}
+const readOperations = new WeakMap<OpenConnect, Map<string, ReadOperations>>();
+
+/** An OpenAPI connector's operations, or undefined when its spec can't be read (it's YAML, say). */
+function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector) {
+  const known = readOperations.get(connect) ?? new Map<string, ReadOperations>();
+  readOperations.set(connect, known);
+  const now = connect.engine.now();
+  const last = known.get(slug);
+  if (last && last.id === id && now < last.until) return last.operations;
+  const operations = connect.engine.remoteOperations(slug).then(
+    ({ tools }) => tools,
+    (error: unknown) => {
+      reportTo(connect, error);
+      return undefined;
+    },
+  );
+  known.set(slug, { id, until: now + OPERATIONS_TTL_MS, operations });
+  return operations;
+}
+
+/** The operations eve may have given this name: its own, or the same with a `_N` eve added. */
+function operationsNamed(operations: RemoteToolInfo[], name: string): RemoteToolInfo[] {
+  const suffix = DUPLICATE_SUFFIX.exec(name)?.[0];
+  return operations.filter((operation) => {
+    const own = openApiOperationToolName(operation);
+    if (own === name) return true;
+    if (suffix === undefined) return false;
+    return own.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === name.slice(0, -suffix.length);
+  });
 }
 
 /**
@@ -643,22 +713,26 @@ function approvalModes(
  * connection's) asks every time. `mounted`: the connection comes from an extension's dynamic
  * connections, so eve up to 1.25 puts the mount's name in front (`<mount>__<connectionName>__<tool>`).
  * A name that can be read with and without a mount gets the stricter mode.
+ *
+ * In mode `writes` an MCP tool runs without asking when the server marks it `readOnlyHint: true`. eve says
+ * nothing of an OpenAPI operation's method, so `operations` gives the spec's: a GET or HEAD runs without
+ * asking. Without them, or for a name they don't hold, it asks.
  */
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & {
     protocol?: AvailableConnector["protocol"];
   },
   connectionName: string = connector.slug,
-  options: { mounted?: boolean } = {},
+  options: {
+    mounted?: boolean;
+    operations?: () => Promise<RemoteToolInfo[] | undefined>;
+  } = {},
 ): ApprovalPolicy {
   const prefix = `${connectionName}${TOOL_SEPARATOR}`;
-  const modeOf = approvalModes(connector.approval, connector.protocol);
-  const policies = new Map<ApprovalMode, ApprovalPolicy>();
-  const strict = always();
-  return (ctx: ApprovalContext) => {
-    const own = ownNames(ctx.toolName, options.mounted === true).filter((name) => name.startsWith(prefix));
-    if (own.length === 0) return strict(ctx);
-    const mode = strictest(...own.map((name) => modeOf(name.slice(prefix.length))));
+  const { approval, protocol } = connector;
+  const modeOf = approvalModes(approval, protocol);
+  const policies = new Map<SettledApproval, ApprovalPolicy>();
+  const run = (mode: SettledApproval, ctx: ApprovalContext) => {
     let policy = policies.get(mode);
     if (!policy) {
       policy = policyOf(mode);
@@ -666,6 +740,72 @@ export function approvalFor(
     }
     return policy(ctx);
   };
+  /** For an OpenAPI tool by its operations, which say what the name alone can't. */
+  const byOperation = async (names: string[], operations: () => Promise<RemoteToolInfo[] | undefined>) => {
+    const all = (await operations()) ?? [];
+    const settled = names.flatMap((name) => {
+      const found = operationsNamed(all, name);
+      if (found.length === 0) return [settleApproval(modeOf(name), false)];
+      return found.map((operation) =>
+        settleApproval(approvalModeOf(approval, operation.name), operation.readOnly === true),
+      );
+    });
+    return settleApproval(strictestApproval(...settled), false);
+  };
+  const { operations } = options;
+  const asksWrites = [approval.default, ...Object.values(approval.perTool ?? {})].includes("writes");
+  return (ctx: ApprovalContext) => {
+    const names = ownNames(ctx.toolName, options.mounted === true)
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => name.slice(prefix.length));
+    if (names.length === 0) return run("always", ctx);
+    if (protocol === "openapi" && asksWrites && operations) {
+      return byOperation(names, operations).then((mode) => run(mode, ctx));
+    }
+    const readOnly = protocol === "mcp" && ctx.toolAnnotations?.readOnlyHint === true;
+    return run(settleApproval(strictestApproval(...names.map(modeOf)), readOnly), ctx);
+  };
+}
+
+/**
+ * The host's own rule for a connector's tools, on top of the connector's settings. `base` is the policy
+ * open-connect would have used: return it, or an eve policy that calls it (`(ctx) => base(ctx)`) and may
+ * answer something else first, such as `{ type: "denied", reason }`. What the rule answers is final, so it
+ * can also skip an approval; `undefined`, from the rule or its policy, means `base`.
+ */
+export type ConnectorApproval = (connector: AvailableConnector, base: ApprovalPolicy) => Approval | undefined;
+
+/** The host's rule around `base`, refusing the call whenever the rule throws. */
+function withHostRule(
+  connector: AvailableConnector,
+  base: ApprovalPolicy,
+  rule: ConnectorApproval,
+  onError: (error: unknown) => void,
+): Approval {
+  const denied = (error: unknown): ApprovalStatus => {
+    onError(error);
+    return {
+      type: "denied",
+      reason: `This agent's own rule for ${connector.name} failed, so the call wasn't made.`,
+    };
+  };
+  const guard =
+    (policy: ApprovalPolicy): ApprovalPolicy =>
+    async (ctx) => {
+      try {
+        const status = await policy(ctx);
+        return status === undefined ? await base(ctx) : status;
+      } catch (error) {
+        return denied(error);
+      }
+    };
+  try {
+    const own = rule(connector, base);
+    if (own === undefined) return base;
+    return typeof own === "function" ? guard(own) : { ...own, request: guard(own.request) };
+  } catch (error) {
+    return () => denied(error);
+  }
 }
 
 /**
@@ -704,6 +844,10 @@ export interface ConnectorConnectionOptions {
   description?: string;
   /** Offered from an eve extension, so eve prefixes the name with the mount's. See {@link approvalFor}. */
   mounted?: boolean;
+  /** The host's own rule for this connector's tools. */
+  approval?: ConnectorApproval;
+  /** As in {@link OpenConnectAuthOptions}, for a shared (`app`) connector. */
+  allowJoinedTurns?: boolean;
 }
 
 /**
@@ -733,6 +877,11 @@ export function connectorConnection(
     displayName: connector.name,
     map: options.principal ?? evePrincipal,
     toolFilterEnforced: true,
+    allowJoinedTurns: options.allowJoinedTurns === true,
+  });
+  const base = approvalFor(connector, connectionName, {
+    mounted: options.mounted === true,
+    operations: () => operationsOf(connect, connector),
   });
   // For an OpenAPI connector eve moves the bearer token to where the spec's security scheme wants it.
   const told = connector.sendAs ?? "bearer";
@@ -744,7 +893,9 @@ export function connectorConnection(
   const common = {
     description: options.description ?? connector.description ?? connector.name,
     instanceKey: `open-connect:${connector.slug}:${connector.id}`,
-    approval: approvalFor(connector, connectionName, { mounted: options.mounted === true }),
+    approval: options.approval
+      ? withHostRule(connector, base, options.approval, (error) => reportTo(connect, error))
+      : base,
     ...credentials,
   };
   if (connector.protocol === "mcp") {
@@ -777,14 +928,47 @@ export interface ConnectorConnectionsOptions {
    * The eve connection name for each connector. Defaults to the slug. eve lets a dynamic
    * connection replace a static one with the same name, so a host with static connections should
    * give connectors their own space, for example `(c) => \`oc-${c.slug}\``. A name eve can't take
-   * (see {@link EVE_CONNECTION_NAME}) or one already used this turn is left out and reported to
-   * `onError`.
+   * (see {@link EVE_CONNECTION_NAME}) or one already used this turn is left out and reported.
    */
   connectionName?: (connector: AvailableConnector) => string;
   /** Offered from an eve extension, so eve prefixes each name with the mount's. See {@link approvalFor}. */
   mounted?: boolean;
   /** Names already taken by other connections in the same set: a connector with one is left out. */
   reserved?: readonly string[];
+  /** Your own rule for connectors' tools, such as one that reads the call's input or its caller. */
+  approval?: ConnectorApproval;
+  /**
+   * Go on using a shared (`app`) connector in a turn other people joined, when each of them may use it
+   * too. `true` for every one, or a function to choose. Off by default: such a turn is refused.
+   */
+  allowJoinedTurns?: boolean | ((connector: AvailableConnector) => boolean);
+  /**
+   * Offer a shared (`app`) connector whose credential isn't connected, or must be connected again, so that
+   * the agent can say what's wrong with it. Default true; false leaves it out.
+   */
+  offerDisconnected?: boolean;
+  /**
+   * Called for each connector that something is wrong with, at most once a turn. Not for a connector left
+   * out on purpose (`dmOnly`, a grant, `filter`, a personal one). Default: open-connect's `onError`.
+   */
+  onUnavailable?: (problem: UnavailableConnector) => void | Promise<void>;
+}
+
+/** A connector the agent can't use because something is wrong. */
+export interface UnavailableConnector {
+  /** Left out when no connector could be offered at all. */
+  connector?: { slug: string; name: string };
+  /**
+   * `unavailable`: the database, or the caller's principal, couldn't be read. `config_error`: the mount or
+   * the connector is set up wrong. The others: a shared connector an admin must connect, or connect again.
+   */
+  reason: "unavailable" | "config_error" | "not_connected" | "reconsent_required";
+  /** What's wrong and what to do. Never a secret. */
+  message: string;
+  /** What was thrown, if anything. */
+  error?: Error;
+  /** The agent has the connector anyway, and a call to it fails with this problem (`offerDisconnected`). */
+  offered: boolean;
 }
 
 /** eve's rule for a connection name: lowercase letters, digits and dashes, starting with a letter, up to 64. */
@@ -793,8 +977,8 @@ export const EVE_CONNECTION_NAME = /^[a-z][a-z0-9-]{0,63}$/;
 /**
  * For a host's `defineDynamic` (from `eve/connections`): the connectors the current caller may use,
  * as eve dynamic connections keyed by slug (or `connectionName`). Leaves out a `dmOnly` connector outside a direct
- * conversation, a shared (`app`) connector whose credential isn't connected, and personal
- * connectors unless `includePersonal`. The list is read once per turn through `ctx.memo`.
+ * conversation, and personal connectors unless `includePersonal`. What is left out, or can't work, because
+ * something is wrong goes to `onUnavailable`. The list is read once per turn through `ctx.memo`.
  *
  * ```ts
  * export default defineDynamic((ctx) => connectorConnections(connect, ctx));
@@ -805,11 +989,41 @@ export async function connectorConnections(
   ctx: Pick<DynamicContext, "session" | "conversation" | "turn" | "memo">,
   options: ConnectorConnectionsOptions = {},
 ): Promise<DynamicConnectionSet | null> {
-  let connect: OpenConnect;
+  let connect: OpenConnect | undefined;
+  const turn = ctx.turn?.id ?? null;
+  /** eve asks for the connections before every model call, so each problem is told once a turn. */
+  const tell = async (
+    problem: Omit<UnavailableConnector, "error" | "offered"> & { offered?: boolean },
+    thrown?: unknown,
+  ) => {
+    const { connector, reason, message } = problem;
+    const told: UnavailableConnector = {
+      offered: false,
+      ...problem,
+      ...(thrown instanceof Error ? { error: thrown } : {}),
+    };
+    const hear =
+      options.onUnavailable ??
+      ((p) => {
+        if (connect) reportTo(connect, p.error ?? new Error(p.message));
+      });
+    const key = ["open-connect:unavailable", connector?.slug ?? null, reason, message, turn];
+    await ctx
+      .memo(key, () => {
+        // Not waited for: a slow alert mustn't hold up the turn.
+        Promise.resolve()
+          .then(() => hear(told))
+          .catch((error: unknown) => connect && reportTo(connect, error));
+        return true;
+      })
+      .catch(() => undefined);
+  };
+
   try {
     connect = await resolve(source);
-  } catch {
-    // open-connect couldn't be built: no connectors this turn. The routes and tokens say why.
+  } catch (error) {
+    const { reason, message } = unavailableError("connectors", error);
+    await tell({ reason: reason === "config_error" ? reason : "unavailable", message }, error);
     return null;
   }
   const map = options.principal ?? evePrincipal;
@@ -817,7 +1031,10 @@ export async function connectorConnections(
   try {
     principal = await map(caller(ctx));
   } catch (error) {
-    reportTo(connect, error);
+    await tell(
+      { reason: "unavailable", message: "The mapping from eve's caller to a principal failed." },
+      error,
+    );
     return null;
   }
   if (
@@ -828,29 +1045,48 @@ export async function connectorConnections(
     return null;
   }
   const who = principal;
+  const ready = connect;
   let connectors: AvailableConnector[];
   try {
-    connectors = await ctx.memo(["open-connect:connectors", principalKey(who), ctx.turn?.id ?? null], () =>
-      connect.listAvailableConnectors(who),
+    connectors = await ctx.memo(["open-connect:connectors", principalKey(who), turn], () =>
+      ready.listAvailableConnectors(who),
     );
   } catch (error) {
     // Fail closed: no connectors this turn, rather than a turn that fails.
-    reportTo(connect, error);
+    await tell({ reason: "unavailable", message: "The connectors couldn't be read." }, error);
     return null;
+  }
+  for (const { def, problem } of ready.engine.connectors().values()) {
+    if (problem === undefined || def.ownerScope === "user") continue;
+    await tell({ connector: { slug: def.slug, name: def.name }, reason: "config_error", message: problem });
   }
   const space = ctx.conversation?.space?.type;
   const set: Record<string, DynamicConnectionDefinition> = {};
   for (const connector of connectors) {
+    const { slug, status } = connector;
+    const about = { slug, name: connector.name };
     if (connector.ownerScope === "user" && options.includePersonal !== true) continue;
     if (!allowedIn(connector, space)) continue;
-    if (connector.authMode === "app" && connector.status !== "connected") continue;
-    if (options.filter && !options.filter(connector)) continue;
     let name: string;
+    let allowJoinedTurns: boolean;
     try {
-      name = options.connectionName ? options.connectionName(connector) : connector.slug;
+      if (options.filter && !options.filter(connector)) continue;
+      name = options.connectionName ? options.connectionName(connector) : slug;
+      const joined = options.allowJoinedTurns;
+      allowJoinedTurns = typeof joined === "function" ? joined(connector) === true : joined === true;
     } catch (error) {
-      reportTo(connect, error);
+      const message = `open-connect: connector "${slug}" left out: one of the mount's own functions failed on it`;
+      await tell({ connector: about, reason: "config_error", message }, error);
       continue;
+    }
+    if (connector.authMode === "app" && status !== "connected") {
+      const offered = options.offerDisconnected !== false;
+      const message =
+        status === "not_connected"
+          ? `open-connect: nobody has connected the shared credential of connector "${slug}". An admin must connect it.`
+          : `open-connect: the shared credential of connector "${slug}" no longer works. An admin must connect it again.`;
+      await tell({ connector: about, reason: status, message, offered });
+      if (!offered) continue;
     }
     if (
       typeof name !== "string" ||
@@ -858,20 +1094,22 @@ export async function connectorConnections(
       Object.hasOwn(set, name) ||
       options.reserved?.includes(name)
     ) {
-      reportTo(
-        connect,
-        new Error(
-          `open-connect: connector "${connector.slug}" left out: its eve connection name is not one eve accepts or is already used`,
-        ),
-      );
+      const message = `open-connect: connector "${slug}" left out: its eve connection name is not one eve accepts or is already used`;
+      await tell({ connector: about, reason: "config_error", message });
       continue;
     }
-    const definition = connectorConnection(connect, connector, {
+    const definition = connectorConnection(ready, connector, {
       principal: map,
       connectionName: name,
       mounted: options.mounted === true,
+      allowJoinedTurns,
+      ...(options.approval ? { approval: options.approval } : {}),
     });
     if (definition) set[name] = definition;
+    else {
+      const message = `open-connect: connector "${slug}" left out: its provider gives no ${connector.protocol === "mcp" ? "server URL" : "API base URL"}`;
+      await tell({ connector: about, reason: "config_error", message });
+    }
   }
   return set;
 }

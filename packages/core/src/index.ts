@@ -13,6 +13,7 @@ export {
   type ApprovalMode,
   type ApprovalPolicy,
   type AvailableConnector,
+  approvalModeOf,
   CONNECTOR_LIMITS,
   CONNECTOR_SLUG,
   type ConnectorAuthMode,
@@ -29,9 +30,15 @@ export {
   largestConnectorInput,
   type McpAuth,
   type McpKeyHeader,
+  type NewToolsMode,
   OPENAPI_TOOL_NAME_MAX,
+  openApiOperationToolName,
   openApiToolName,
+  type PolicyTool,
   type SendAs,
+  type SettledApproval,
+  settleApproval,
+  strictestApproval,
   type ToolFilter,
 } from "./connectors.js";
 export {

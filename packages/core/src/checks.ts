@@ -1,5 +1,5 @@
 import { CREDENTIAL_MODES } from "./catalog.js";
-import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed } from "./connectors.js";
+import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed, toolRules } from "./connectors.js";
 import type { AccessResult, ConnectSessionInput, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
@@ -173,7 +173,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const loaded = engine.connectors().get(request.connection);
     if (!loaded) return;
     if (request.remoteTool === undefined && request.toolFilterEnforced === true) return;
-    if (!remoteToolAllowed(loaded.def.toolFilter, request.remoteTool)) {
+    if (!remoteToolAllowed(toolRules(loaded.def).toolFilter, request.remoteTool)) {
       throw new Refusal(
         "not_granted",
         request.remoteTool === undefined
@@ -224,6 +224,21 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         "not_granted",
         `This ${request.principal.type} doesn't hold "${tool.capability}", which "${request.tool}" needs. Ask an admin to grant it.`,
       );
+    }
+    const others = request.alsoFor ?? [];
+    if (others.length > 0 && tool.token === "user") {
+      throw new Refusal(
+        "not_granted",
+        `"${request.tool}" uses one person's own credential, never several people's.`,
+      );
+    }
+    for (const other of others) {
+      if (!validPrincipal(other) || !granted(tool, await holders(other))) {
+        throw new Refusal(
+          "not_granted",
+          `Someone else this request is for doesn't hold "${tool.capability}", which "${request.tool}" needs.`,
+        );
+      }
     }
     return tool;
   }
