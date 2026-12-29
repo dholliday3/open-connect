@@ -27,6 +27,7 @@ import type { ConnectorInput } from "../src/connectors.js";
 import { OpenConnectError, Refusal } from "../src/errors.js";
 import { rotateKeys } from "../src/rotate.js";
 import { fillRecord } from "../src/template.js";
+import { toolSourcesFor } from "../src/tool-sources.js";
 import { APP_PRINCIPAL } from "../src/types.js";
 import { root, SECRET, type Setup, setup } from "./connector-helpers.js";
 import { alice, key } from "./helpers.js";
@@ -547,6 +548,105 @@ describe("connectionConfig on a connector: at use", () => {
     expect(refused.message).not.toContain("acme");
     expect(fake.calls.authorization_code).toBe(0);
     expect(await s.storage.listCredentials({})).toEqual([]);
+  });
+});
+
+describe("catalog MCP entries that sign in with the provider's own OAuth", () => {
+  const MCP_URL = "https://calendarmcp.googleapis.com/mcp/v1";
+  const calendar = (extra: Partial<ConnectorInput> = {}): ConnectorInput => ({
+    slug: "svc",
+    name: "Calendar",
+    protocol: "mcp",
+    provider: "google-calendar-mcp",
+    authMode: "user",
+    clientId: CLIENT_ID,
+    clientSecret: CLIENT_SECRET,
+    scopes: [CALENDAR],
+    allowedGroups: ["support"],
+    ...extra,
+  });
+
+  it("signs in at Google and sends the token to the entry's own MCP server", async () => {
+    const fake = await provider({ google: true });
+    const google = router({ "https://oauth2.googleapis.com/token": `${fake.url}/token` });
+    const sent: (string | null)[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      if (String(input) !== MCP_URL) return google(input, init);
+      const request = new Request(MCP_URL, init);
+      sent.push(request.headers.get("authorization"));
+      const message = (await request.json()) as { id?: number; method: string };
+      if (message.id === undefined) return new Response(null, { status: 202 });
+      const result =
+        message.method === "tools/list"
+          ? { tools: [{ name: "list_events", inputSchema: { type: "object" } }] }
+          : {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              serverInfo: { name: "calendar", version: "1" },
+            };
+      return Response.json({ jsonrpc: "2.0", id: message.id, result });
+    };
+    const s = setup({ fetch: fetchFn });
+    await s.connect.admin.saveConnector(calendar(), root);
+    const link = await s.connect.connectUrl({ connection: "svc", principal: alice });
+    const begun = await s.connect.engine.beginConnect(new URL(link).searchParams.get("session")!);
+    if (begun.kind !== "redirect") throw new Error("expected a redirect");
+    const authorize = new URL(begun.url);
+    expect(authorize.origin + authorize.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
+    // Without it Google sends no refresh token, and the person would sign in again every hour.
+    expect(authorize.searchParams.get("access_type")).toBe("offline");
+    const callback = new URL(await fake.approve(`${fake.url}/authorize${authorize.search}`));
+    await s.connect.engine.finishConnect(callback.searchParams, begun.browserNonce);
+
+    const [listed] = await s.connect.listAvailableConnectors(alice);
+    expect(listed).toMatchObject({ url: MCP_URL, sendAs: "bearer", status: "connected" });
+    const { tools } = await s.connect.listRemoteTools("svc", alice);
+    expect(tools.map((tool) => tool.name)).toEqual(["list_events"]);
+    const { token } = await s.connect.token({ connection: "svc", principal: alice, tool: "svc" });
+    expect(fake.accessTokens.has(token)).toBe(true);
+    expect(new Set(sent)).toEqual(new Set([`Bearer ${token}`]));
+  });
+
+  it.each([
+    // The provider's token must never go to a server the admin names.
+    ["a url of the admin's", { url: "https://mcp.example.com/mcp" }, /Leave url out/],
+    [
+      "an authorizationServer",
+      { authorizationServer: "https://accounts.google.com" },
+      /leave authorizationServer out/,
+    ],
+    ["no scopes, which would connect and reach no tool", { scopes: undefined }, /needs scopes/],
+    ["no client", { clientId: undefined, clientSecret: undefined }, /needs clientId and clientSecret/],
+  ])("refuses %s", async (_name, change, why) => {
+    const s = setup();
+    const input = Object.fromEntries(
+      Object.entries(calendar(change)).filter(([, value]) => value !== undefined),
+    );
+    expect((await badRequest(s.connect.admin.saveConnector(input as ConnectorInput, root))).message).toMatch(
+      why,
+    );
+    expect(await s.storage.listDefinitions()).toEqual([]);
+  });
+
+  it("saves the connector every suggested catalog MCP server fills", async () => {
+    const s = setup();
+    const refused: string[] = [];
+    const tried = new Set<string>();
+    for (const name of catalog.names()) {
+      for (const source of toolSourcesFor(name, catalog.spec(name))) {
+        if (source.kind !== "mcp" || !source.provider || tried.has(source.provider)) continue;
+        tried.add(source.provider);
+        const client =
+          catalog.spec(source.provider)!.auth_mode === "OAUTH2"
+            ? { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, scopes: ["read"] }
+            : {};
+        await s.connect.admin
+          .saveConnector({ slug: "svc", name, authMode: "user", ...source.connector, ...client }, root)
+          .catch((error: Error) => refused.push(`${source.provider}: ${error.message}`));
+      }
+    }
+    expect(refused).toEqual([]);
+    expect(tried).toContain("meta-mcp");
   });
 });
 

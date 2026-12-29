@@ -21,7 +21,7 @@ import {
   templateHosts,
   words,
 } from "../packages/core/dist/providers/tool-source-match.js";
-import { rankToolSources } from "../packages/core/dist/tool-sources.js";
+import { fixedMcpUrl, rankToolSources } from "../packages/core/dist/tool-sources.js";
 import type { ProviderSpec } from "../packages/core/src/catalog.ts";
 import type { OpenApiToolSourceRecord, ToolSourceRecord } from "../packages/core/src/tool-sources.ts";
 
@@ -106,8 +106,8 @@ function urlParts(url: string): { host: string; path: string } | undefined {
 function catalogCandidates(specs: Map<string, ProviderSpec>, registrable: RegistrableDomain): Candidate[] {
   const out: Candidate[] = [];
   for (const [name, spec] of specs) {
-    const url = spec.mcp_server_url;
-    if (!url || url.includes("${")) continue;
+    const url = fixedMcpUrl(spec);
+    if (!url) continue;
     const parts = urlParts(url);
     if (!parts) continue;
     out.push({

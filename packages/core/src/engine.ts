@@ -2,6 +2,7 @@ import { checkAuditOptions } from "./audit.js";
 import {
   type AuthMode,
   CREDENTIAL_MODES,
+  catalogMcpUrl,
   createCatalog,
   type DeferredField,
   type FieldSchema,
@@ -712,16 +713,28 @@ export function createEngine(options: OpenConnectOptions) {
       );
     }
     if (fields.protocol === "mcp" && !MCP_MODES.has(mode) && !fields.mcpAuth) {
-      const keyed = mode === "API_KEY" && (spec.mcp_server_url ?? spec.mcp_endpoint) !== undefined;
-      if (!keyed) {
+      // Meta's and Google's MCP entries sign in with the provider's own OAuth endpoints, not the server's.
+      const signsIn = mode === "API_KEY" || mode === "OAUTH2";
+      if (!signsIn || catalogMcpUrl(spec) === undefined) {
         throw fail(
           "provider must be a catalog MCP entry (OAuth, or a pasted API key). For any other server, leave provider out and set its url, with mcpAuth when it takes a key or no sign-in.",
         );
       }
       if (fields.url !== undefined) {
         throw fail(
-          "this provider's key goes to the MCP server the catalog names. Leave url out, or leave provider out and set mcpAuth for your own url.",
+          mode === "OAUTH2"
+            ? "this provider's token goes to the MCP server the catalog names. Leave url out, or leave provider out to sign in through your own url's OAuth discovery."
+            : "this provider's key goes to the MCP server the catalog names. Leave url out, or leave provider out and set mcpAuth for your own url.",
         );
+      }
+      if (mode === "OAUTH2" && fields.authorizationServer !== undefined) {
+        throw fail(
+          "this provider signs in at the endpoints the catalog names, so leave authorizationServer out.",
+        );
+      }
+      // No server lists scopes to ask for here, so without any the token would connect and reach no tool.
+      if (mode === "OAUTH2" && fields.scopes.length === 0 && !spec.default_scopes?.length) {
+        throw fail("this provider needs scopes: the ones its MCP server's tools use, from its own docs.");
       }
     }
     // Signed providers run code written per provider, as for a connection in code.
@@ -877,13 +890,15 @@ export function createEngine(options: OpenConnectOptions) {
       throw fail("this provider's credentials carry no scopes; leave scopes empty.");
     }
     if (hasSecret && fields.clientId === undefined) throw fail("clientSecret needs clientId.");
-    if (fields.protocol === "mcp" && hasSecret && fields.authorizationServer === undefined) {
+    // Only a server found by discovery can name an issuer; an OAUTH2 entry's token URL is the catalog's.
+    const discovers = fields.protocol === "mcp" && MCP_MODES.has(mode);
+    if (discovers && hasSecret && fields.authorizationServer === undefined) {
       throw fail(
         "an MCP client secret needs authorizationServer: the issuer the client is registered with, so the secret never goes to another the MCP server names.",
       );
     }
     if (fields.protocol === "mcp") unsafe("the provider's MCP server URL", mcpServerUrl(provider));
-    if (fields.exactScopes === true && fields.protocol === "mcp" && fields.scopes.length === 0) {
+    if (fields.exactScopes === true && discovers && fields.scopes.length === 0) {
       throw fail(
         "exactScopes compares what is granted with the connector's scopes, and this MCP connector names none (connect would ask for whatever the server lists). Set scopes, or leave exactScopes out.",
       );

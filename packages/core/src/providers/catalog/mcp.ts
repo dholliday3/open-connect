@@ -221,6 +221,88 @@ export const MCP: OwnedCatalog = {
     verified: true,
     note: "Netlify's docs give https://mcp.netlify.com/mcp for new connections; the older netlify-mcp.netlify.app/mcp still works.",
   },
+  "salesmsg-mcp": {
+    spec: {
+      display_name: "Salesmsg MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://mcp.salesmessage.com",
+    },
+    source: ["https://mcp.salesmessage.com/.well-known/oauth-protected-resource"],
+    verified: true,
+  },
+  "highlevel-mcp": {
+    spec: {
+      display_name: "HighLevel MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://services.leadconnectorhq.com/mcp",
+    },
+    source: ["https://services.leadconnectorhq.com/mcp/.well-known/oauth-protected-resource/mcp"],
+    verified: true,
+    note: "HighLevel's docs give a URL per AI client (/mcp/openai/v2/, /mcp/anthropic/v2) and don't mention this one, which the server's own metadata names. If it refuses to connect, set the documented URL as the connector's url.",
+  },
+  "justworks-mcp": {
+    spec: {
+      display_name: "Justworks MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://mcp.justworks.com",
+      client_registration: "static",
+    },
+    source: [
+      "https://mcp.justworks.com/.well-known/oauth-protected-resource",
+      "https://help.justworks.com/hc/en-us/articles/52048072257819",
+    ],
+    verified: true,
+    note: "The server offers no dynamic client registration: Justworks issues the clientId and clientSecret on request.",
+  },
+  "lattice-mcp": {
+    spec: {
+      display_name: "Lattice MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://api.latticehq.com/mcp",
+      client_registration: "static",
+    },
+    source: [
+      "https://api.latticehq.com/.well-known/oauth-protected-resource/mcp",
+      "https://help.lattice.com/en-us/articles/15810611-set-up-a-custom-lattice-mcp-server",
+    ],
+    verified: true,
+    note: "The server offers no dynamic client registration: a Lattice admin creates the client under Admin > Platform > MCP Server, with open-connect's callback URL as its redirect URL.",
+  },
+  "noon-mcp": {
+    spec: { display_name: "Noon MCP", auth_mode: "MCP_OAUTH2", mcp_server_url: "https://noon.fly.dev/mcp" },
+    source: [
+      "https://noon.fly.dev/.well-known/oauth-protected-resource",
+      "https://www.noon.ai/integrations/claude",
+    ],
+    verified: true,
+  },
+  "ramp-mcp": {
+    spec: { display_name: "Ramp MCP", auth_mode: "MCP_OAUTH2", mcp_server_url: "https://mcp.ramp.com/mcp" },
+    source: [
+      "https://mcp.ramp.com/.well-known/oauth-protected-resource/mcp",
+      "https://agents.ramp.com/docs/mcp/setup",
+    ],
+    verified: true,
+    note: "Ramp must allowlist a custom client's exact redirect URL before anyone can sign in: ask Ramp to add open-connect's callback URL.",
+  },
+  "campfire-mcp": {
+    spec: {
+      display_name: "Campfire MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://api.meetcampfire.com/mcp",
+    },
+    source: ["https://api.meetcampfire.com/.well-known/oauth-protected-resource/mcp"],
+    verified: true,
+  },
+  "prosperstack-mcp": {
+    spec: {
+      display_name: "ProsperStack MCP",
+      auth_mode: "MCP_OAUTH2",
+      mcp_server_url: "https://mcp.prosperstack.com/v1",
+    },
+    source: ["https://mcp.prosperstack.com/.well-known/oauth-protected-resource/v1"],
+    verified: true,
+  },
   "mcp-generic": {
     spec: {
       display_name: "MCP server",

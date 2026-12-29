@@ -15,7 +15,7 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { type AuthMode, catalog, type ResolvedProvider } from "./catalog.js";
+import { type AuthMode, catalog, catalogMcpUrl, type ResolvedProvider } from "./catalog.js";
 import { type Keyring, registrationAad } from "./crypto.js";
 import { isRefusal, OpenConnectError, Refusal } from "./errors.js";
 import {
@@ -104,21 +104,16 @@ export interface McpProbe {
 
 const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 
-/**
- * The MCP server's URL from the catalog: `mcp_server_url`, or else `proxy.base_url` joined with
- * `mcp_endpoint`, the way the catalog's MCP entries describe it.
- */
+/** The MCP server's URL: the one the provider's entry names (catalogMcpUrl), or else its base URL. */
 export function mcpServerUrl(provider: ResolvedProvider): string {
-  if (provider.mcp_server_url) return provider.mcp_server_url;
-  const base = provider.proxy?.base_url;
-  if (!base) {
+  const url = catalogMcpUrl(provider) ?? provider.proxy?.base_url;
+  if (!url) {
     throw new OpenConnectError(
       "config_error",
       `Provider "${provider.name}" names no MCP server URL. Set overrides.mcp_server_url on the connection.`,
     );
   }
-  const endpoint = provider.mcp_endpoint ?? "/";
-  return endpoint === "/" ? base : `${base.replace(/\/+$/, "")}${endpoint}`;
+  return url;
 }
 
 /** Reads an MCP credential's binding back from its metadata. */
