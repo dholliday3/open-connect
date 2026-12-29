@@ -347,12 +347,12 @@ One more change on the way, from eve 1.25: when another person answers a questio
 
 eve keeps an MCP tool's name, so `toolFilter` and `approval.perTool` are read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). An operation with no `operationId` is named by its method and path (`get_invoices_id`). The approval policy sees only eve's name, not the operationId or the method.
 
-So where a connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools`, open-connect reads the spec itself, at most once a minute, and finds the operations the name can stand for. Each gets what `listRemoteTools` says of it:
+So where a connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools`, open-connect reads the spec itself, at most once a minute, and works out eve's name for each operation, `_2` included. Each operation then gets what `listRemoteTools` says of it, which also shows eve's name (`eveName`):
 
-- A setting can use the operationId or eve's name. A block holds for either. A mode under eve's name can only make approval stricter than the default, since the name could be another operation's own ID.
-- A name that can stand for several operations gets the strictest answer of them all. When only some of them are blocked, it asks.
-- A new operation that eve gives a reviewed one's name counts as new.
-- With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed also goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
+- A setting can use the operationId or eve's name. A block holds for either. A mode under eve's name can only make approval stricter than the default, unless the operation has no operationId a setting could use.
+- `reviewedTools` goes by operationId, so a new operation that eve gives a reviewed one's name is still new.
+- When eve's name for one operation is another's operationId (`a.b` and `a_b` in one spec), a rule for the second can make the agent ask about the first, or refuse it, where `listRemoteTools` says less. Never the other way round.
+- With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
 
 **When open-connect can't read the spec**, the name alone decides. It reads JSON only, where eve also takes YAML, and says so once through `onError`.
 

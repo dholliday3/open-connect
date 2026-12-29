@@ -315,9 +315,8 @@ export interface PolicyTool {
   name: string;
   /** The tool only reads: MCP's `readOnlyHint: true`, or an OpenAPI GET or HEAD. Left out, it may write. */
   readOnly?: boolean;
-  /** OpenAPI: the operation's method and path, which name it for eve when it has no operationId. */
-  method?: string;
-  path?: string;
+  /** OpenAPI: what eve calls the operation, as listRemoteTools says. A setting can use that name too. */
+  eveName?: string;
 }
 
 /**
@@ -532,20 +531,26 @@ export function openApiToolName(operationId: string): string {
 }
 
 /**
- * What eve may call an operation, before any "_2": from its operationId, else from its method and path
- * (`operationName` in eve 1.0.0 to 1.30.0). A name like "GET /x" is what open-connect lists for an operation
- * with no operationId, and could be an operationId too, so it gives both.
+ * Gives each operation the name eve gives it, in the spec's order: from its operationId, else from its method
+ * and path, with "_2", "_3"… when an earlier one took the name (`operationName` and `uniqueName` in eve 1.0.0
+ * to 1.30.0; a test compares the two).
  */
-export function openApiToolNames({ name, method = "", path = "" }: PolicyTool): string[] {
-  const own = openApiToolName(name);
-  const [, verb = "", at = ""] = method !== "" ? ["", method, path] : (/^([A-Z]+) (\/.*)$/.exec(name) ?? []);
-  if (own !== "" && name !== `${verb} ${at}`) return [own];
-  const words = at
-    .replace(/[{}]/g, "")
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  const byPath = openApiToolName(`${verb.toLowerCase()}_${words}`);
-  return [own, byPath].filter((candidate) => candidate !== "");
+export function eveOperationNames(operations: { id?: string; method: string; path: string }[]): string[] {
+  const taken = new Set<string>();
+  return operations.map(({ id = "", method, path }) => {
+    const words = path
+      .replace(/[{}]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    const own = openApiToolName(id) || openApiToolName(`${method.toLowerCase()}_${words}`);
+    let name = own;
+    for (let n = 2; taken.has(name); n++) {
+      const suffix = `_${n}`;
+      name = `${own.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length)}${suffix}`;
+    }
+    taken.add(name);
+    return name;
+  });
 }
 
 /** Refuses OpenAPI per-tool modes eve couldn't tell apart, or couldn't find, by its own tool names. */
@@ -1015,9 +1020,12 @@ function approvalModeOf({ default: other, perTool }: ApprovalPolicy, remoteTool:
   return perTool && Object.hasOwn(perTool, remoteTool) ? perTool[remoteTool]! : other;
 }
 
-/** The names a connector's settings may use for a tool: for an OpenAPI operation, eve's name counts too. */
-export function settingNames(protocol: ConnectorProtocol, tool: PolicyTool): string[] {
-  return protocol === "openapi" ? [tool.name, ...openApiToolNames(tool)] : [tool.name];
+/**
+ * The names a connector's settings may use for a tool: for an OpenAPI operation, eve's name counts too. Where
+ * only the operationId is known, that is the name eve gives it unless another took it first.
+ */
+export function settingNames(protocol: ConnectorProtocol, { name, eveName }: PolicyTool): string[] {
+  return protocol === "openapi" ? [name, eveName ?? openApiToolName(name)] : [name];
 }
 
 /** What a new tool asks for on top of its own mode, unless new tools are treated as any other. */
@@ -1026,12 +1034,17 @@ const FOR_NEW_TOOLS: ApprovalMode = "writes";
 /**
  * What a connector's settings say of each of its tools: the one place that is decided. It answers the same
  * for the admin's own settings as for those listAvailableConnectors returns, unless eve's name for an
- * operation is another reviewed one's own: then the returned ones may ask more often.
+ * operation is another reviewed one's own: then the returned ones may ask more often. `operations`: all of an
+ * OpenAPI connector's, where they are known.
  */
-export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefined) => ToolVerdict {
+export function toolPolicy(
+  settings: ToolSettings,
+  operations?: PolicyTool[],
+): (tool: PolicyTool | undefined) => ToolVerdict {
   const { protocol, approval, reviewedTools, newTools } = settings;
   const { allow, block = [] } = settings.toolFilter ?? {};
   const reviewed = reviewedTools && new Set(reviewedTools);
+  const ids = operations && new Set(operations.map((operation) => operation.name));
   const perTool = approval.perTool ?? {};
   const limited = allow !== undefined || settings.toolFilter?.block !== undefined || newTools === "block";
   const modeOf = (mode: ApprovalMode, isNew: boolean) =>
@@ -1045,14 +1058,15 @@ export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefine
     const names = settingNames(protocol, tool);
     const modes = names.filter((name) => Object.hasOwn(perTool, name)).map((name) => perTool[name]!);
     // eve's name for an operation can be another's operationId, so by itself it only makes approval stricter,
-    // unless the operation has no name of its own that a setting could use.
-    if (modes.length === 0 || (isToolName(tool.name) && !Object.hasOwn(perTool, tool.name))) {
-      modes.push(approval.default);
-    }
+    // unless it is known to be the one name a setting can use for the operation.
+    const onlyName = ids && tool.eveName && !isToolName(tool.name) && !ids.has(tool.eveName);
+    if (modes.length === 0 || !(onlyName || Object.hasOwn(perTool, tool.name))) modes.push(approval.default);
     const blocked = (isNew && newTools === "block") || names.some((name) => block.includes(name));
+    // A name eve would only probably give it is enough to block it, not to allow it.
+    const known = tool.eveName === undefined ? [tool.name] : names;
     return {
       approval: settleApproval(modeOf(strictestApproval(...modes), isNew), tool.readOnly === true),
-      allowed: !blocked && (allow === undefined || names.some((name) => allow.includes(name))),
+      allowed: !blocked && (allow === undefined || known.some((name) => allow.includes(name))),
       blocked,
       isNew,
     };
@@ -1069,7 +1083,11 @@ export function toolRules(def: ToolSettings): Pick<ToolSettings, "toolFilter" | 
   if (!reviewedTools || newTools === "allow") return { ...filter, approval };
   if (newTools === "block") {
     const policy = toolPolicy(def);
-    const allow = reviewedTools.filter((name) => policy({ name }).allowed);
+    const kept = reviewedTools.filter((name) => !policy({ name }).blocked);
+    // The admin's own allow list, less what isn't reviewed: another name for the same operation could be a
+    // second operation's too.
+    const names = new Set(kept.flatMap((name) => settingNames(protocol, { name })));
+    const allow = toolFilter?.allow ? toolFilter.allow.filter((name) => names.has(name)) : kept;
     return { toolFilter: { ...toolFilter, allow }, approval };
   }
   const reviewed = new Set(reviewedTools.flatMap((name) => settingNames(protocol, { name })));

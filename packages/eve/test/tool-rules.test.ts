@@ -173,6 +173,12 @@ describe("a shared connector in a turn other people joined", () => {
     expect(await tokenFor(on, "ada", ["bob", "carol"])).toBe("turn_steered");
     // Carol's own grant is what's missing, so writing again wouldn't help.
     expect(await tokenFor(on, "carol", ["bob"])).toBe("not_granted");
+    // A service that joins isn't the person whose id it happens to have.
+    const service = turn("ada", ["bob"]) as unknown as { session: { auth: { steeredBy: object[] } } };
+    service.session.auth.steeredBy = [{ ...service.session.auth.steeredBy[0], principalType: "service" }];
+    const auth = (await on.auth!(service as never)) as Token;
+    await expect(auth.getToken()).rejects.toMatchObject({ reason: "turn_steered" });
+
     const chosen = await offered(connect, { allowJoinedTurns: () => false });
     expect(await tokenFor(chosen, "ada", ["bob"])).toBe("turn_steered");
 
@@ -296,6 +302,8 @@ describe("connectors something is wrong with", () => {
     const out = await told(connect, { offerDisconnected: false });
     expect(out.set).toEqual([]);
     expect(out.problems).toMatchObject([{ reason: "not_connected", offered: false }]);
+    const unwanted = await told(connect, { offerDisconnected: false, filter: () => false });
+    expect(unwanted).toEqual({ set: [], problems: [] });
 
     // With no callback of the host's it goes to onError, so nothing is left out without a word.
     const { errors } = setup();
@@ -337,9 +345,11 @@ describe("connectors something is wrong with", () => {
 
     const { connect } = setup();
     const principal = () => {
-      throw new Error("directory down");
+      throw "directory down";
     };
-    expect((await told(connect, { principal })).problems).toMatchObject([{ reason: "unavailable" }]);
+    expect((await told(connect, { principal })).problems).toMatchObject([
+      { reason: "unavailable", error: { message: "directory down" } },
+    ]);
     connect.listAvailableConnectors = () => Promise.reject(new Error("database down"));
     expect((await told(connect)).problems).toMatchObject([
       { reason: "unavailable", error: { message: "database down" } },

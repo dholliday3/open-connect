@@ -10,7 +10,6 @@ import {
   type ConnectorPolicy,
   connectorInfo,
   isToolName,
-  OPENAPI_TOOL_NAME_MAX,
   type PolicyTool,
   parseConnectorInput,
   type SendAs,
@@ -126,17 +125,7 @@ function onlyReads(tool: RemoteToolInfo): boolean {
 
 /** The names a connector's settings hold that none of these tools goes by. */
 function missingNames(def: ConnectorFields, tools: RemoteToolInfo[]): string[] {
-  const listed = new Set<string>();
-  for (const own of tools.flatMap((tool) => settingNames(def.protocol, tool).slice(1))) {
-    let name = own;
-    // As eve does with a name an earlier operation took.
-    for (let n = 2; listed.has(name); n++) {
-      const suffix = `_${n}`;
-      name = `${own.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length)}${suffix}`;
-    }
-    listed.add(name);
-  }
-  for (const { name } of tools) listed.add(name);
+  const listed = new Set(tools.flatMap((tool) => settingNames(def.protocol, tool)));
   const named = new Set([
     ...(def.toolFilter?.allow ?? []),
     ...(def.toolFilter?.block ?? []),
@@ -658,7 +647,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           } else {
             listed = await engine.remoteOperations(slug);
           }
-          const policy = toolPolicy(def);
+          const policy = toolPolicy(def, listed.tools);
           return {
             slug,
             protocol: def.protocol,

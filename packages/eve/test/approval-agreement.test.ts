@@ -3,12 +3,13 @@ import {
   type ApprovalPolicy,
   type ConnectorInput,
   type NewToolsMode,
+  openApiToolName,
   openConnect,
 } from "@dholliday3/open-connect";
 import type { ApprovalContext } from "eve/tools/approval";
 import { describe, expect, it, vi } from "vitest";
 import { approvalFor, connectorConnection, toolFilterFor } from "../extension/lib/runtime.js";
-import { namedByEve } from "./eve-operations.js";
+import { eveTools, type Paths } from "./eve-operations.js";
 import {
   mcp,
   type Offered,
@@ -69,7 +70,11 @@ describe("what eve enforces is what listRemoteTools says", () => {
     const definition = await offered(connect);
     const { tools } = await connect.listRemoteTools("issues", alice);
     expect(tools).toHaveLength(8);
-    for (const { name, allowed, approval, annotations } of tools) {
+    for (const { name, allowed, approval } of tools) {
+      // As the server sends it: open-connect's list leaves out an annotation that isn't true or false.
+      const { annotations } = [...before, ...after].find((tool) => tool.name === name) as {
+        annotations?: object;
+      };
       expect([name, await verdict(definition, [name], annotations)]).toEqual([
         name,
         allowed ? approval : "blocked",
@@ -86,18 +91,18 @@ describe("what eve enforces is what listRemoteTools says", () => {
     default: mode,
     perTool: { "invoices.create": "always", export_all: "always", get_report_id: "always", keep: "never" },
   });
-  const spec = openApi({
+  const paths: Paths = {
     "/invoices": { get: { operationId: "invoices.list" }, post: { operationId: "invoices.create" } },
     "/invoices/{id}": { delete: { operationId: "invoices.delete" } },
     "/report/{id}": { get: {} },
     "/export": { get: { operationId: "export.all" } },
     "/keep": { post: { operationId: "keep" } },
     "/added": { get: { operationId: "added.read" }, post: { operationId: "added.write" } },
-  });
+  };
 
   it.each(MATRIX)("for an OpenAPI API, with default %s and newTools %s", async (mode, newTools) => {
     const { connect } = setup();
-    const { url } = await specServer(spec);
+    const { url } = await specServer(openApi(paths));
     await save(connect, {
       ...openApiConnector(url),
       toolFilter: { block: ["invoices_delete"] },
@@ -114,8 +119,9 @@ describe("what eve enforces is what listRemoteTools says", () => {
     expect(missing).toEqual([]);
     const said = Object.fromEntries(tools.map((t) => [t.name, t.allowed ? t.approval : "blocked"]));
     const enforced: Record<string, string> = {};
-    for (const [tool, eveName] of namedByEve(tools))
-      enforced[tool] = await verdict(definition, [eveName, tool]);
+    for (const { name, id, method, path } of eveTools(paths)) {
+      enforced[id ?? `${method} ${path}`] = await verdict(definition, id ? [name, id] : [name]);
+    }
     // open-connect can't take a name like "GET /report/{id}", so it never says such an operation is allowed.
     delete said["GET /report/{id}"];
     const report = enforced["GET /report/{id}"];
@@ -155,6 +161,22 @@ describe("approvalFor and toolFilterFor", () => {
   });
 });
 
+describe("a connection that shares its mount's name", () => {
+  it("asks when a tool's name could be a reviewed one's or a new one's", async () => {
+    // Up to eve 1.25 this is the mount `issues`, its connection `issues` and the tool `a`.
+    const settings = { slug: "issues", protocol: "mcp" as const, approval: { default: "never" as const } };
+    const policy = approvalFor({ ...settings, reviewedTools: ["a"], newTools: "block" }, "issues", {
+      mounted: true,
+    });
+    const ask = (toolName: string) => policy({ toolName } as ApprovalContext);
+    expect([await ask("issues__issues__a"), await ask("issues__a")]).toEqual([
+      "user-approval",
+      "not-applicable",
+    ]);
+    expect(await ask("issues__issues__b")).toMatchObject({ type: "denied" });
+  });
+});
+
 describe("an OpenAPI operation eve names otherwise", () => {
   async function api(paths: object | string, extra: Partial<ConnectorInput>) {
     const s = setup();
@@ -178,8 +200,8 @@ describe("an OpenAPI operation eve names otherwise", () => {
       ["invoices_create", "never"],
       ["head_invoices_id", "never"],
       ["delete_invoices_id", "always"],
-      // Either could be the DELETE: eve gives one of the two the name and the other a "_2".
-      ["a_b", "always"],
+      // eve gives the first of the two the name, and the other, the DELETE, a "_2".
+      ["a_b", "never"],
       ["a_b_2", "always"],
       ["unheard_of", "always"],
     ]) {
@@ -215,9 +237,10 @@ describe("an OpenAPI operation eve names otherwise", () => {
       } satisfies Partial<ConnectorInput>;
       const alone = await api(added, rules);
       expect(await alone.ask("things_list", "things.list")).toBe(said);
-      // With both in the spec the name could be either's.
+      // With both in the spec the new one has the name, and the reviewed one a "_2".
       const both = await api({ ...added, "/b": { get: { operationId: "things_list" } } }, rules);
-      expect(await both.ask("things_list", "things.list")).toBe("always");
+      expect(await both.ask("things_list", "things.list")).toBe(said);
+      expect(await both.ask("things_list_2", "things_list")).toBe("never");
     },
   );
 
@@ -255,15 +278,141 @@ describe("an OpenAPI operation eve names otherwise", () => {
       const { ask } = await api(paths, { approval: { default: "never" }, ...extra });
       expect(await ask("report_delete", "report.delete")).toBe("blocked");
     }
-    // The other way round: the block names the GET, and the DELETE has its name with `_2`.
+    // The other way round the name is the GET's own, and the DELETE has a `_2`.
     const turned = { "/s": paths["/s"], "/r": paths["/r"] };
     const { ask, connect } = await api(turned, {
       approval: { default: "never" },
       toolFilter: { block: ["report_delete"] },
     });
-    expect(await ask("report_delete_2", "report.delete")).toBe("blocked");
+    expect(await ask("report_delete_2", "report.delete")).toBe("never");
     const { tools } = await connect.listRemoteTools("issues", alice);
-    expect(tools.map((tool) => tool.allowed)).toEqual([false, false]);
+    expect(tools.map((tool) => tool.allowed)).toEqual([false, true]);
+  });
+
+  it("doesn't widen an allow list by reviewing tools", async () => {
+    const paths = { "/a": { get: { operationId: "a_b" } }, "/b": { delete: { operationId: "a.b" } } };
+    const { ask, connect } = await api(paths, {
+      approval: { default: "never" },
+      toolFilter: { allow: ["a_b"] },
+      reviewedTools: ["a_b", "a.b"],
+      newTools: "block",
+    });
+    expect([await ask("a_b"), await ask("a_b_2", "a.b")]).toEqual(["never", "blocked"]);
+    // open-connect's own token goes by the operationId, and guesses no other name for it.
+    const refused = connect.token({
+      connection: "issues",
+      tool: "issues",
+      principal: alice,
+      remoteTool: "a.b",
+    });
+    await expect(refused).rejects.toMatchObject({ code: "not_granted" });
+  });
+
+  it("asks where the spec can't be read and eve's allow list may let a blocked operation in", async () => {
+    const { ask } = await api("openapi: 3.1.0", {
+      approval: { default: "never" },
+      toolFilter: { allow: ["report_delete", "x"], block: ["report.delete"] },
+    });
+    expect([await ask("report_delete", "report.delete"), await ask("x")]).toEqual(["always", "never"]);
+  });
+
+  it("does what listRemoteTools says for any spec and settings, however the names collide", async () => {
+    let seed = 11;
+    const pick = <T>(from: readonly T[]): T => {
+      seed = (seed * 48271) % 2147483647;
+      return from[seed % from.length]!;
+    };
+    const long = "y".repeat(64);
+    const ids = [
+      "x",
+      "x.",
+      "x_2",
+      "x_2_2",
+      "x_3",
+      "a.b",
+      "a_b",
+      "a b",
+      "DELETE /x",
+      "DELETE_x",
+      "delete_p1",
+      "...",
+      long,
+      `${long}.z`,
+      undefined,
+    ];
+    const named = [
+      "x",
+      "x.",
+      "x_2",
+      "x_2_2",
+      "x_3",
+      "a.b",
+      "a_b",
+      "a_b_2",
+      "DELETE_x",
+      "delete_p1",
+      "get_p2",
+      `${"y".repeat(62)}_2`,
+    ];
+    const some = (from: string[], odds: number) => from.filter(() => pick([...Array(odds).keys()]) === 0);
+    const perTool = () => {
+      const seen = new Set<string>();
+      const own = some(named, 3).filter(
+        (name) => !seen.has(openApiToolName(name)) && seen.add(openApiToolName(name)),
+      );
+      return Object.fromEntries(own.map((name) => [name, pick(MODES)]));
+    };
+    const { connect } = setup();
+    const served = await specServer(openApi({}));
+    const same: object[] = [];
+    const stricter: object[] = [];
+    for (let round = 0; round < 400; round++) {
+      const paths: Paths = {};
+      for (let p = 0; p < 5; p++) {
+        const item: Paths[string] = {};
+        // Not in eve's order, which is what counts.
+        for (const method of ["patch", "options", "head", "delete", "post", "get"]) {
+          const operationId = pick(ids);
+          if (pick([true, false, false])) item[method] = operationId === undefined ? {} : { operationId };
+        }
+        paths[`/p${p}`] = item;
+      }
+      served.spec = openApi(paths);
+      const newTools = pick(NEW_TOOLS);
+      const [allow, block] = [some(named, 2), some(named, 4)];
+      const settings: Partial<ConnectorInput> = {
+        toolFilter: pick([undefined, { allow }, { block }, { allow, block }]),
+        approval: { default: pick(MODES), perTool: perTool() },
+        ...(newTools ? { newTools, reviewedTools: some(named, 2) } : {}),
+      };
+      // Another query string is another spec, so none is remembered from the round before.
+      await save(connect, { ...openApiConnector(`${served.url}?${round}`), ...settings });
+      const definition = await offered(connect);
+      const { tools, missing } = await connect.listRemoteTools("issues", alice);
+      const eve = eveTools(paths);
+      const exact =
+        settings.approval!.default === "writes" ||
+        Object.values(settings.approval!.perTool!).includes("writes") ||
+        (newTools !== undefined && newTools !== "allow");
+      for (const { name, id, method, path } of eve) {
+        const tool = tools.find((t) => t.method === method && t.path === path)!;
+        expect(tool.eveName).toBe(name);
+        const enforced = await verdict(definition, id ? [name, id] : [name]);
+        // One with no usable name is never said to be allowed, whatever eve does with it.
+        const said = tool.allowed || !tool.usable ? tool.approval : "blocked";
+        const about = { paths, settings, name, id, said, enforced };
+        expect({ ...about, ok: STRICT.indexOf(enforced) >= STRICT.indexOf(said) }).toEqual({
+          ...about,
+          ok: true,
+        });
+        if (exact && tool.usable) (enforced === said ? same : stricter).push(about);
+      }
+      const known = new Set([...eve.map((t) => t.name), ...tools.map((t) => t.name)]);
+      expect(missing.filter((name) => known.has(name))).toEqual([]);
+    }
+    // Stricter only where eve's name for an operation is another one's operationId.
+    expect(same.length).toBeGreaterThan(2_000);
+    expect(stricter.length).toBeLessThan(20);
   });
 
   it("goes by a setting for eve's own name: with `_2`, and for an operation with no operationId", async () => {

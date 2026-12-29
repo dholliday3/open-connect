@@ -3,7 +3,6 @@ import { toolRules } from "../src/connectors.js";
 import {
   type ApprovalMode,
   type ConnectorInput,
-  openApiToolNames,
   type Principal,
   settleApproval,
   strictestApproval,
@@ -192,18 +191,6 @@ describe("a shared token asked for on behalf of several people", () => {
   });
 });
 
-describe("what eve may call an OpenAPI operation", () => {
-  it("comes from the operationId, else from the method and path", () => {
-    const named = (name: string) => openApiToolNames({ name, method: "GET", path: "/a/{id}/b-c" });
-    expect(named("things.list")).toEqual(["things_list"]);
-    expect(named("DELETE /x")).toEqual(["DELETE_x"]);
-    expect(named("GET /a/{id}/b-c")).toEqual(["GET_a_id_b-c", "get_a_id_b_c"]);
-    expect(named("...")).toEqual(["get_a_id_b_c"]);
-    expect(openApiToolNames({ name: "GET /a" })).toEqual(["GET_a", "get_a"]);
-    expect(openApiToolNames({ name: "..." })).toEqual([]);
-  });
-});
-
 describe("the rules a caller gets", () => {
   it("decide the same as the admin's own settings, for any of them", () => {
     // Every tool here has a name eve changes or could mistake for another's.
@@ -243,6 +230,15 @@ describe("the rules a caller gets", () => {
         if (!shared) expect({ settings, tool, ...given(tool) }).toEqual({ settings, tool, ...own(tool) });
         expect(strict[given(tool).approval]).toBeGreaterThanOrEqual(strict[own(tool).approval]);
         expect(given(tool).allowed).toBe(own(tool).allowed);
+        if (settings.protocol === "mcp" && tool) {
+          // By name alone, which is all a caller of its own may do with them.
+          const { toolFilter, approval } = toolRules(settings);
+          const byName = toolPolicy({ protocol: "mcp", approval, ...(toolFilter ? { toolFilter } : {}) })(
+            tool,
+          );
+          expect({ settings, tool, ...byName }).toMatchObject({ allowed: own(tool).allowed });
+          if (byName.allowed) expect(byName.approval).toBe(own(tool).approval);
+        }
         // Setting reviewedTools never makes a tool freer.
         expect(strict[own(tool).approval]).toBeGreaterThanOrEqual(strict[plain(tool).approval]);
         if (own(tool).allowed) expect(plain(tool).allowed).toBe(true);

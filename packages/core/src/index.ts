@@ -32,7 +32,6 @@ export {
   type NewToolsMode,
   OPENAPI_TOOL_NAME_MAX,
   openApiToolName,
-  openApiToolNames,
   type PolicyTool,
   type SendAs,
   type SettledApproval,
