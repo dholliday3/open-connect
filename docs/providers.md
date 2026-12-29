@@ -6,7 +6,7 @@ Each entry was written from the provider's own docs or discovery metadata, liste
 is missing. **PKCE** is on only where the provider documents it for a client that sends a secret.
 See [design.md](design.md#10-the-provider-catalogs).
 
-160 entries: 150 verified, 10 unverified; 16 with a revoke URL; 32 with an MCP server URL.
+168 entries: 158 verified, 10 unverified; 16 with a revoke URL; 40 with an MCP server URL.
 
 | Name | Provider | Auth | Verified | PKCE | Revoke | MCP | Note |
 |---|---|---|---|---|---|---|---|
@@ -30,6 +30,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `brex-api-key` | Brex (user token) | API_KEY | yes |  |  |  | Brex "currently only offers a production API server at https://api.brex.com"; there is no staging host. |
 | `buildkite` | Buildkite | API_KEY | yes |  |  |  | REST paths are under /v2. |
 | `calendly` | Calendly | OAUTH2 | no | yes |  |  | "Every OAuth app must use Proof Key for Code Exchange (PKCE) with the S256 method." Scopes are picked on the app. The API host is from the token reference's sample owner link (https://api.calendly.com/users/…), not stated in prose. No revoke endpoint on these pages. |
+| `campfire-mcp` | Campfire MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `canva` | Canva | OAUTH2 | yes | yes | yes |  | Canva Connect requires PKCE. The API base is the token endpoint's /rest/v1 root. API paths are under /rest/v1. The revoke page lists token, not token_type_hint, which open-connect also sends (RFC 7009 §2.1 lets a server ignore it). |
 | `canva-mcp` | Canva MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `circleci` | CircleCI | API_KEY | yes |  |  |  | CircleCI Server: override proxy.base_url with your host. API paths are under /api/v2. |
@@ -81,6 +82,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `gusto` | Gusto | OAUTH2 | yes | off |  |  | Production only; development calls go to api.gusto-demo.com. No revoke endpoint on these pages. |
 | `harvest` | Harvest | OAUTH2 | yes | off |  |  | Requests also need a Harvest-Account-Id header, which the caller sets per account. Set appDetails to your app's User-Agent; the default is open-connect. API paths are under /v2. |
 | `helpscout-mailbox` | Help Scout (Mailbox API) | OAUTH2 | yes | off |  |  | No scopes and no revoke_url on the page. API paths are under /v2. |
+| `highlevel-mcp` | HighLevel MCP | MCP_OAUTH2 | yes |  |  | yes | HighLevel's docs give a URL per AI client (/mcp/openai/v2/, /mcp/anthropic/v2) and don't mention this one, which the server's own metadata names. If it refuses to connect, set the documented URL as the connector's url. |
 | `honeycomb-mcp` | Honeycomb MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `hubspot` | HubSpot | OAUTH2 | yes | off | yes |  | post_connection_script is open-connect's own hook name: after connect it records hub_id as portalId. |
 | `hubspot-mcp` | HubSpot MCP | MCP_OAUTH2 | yes |  |  | yes | The page doesn't say whether dynamic client registration works; HubSpot issues MCP clients from a custom connector, so set clientId. |
@@ -88,7 +90,9 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `intercom-mcp` | Intercom MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `jira` | Jira | OAUTH2 | yes | off |  |  | No revoke_url: the 3LO pages document none. Calls go to https://api.atlassian.com/ex/jira/{cloudid}/…; the cloud id comes from accessible-resources after connect. |
 | `jira-basic` | Jira (API token) | BASIC | yes |  |  |  | The username is the account's email and the password an API token. REST paths are under /rest/api. |
+| `justworks-mcp` | Justworks MCP | MCP_OAUTH2 | yes |  |  | yes | The server offers no dynamic client registration: Justworks issues the clientId and clientSecret on request. |
 | `klaviyo-oauth` | Klaviyo (OAuth) | OAUTH2 | yes | yes | yes |  | PKCE is required. API calls send revision 2026-10-15, the newest revision on Klaviyo's versioning page, unless connectionConfig.revision names another. |
+| `lattice-mcp` | Lattice MCP | MCP_OAUTH2 | yes |  |  | yes | The server offers no dynamic client registration: a Lattice admin creates the client under Admin > Platform > MCP Server, with open-connect's callback URL as its redirect URL. |
 | `lever` | Lever | OAUTH2 | yes | off |  |  | No revoke endpoint on this page. API paths are under /v1. |
 | `lever-basic` | Lever (API key) | BASIC | yes |  |  |  | API paths are under /v1. |
 | `linear` | Linear | OAUTH2 | yes | yes | yes |  |  |
@@ -114,6 +118,7 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `neon` | Neon | API_KEY | yes |  |  |  | API paths are under /v2. |
 | `neon-mcp` | Neon MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `netlify-mcp` | Netlify MCP | MCP_OAUTH2 | yes |  |  | yes | Netlify's docs give https://mcp.netlify.com/mcp for new connections; the older netlify-mcp.netlify.app/mcp still works. |
+| `noon-mcp` | Noon MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `notion` | Notion | OAUTH2 | yes | off | yes |  | API calls send Notion-Version 2022-06-28 unless connectionConfig.notion_version names another (Notion's versioning page lists 2026-03-11 as the newest; 2025-09-03 and 2026-03-11 change the database endpoints). No version is sent to the token endpoint. |
 | `notion-mcp` | Notion MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `okta` | Okta (org authorization server) | OAUTH2 | no | off |  |  | Org authorization server endpoints, https://{yourOktaDomain}/oauth2/v1/…. Orgs on oktapreview.com, okta-emea.com or a custom domain: override the URLs. Client authentication, PKCE for a client with a secret and the revoke request aren't confirmed on the page read, so there is no revoke_url. |
@@ -127,13 +132,16 @@ See [design.md](design.md#10-the-provider-catalogs).
 | `posthog-mcp` | PostHog MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `postmark` | Postmark | API_KEY | yes |  |  |  | A server token; account-level endpoints take X-Postmark-Account-Token instead. |
 | `productboard` | Productboard | OAUTH2 | yes | off |  |  | No revoke_url: Productboard's revoke puts the client secret and token in the query string, not an RFC 7009 body. |
+| `prosperstack-mcp` | ProsperStack MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `quickbooks` | QuickBooks Online | OAUTH2 | yes | off |  |  | Endpoints from Intuit's discovery document; client auth, scopes, the API host and realmId from Intuit's own OAuth client. Sandbox companies use https://sandbox-quickbooks.api.intuit.com (override proxy.base_url). No revoke_url: Intuit's revoke takes a JSON body with Basic auth, a request shape open-connect's revoke doesn't send. |
 | `ramp` | Ramp | OAUTH2 | yes | off | yes |  | The guide gives the token URL as {environment-url}/developer/v1/token; the production host is from its revoke example. |
+| `ramp-mcp` | Ramp MCP | MCP_OAUTH2 | yes |  |  | yes | Ramp must allowlist a custom client's exact redirect URL before anyone can sign in: ask Ramp to add open-connect's callback URL. |
 | `render-mcp` | Render MCP (API key) | API_KEY | yes |  |  | yes | For OAuth sign-in to the same server, use render-mcp-oauth. |
 | `render-mcp-oauth` | Render MCP (OAuth) | MCP_OAUTH2 | yes |  |  | yes |  |
 | `salesforce` | Salesforce | OAUTH2 | yes | off | yes |  | The API base URL is the token response's instance_url, filled per credential. The token answer states no lifetime, so a token is refreshed after about 7 minutes, half the shortest session timeout. Where yours is longer: set overrides.token_expires_in_ms. |
 | `salesforce-sandbox` | Salesforce (sandbox) | OAUTH2 | yes | off | yes |  | The API base URL is the token response's instance_url, filled per credential. The token answer states no lifetime, so a token is refreshed after about 7 minutes, half the shortest session timeout. Where yours is longer: set overrides.token_expires_in_ms. |
 | `salesloft` | Salesloft | OAUTH2 | no | off |  |  | Authorize and token URLs confirmed; the client goes in the request body. The API base URL, scope separator and revocation aren't on Salesloft's pages read: set proxy.base_url with overrides. |
+| `salesmsg-mcp` | Salesmsg MCP | MCP_OAUTH2 | yes |  |  | yes |  |
 | `sendgrid` | SendGrid | API_KEY | yes |  |  |  | Web API v3 paths are under /v3. |
 | `sentry` | Sentry (auth token) | API_KEY | yes |  |  |  | Paths below the base URL start with /0/ (full path /api/0/…). Sentry's API page names sentry.io, us.sentry.io and de.sentry.io; Nango's eu.sentry.io isn't among them. Self-hosted Sentry: override proxy.base_url. |
 | `sentry-mcp` | Sentry MCP | MCP_OAUTH2 | yes |  |  | yes | The server's protected-resource metadata names https://mcp.sentry.dev/mcp as the resource; Nango's entry used the bare host. |

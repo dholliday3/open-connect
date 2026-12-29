@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AuthMode, ProviderSpec } from "../src/catalog.js";
 import { catalog } from "../src/catalog.js";
+import { mcpServerUrl } from "../src/mcp.js";
 import {
   githubOwner,
   type MatchCandidate,
@@ -13,7 +14,7 @@ import {
 } from "../src/providers/tool-source-match.js";
 import { TOOL_SOURCES } from "../src/providers/tool-sources.data.js";
 import { OPENAPI_MAX_BYTES } from "../src/remote-tools.js";
-import { rankToolSources, type ToolSourceRecord, toolSourcesFor } from "../src/tool-sources.js";
+import { fixedMcpUrl, rankToolSources, type ToolSourceRecord, toolSourcesFor } from "../src/tool-sources.js";
 
 /** A small public suffix list: googleapis.com is a suffix of its own, as in the real one. */
 function registrable(host: string): string | null {
@@ -280,6 +281,20 @@ describe("ranking a provider's tool sources", () => {
     expect(ranked.every((s) => s.license.length > 0)).toBe(true);
   });
 
+  it("finds an entry's server in its base URL and mcp_endpoint, and skips one with a template", () => {
+    const urls = (fields: Partial<ProviderSpec>) =>
+      rankToolSources("example-mcp", spec({ auth_mode: "MCP_OAUTH2", ...fields }), []).map(
+        (source) => source.kind === "mcp" && source.url,
+      );
+    const at = (base_url: string) => ({ proxy: { base_url } });
+    expect(urls({ ...at("https://api.example.com/"), mcp_endpoint: "/v2/mcp" })).toEqual([
+      "https://api.example.com/v2/mcp",
+    ]);
+    expect(urls({ ...at("https://${connectionConfig.region}"), mcp_endpoint: "/mcp" })).toEqual([]);
+    // An API entry that names no server has none.
+    expect(urls({ ...at("https://api.example.com"), auth_mode: "OAUTH2" })).toEqual([]);
+  });
+
   it("marks a spec an openapi connector can't use as is", () => {
     const problem = (fields: Partial<ProviderSpec>, record: ToolSourceRecord) =>
       rankToolSources("example", spec(fields), [record])[0]!.problem;
@@ -404,6 +419,28 @@ describe("the committed index", () => {
       if (!ok) wrong.push(`${name}: ${record.registryName} ${record.url}`);
     }
     expect(wrong).toEqual([]);
+  });
+
+  it("lists every catalog MCP server with a fixed URL first, at the URL a connector would call", () => {
+    const wrong: string[] = [];
+    let servers = 0;
+    for (const name of catalog.names()) {
+      const url = fixedMcpUrl(catalog.spec(name)!);
+      if (url === undefined) continue;
+      servers++;
+      const indexed = (TOOL_SOURCES[name] ?? []).some(
+        (r) => r.kind === "mcp" && r.provider === name && r.url === url,
+      );
+      const [first] = toolSourcesFor(name, catalog.spec(name));
+      const offered = first?.kind === "mcp" && first.url === url && first.problem === undefined;
+      if (!indexed || !offered || mcpServerUrl(catalog.get(name)) !== url) wrong.push(`${name}: ${url}`);
+    }
+    expect(wrong).toEqual([]);
+    expect(servers).toBeGreaterThan(70);
+    // Meta's registry entry is another server of its own on the same host.
+    expect(toolSourcesFor("meta-mcp", catalog.spec("meta-mcp"))[0]).toMatchObject({
+      url: "https://mcp.facebook.com/ads",
+    });
   });
 
   it("commits no URL that carries a credential", () => {

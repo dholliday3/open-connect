@@ -71,7 +71,7 @@ Connections, tools and grants live in code. Admins can also add MCP and catalog 
 
 ## Providers
 
-Provider settings come from open-connect's own catalog of 160 providers, each written from the provider's docs with its sources recorded ([docs/providers.md](docs/providers.md)). For a name it lacks, Nango's `@nangohq/providers` catalog is a fallback, on by default. That package's repo is under the Elastic License 2.0: if you sell a managed service, review it, and turn the fallback off with `catalog: { nangoFallback: false }` (service: `OPEN_CONNECT_NANGO_FALLBACK=false`). See [design.md §10](docs/design.md#10-the-provider-catalogs).
+Provider settings come from open-connect's own catalog of 168 providers, each written from the provider's docs with its sources recorded ([docs/providers.md](docs/providers.md)). For a name it lacks, Nango's `@nangohq/providers` catalog is a fallback, on by default. That package's repo is under the Elastic License 2.0: if you sell a managed service, review it, and turn the fallback off with `catalog: { nangoFallback: false }` (service: `OPEN_CONNECT_NANGO_FALLBACK=false`). See [design.md §10](docs/design.md#10-the-provider-catalogs).
 
 Every row is tested only against `testing/fake-provider`, which follows each provider's docs. None has been run against the real API. See [what to check first](docs/setup.md#not-yet-run-against-real-providers).
 

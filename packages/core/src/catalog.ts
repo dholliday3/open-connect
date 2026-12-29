@@ -199,6 +199,20 @@ export interface ProviderSpec {
 
 export type ProviderOverrides = Partial<ProviderSpec>;
 
+/**
+ * The MCP server a catalog entry names: `mcp_server_url`, or else `proxy.base_url` joined with
+ * `mcp_endpoint`, the way Nango writes most of its MCP entries. Undefined for an entry that names none.
+ */
+export function catalogMcpUrl(
+  spec: Pick<ProviderSpec, "mcp_server_url" | "mcp_endpoint" | "proxy">,
+): string | undefined {
+  if (spec.mcp_server_url) return spec.mcp_server_url;
+  const base = spec.proxy?.base_url;
+  if (typeof base !== "string" || base === "" || spec.mcp_endpoint === undefined) return undefined;
+  const path = spec.mcp_endpoint.replace(/^\/+/, "");
+  return path === "" ? base : `${base.replace(/\/+$/, "")}/${path}`;
+}
+
 /** Which catalog a provider's entry came from: open-connect's own, or Nango's optional fallback. */
 export type CatalogSource = "open-connect" | "nango";
 

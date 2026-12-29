@@ -588,7 +588,7 @@ URLs that an admin or a provider supplies at runtime (MCP servers and their auth
 
 A provider name resolves in one of two catalogs, both read through `catalog.get(name)` in `packages/core/src/catalog.ts`, so the engine doesn't care which one answered.
 
-1. **open-connect's own catalog** (`packages/core/src/providers/catalog/`), about 160 entries for what a small or mid-sized business or a SaaS company connects: Google Workspace, Microsoft 365, Slack, GitHub, Atlassian, the CRMs, payments and accounting, support desks, and the hosted MCP servers. It is the default, and its entry wins whenever both catalogs have the name. [providers.md](providers.md) lists every entry, generated from the data by `pnpm providers-doc`.
+1. **open-connect's own catalog** (`packages/core/src/providers/catalog/`), about 170 entries for what a small or mid-sized business or a SaaS company connects: Google Workspace, Microsoft 365, Slack, GitHub, Atlassian, the CRMs, payments and accounting, support desks, and the hosted MCP servers. It is the default, and its entry wins whenever both catalogs have the name. [providers.md](providers.md) lists every entry, generated from the data by `pnpm providers-doc`.
 2. **Nango's catalog** (`@nangohq/providers`, pinned), an optional fallback for a name open-connect's catalog lacks. On by default, so existing configs keep working.
 
 One provider's entry comes from one catalog: fields are never merged across the two. A resolved provider carries `source: "open-connect" | "nango"`, which `connect.engine.providerSource(name)`, the admin connector API (`providerSource` on each connector) and the smoke tests' output show.

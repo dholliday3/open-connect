@@ -1,4 +1,4 @@
-import type { ProviderSpec } from "./catalog.js";
+import { catalogMcpUrl, type ProviderSpec } from "./catalog.js";
 import { type McpAuth, openApiAuthProblem } from "./connectors.js";
 import { misplacedKeyProblem } from "./key-placement.js";
 import type { MatchKind } from "./providers/tool-source-match.js";
@@ -80,6 +80,12 @@ const LICENSES: Record<ToolSourceRecord["source"], string> = {
 
 /** When the index was built and from what. */
 export const toolSourcesSnapshot = TOOL_SOURCES_SNAPSHOT;
+
+/** The MCP server a catalog entry names, when it is one fixed URL for everyone (no `${…}` to fill in). */
+export function fixedMcpUrl(spec: ProviderSpec): string | undefined {
+  const url = catalogMcpUrl(spec);
+  return url === undefined || url.includes("${") ? undefined : url;
+}
 
 /** The fixed hosts of the provider's API base URL, or null when a template picks the host (a tenant's subdomain). */
 function baseHosts(spec: ProviderSpec): string[] | null {
@@ -188,8 +194,8 @@ export function rankToolSources(
   const records = indexed.filter(
     (record) => record.kind !== "mcp" || record.provider === undefined || resolves(record.provider),
   );
-  const own = spec.mcp_server_url;
-  if (own && !own.includes("${") && !records.some((r) => r.kind === "mcp" && r.provider === provider)) {
+  const own = fixedMcpUrl(spec);
+  if (own && !records.some((r) => r.kind === "mcp" && r.provider === provider)) {
     records.unshift({
       kind: "mcp",
       source: "catalog",
