@@ -65,9 +65,18 @@ describe("the host's own approval rule", () => {
 
   it("keeps eve's object form, with the request guarded", async () => {
     const prompt = () => "Really?";
-    const { definition } = await ruled((_, base) => ({ prompt, request: base }));
-    const approval = definition.approval as unknown as { prompt: unknown; request: Offered["approval"] };
+    class Rule {
+      prompt = prompt;
+      constructor(readonly request: Offered["approval"]) {}
+      // On the class, not on the object.
+      response() {
+        return { status: "allowed" as const };
+      }
+    }
+    const { definition } = await ruled((_, base) => new Rule(base));
+    const approval = definition.approval as unknown as Rule;
     expect(approval.prompt).toBe(prompt);
+    expect(approval.response()).toEqual({ status: "allowed" });
     expect(await approval.request({ toolName: "issues__save" } as never)).toBe("user-approval");
   });
 

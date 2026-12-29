@@ -438,8 +438,8 @@ describe("an OpenAPI operation eve names otherwise", () => {
       { "/r": { delete: { operationId: "report.delete" } }, "/l": { get: { operationId: "list.all" } } },
       { approval: { default: "always", perTool: { report_delete: "never", "list.all": "never" } } },
     );
-    // listRemoteTools says always for the first, since report_delete could be another's operationId.
-    expect([await ask("report_delete"), await ask("list_all")]).toEqual(["always", "always"]);
+    // The first is set by the name eve shows, as 0.2 had it; the second by an operationId eve changes.
+    expect([await ask("report_delete"), await ask("list_all")]).toEqual(["never", "always"]);
     expect(served.reads).toBe(1);
     const plain = await api("{}", { approval: { default: "never" } });
     expect(await plain.ask("anything")).toBe("never");
@@ -457,6 +457,20 @@ describe("an OpenAPI operation eve names otherwise", () => {
       },
     );
     expect([await ask("a"), await ask("b")]).toEqual(["never", "always"]);
+  });
+
+  it("goes by the last spec it read when it can't read it again", async () => {
+    const { ask, served, clock } = await api(
+      { "/a": { delete: { operationId: "a.b" } }, "/b": { get: { operationId: "a_b" } } },
+      { approval: { default: "never" }, reviewedTools: ["a_b"], newTools: "block" },
+    );
+    const { spec } = served;
+    expect(await ask("a_b", "a.b")).toBe("blocked");
+    for (const body of ["<html>", "<html>", spec]) {
+      served.spec = body;
+      clock.now += 60_000;
+      expect(await ask("a_b", "a.b")).toBe("blocked");
+    }
   });
 
   it("says once, not every minute, that a spec can't be read", async () => {

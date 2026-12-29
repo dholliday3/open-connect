@@ -1057,10 +1057,10 @@ export function toolPolicy(
     const isNew = reviewed !== undefined && !reviewed.has(tool.name);
     const names = settingNames(protocol, tool);
     const modes = names.filter((name) => Object.hasOwn(perTool, name)).map((name) => perTool[name]!);
-    // eve's name for an operation can be another's operationId, so by itself it only makes approval stricter,
-    // unless it is known to be the one name a setting can use for the operation.
-    const onlyName = ids && tool.eveName && !isToolName(tool.name) && !ids.has(tool.eveName);
-    if (modes.length === 0 || !(onlyName || Object.hasOwn(perTool, tool.name))) modes.push(approval.default);
+    // eve's name for an operation can be another's operationId. Unless it's known not to be, a mode under it
+    // only makes approval stricter.
+    const ownName = ids && tool.eveName && !ids.has(tool.eveName);
+    if (modes.length === 0 || !(ownName || Object.hasOwn(perTool, tool.name))) modes.push(approval.default);
     const blocked = (isNew && newTools === "block") || names.some((name) => block.includes(name));
     // A name eve would only probably give it is enough to block it, not to allow it.
     const known = tool.eveName === undefined ? [tool.name] : names;

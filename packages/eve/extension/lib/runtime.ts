@@ -683,7 +683,8 @@ function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector): P
         read.problem = String(error);
         // A YAML spec fails every time it's read: said once, not every minute.
         if (read.problem !== last?.problem) reportTo(connect, error);
-        return [];
+        // What it said before is a better guess than the names alone.
+        return last?.id === id ? last.operations : [];
       },
     ),
   };
@@ -818,8 +819,6 @@ function approvalAnswer(status: unknown): ApprovalStatus {
   throw new TypeError("connectors.approval's policy must answer with an eve approval status.");
 }
 
-const APPROVAL_PARTS = ["request", "prompt", "response"];
-
 /** The host's rule around `base`, refusing the call whenever the rule fails or answers something eve can't take. */
 function withHostRule(
   connector: AvailableConnector,
@@ -851,16 +850,17 @@ function withHostRule(
     if (own === undefined) return base;
     if (typeof own === "function") return guard(own);
     // eve fails every turn, whichever connector it needs, on a definition it can't take.
-    const parts = Object.entries(own ?? {}).filter(([, part]) => part !== undefined);
+    const { request, prompt, response, ...unknown } = own;
+    const optional = [prompt, response].filter((part) => part !== undefined);
     if (
-      typeof own?.request !== "function" ||
-      !parts.every(([key, part]) => APPROVAL_PARTS.includes(key) && typeof part === "function")
+      ![request, ...optional].every((part) => typeof part === "function") ||
+      Object.keys(unknown).length > 0
     ) {
       throw new TypeError(
         "connectors.approval must return an eve approval policy, { request, prompt?, response? } or undefined.",
       );
     }
-    return { ...Object.fromEntries(parts), request: guard(own.request) };
+    return { request: guard(request), ...(prompt ? { prompt } : {}), ...(response ? { response } : {}) };
   } catch (error) {
     return () => denied(error);
   }

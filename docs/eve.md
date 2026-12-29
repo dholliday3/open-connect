@@ -349,19 +349,19 @@ eve keeps an MCP tool's name, so `toolFilter` and `approval.perTool` are read as
 
 So where a connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools`, open-connect reads the spec itself, at most once a minute, and works out eve's name for each operation, `_2` included. Each operation then gets what `listRemoteTools` says of it, which also shows eve's name (`eveName`):
 
-- A setting can use the operationId or eve's name. A block holds for either. A mode under eve's name can only make approval stricter than the default, unless the operation has no operationId a setting could use.
+- A setting can use the operationId or eve's name. When eve's name for one operation is another's operationId (`a.b` and `a_b` in one spec), a mode under it can only make the first stricter.
 - `reviewedTools` goes by operationId, so a new operation that eve gives a reviewed one's name is still new.
-- When eve's name for one operation is another's operationId (`a.b` and `a_b` in one spec), a rule for the second can make the agent ask about the first, or refuse it, where `listRemoteTools` says less. Never the other way round.
+- With such a pair the agent can ask, or be refused, where `listRemoteTools` says less. Never the other way round.
 - With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
 
-**When open-connect can't read the spec**, the name alone decides. It reads JSON only, where eve also takes YAML, and says so once through `onError`.
+**When open-connect can't read the spec**, it goes by the last copy it read, and says so once through `onError`. If it never read one, the name alone decides. It reads JSON only, where eve also takes YAML.
 
 - An operationId eve keeps (`list_invoices`) gets its own mode, or a mode of `writes` asks.
 - A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`.
 - A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
 - Any other name gets `default`. With `newTools: "ask"` that asks before every call.
 
-eve reads the spec on its own, so an operation that changes from `GET` to something else can run unasked for up to a minute.
+eve reads the spec on its own, so a change counts up to a minute late: an operation that turns from `GET` into something else, or a new one that takes a reviewed one's name, can run unasked until then.
 
 A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`).
 
@@ -387,7 +387,7 @@ With a getter, a failure to build (a key that isn't set) becomes a `config_error
 ## Limits
 
 - **`writes` and `newTools: "ask"` trust the server's marking.** An MCP server that marks a tool `readOnlyHint: true` has it run unasked, whatever it does. Use `newTools: "block"` for a server you don't trust that far.
-- **OpenAPI specs in YAML go by eve's names alone.** Then an operation that takes another's name (`a.b` before `a_b`, both `a_b` to eve) gets that one's settings, new or not. Publish a JSON copy for `writes` and `reviewedTools` to work in full.
+- **OpenAPI specs that open-connect can't read (YAML, say) go by eve's names alone.** Then an operation that takes another's name (`a.b` before `a_b`, both `a_b` to eve) gets that one's settings, new or not. Publish a JSON copy for `writes` and `reviewedTools` to work in full.
 - **Very long tool lists.** eve remembers a turn's connectors in at most 1 MB. A connector with 1,000 reviewed tools takes about 0.1 MB, so about eight that size are too many for one person; none is offered then, and it is reported.
 - **One mount per agent.** The connect routes live at a fixed path, `/eve/v1/open-connect/:path`, so a second mount of the package would claim the same route. Put every connection in one mount.
 - **Callers from several sign-ins.** The default principal mapping uses eve's `principalId` for users. If your agent has two authenticators that can issue the same id (for example a Discord snowflake and a Twilio number space that overlap), pass your own `principal` mapping that includes the authenticator, so two people never share a credential. Access-list members match by id the same way.
