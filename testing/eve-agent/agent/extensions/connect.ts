@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import connect from "@dholliday3/open-connect-eve";
 
 export default connect({
@@ -12,6 +13,20 @@ export default connect({
   groups: { team: ["ada", "bob"] },
 
   // The agent has a notes__list tool of its own, and from eve 1.26 a connection called `notes` would claim it.
-  connectors: { connectionName: ({ slug }) => (slug === "notes" ? "notes-app" : slug) },
+  connectors: {
+    connectionName: ({ slug }) => (slug === "notes" ? "notes-app" : slug),
+    // A rule that reads the call's input, for one connector.
+    approval: ({ slug }, base) =>
+      slug !== "ruled"
+        ? undefined
+        : (ctx) => {
+            const { q } = ctx.toolInput as { q?: string };
+            if (q === "theirs") return { type: "denied", reason: "Only its own comments." };
+            if (q === "broken") throw new Error("the rule broke");
+            return base(ctx);
+          },
+    allowJoinedTurns: ({ slug }) => slug === "shared-key",
+    onUnavailable: (problem) => appendFileSync(process.env.UNAVAILABLE_LOG!, `${JSON.stringify(problem)}\n`),
+  },
   audit: { retentionDays: 90 },
 });

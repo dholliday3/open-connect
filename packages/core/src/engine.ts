@@ -27,6 +27,7 @@ import {
 import {
   type ConnectorDefinition,
   type ConnectorFields,
+  checkStoredRules,
   connectorCapability,
   openApiAuthProblem,
   RESERVED_NAMES,
@@ -936,13 +937,18 @@ export function createEngine(options: OpenConnectOptions) {
 
   /**
    * An openapi connector's operations, from its specUrl through the guarded fetch: allowHosts for an
-   * org connector, public addresses only for a personal one. No credential is sent.
+   * org connector, public addresses only for a personal one. No credential is sent. `id`: refuse unless it is
+   * still the connector with this id.
    */
-  async function remoteOperations(connection: string) {
+  async function remoteOperations(connection: string, id?: string) {
+    await ensureDefinitions();
     const loaded = snapshot.connectors.get(connection);
     const specUrl = loaded?.def.specUrl;
     if (!loaded || specUrl === undefined) {
       throw new OpenConnectError("config_error", `Connection "${connection}" has no OpenAPI spec.`);
+    }
+    if (id !== undefined && loaded.def.id !== id) {
+      throw new OpenConnectError("config_error", `Connector "${connection}" points somewhere else now.`);
     }
     const allow = loaded.def.ownerScope === "org" ? allowance : NO_ALLOWANCE;
     const specFetch = options.fetch
@@ -1041,6 +1047,7 @@ export function createEngine(options: OpenConnectOptions) {
   }
 
   function loadConnector(def: ConnectorDefinition) {
+    checkStoredRules(def);
     const { clientSecret, privateKey, config: secretConfig } = connectorSecrets(def);
     const connectionConfig = { ...secretConfig, ...def.connectionConfig };
     const fields: ConnectorFields = {

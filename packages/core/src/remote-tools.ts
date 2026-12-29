@@ -1,4 +1,5 @@
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { eveOperationNames, type SettledApproval } from "./connectors.js";
 import { isRefusal, Refusal } from "./errors.js";
 
 /**
@@ -36,20 +37,31 @@ export interface RemoteToolInfo {
   path?: string;
   /** OpenAPI only: the method is GET or HEAD. */
   readOnly?: boolean;
+  /** OpenAPI only: what eve calls the operation's tool. */
+  eveName?: string;
 }
 
 /** One listed tool, with what open-connect makes of it for this connector. */
 export interface RemoteTool extends RemoteToolInfo {
   /** The name is a tool name as the MCP spec shapes it, so a tool filter and token() can name it. */
   usable: boolean;
-  /** Usable, and the connector's tool filter lets it through. */
+  /** Usable, and the connector's tool filter (and `newTools`) lets it through. */
   allowed: boolean;
+  /** When the caller asks a person before running it. */
+  approval: SettledApproval;
+  /** The connector has `reviewedTools` and this isn't one of them. */
+  new?: true;
 }
 
 export interface RemoteToolList {
   slug: string;
   protocol: "mcp" | "openapi";
   tools: RemoteTool[];
+  /**
+   * Names in the connector's toolFilter, approval.perTool or reviewedTools that the server doesn't list,
+   * such as a tool it renamed. Always empty when the list is `truncated`.
+   */
+  missing: string[];
   /** The server kept paging past MCP_TOOLS_MAX_PAGES (MCP only). */
   truncated: boolean;
   /** Entries left out: an MCP tool with no name, an operation that isn't an object, a path item that is a $ref. */
@@ -251,7 +263,8 @@ export async function listMcpTools(
   }
 }
 
-const METHODS = ["get", "put", "post", "delete", "options", "head", "patch", "trace"] as const;
+// In eve's order, which decides who gets a name two operations would share. eve offers no TRACE.
+const METHODS = ["get", "put", "post", "delete", "patch", "head", "options", "trace"] as const;
 
 /**
  * The operations of a JSON OpenAPI (3.x) or Swagger (2.0) document: operationId, else "METHOD path".
@@ -282,6 +295,7 @@ export function openApiOperations(text: string): { tools: RemoteToolInfo[]; skip
     );
   }
   const tools: RemoteToolInfo[] = [];
+  const named: { tool: RemoteToolInfo; id?: string; method: string; path: string }[] = [];
   let skipped = 0;
   for (const [path, item] of Object.entries(spec.paths)) {
     if (!isRecord(item)) {
@@ -302,15 +316,19 @@ export function openApiOperations(text: string): { tools: RemoteToolInfo[]; skip
         typeof operation.operationId === "string" && operation.operationId !== ""
           ? operation.operationId
           : undefined;
-      tools.push({
+      const tool: RemoteToolInfo = {
         name: operationId ?? `${upper} ${path}`,
         method: upper,
         path,
         readOnly: upper === "GET" || upper === "HEAD",
         ...(typeof operation.summary === "string" ? { title: operation.summary } : {}),
         ...(typeof operation.description === "string" ? { description: operation.description } : {}),
-      });
+      };
+      tools.push(tool);
+      if (method !== "trace") named.push({ tool, method, path, ...(operationId ? { id: operationId } : {}) });
     }
   }
+  const eveNames = eveOperationNames(named);
+  for (const [i, { tool }] of named.entries()) tool.eveName = eveNames[i]!;
   return { tools, skipped };
 }

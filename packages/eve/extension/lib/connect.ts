@@ -3,7 +3,7 @@ import { migrate, postgresStorage } from "@dholliday3/open-connect/postgres";
 import pg from "pg";
 import extension from "../extension.js";
 import type { ConnectExtensionConfig } from "./config.js";
-import { connectRoutePath, eveCallbackOrigins, evePublicUrl, groupsFromAccess } from "./runtime.js";
+import { callHook, connectRoutePath, eveCallbackOrigins, evePublicUrl, groupsFromAccess } from "./runtime.js";
 
 /**
  * Our choice, not a measurement: a token request, a connect route and a lease heartbeat at once. A credential
@@ -100,9 +100,8 @@ function create(c: ConnectExtensionConfig): OpenConnect {
 type OpenConnectOptions = Parameters<typeof openConnect>[0];
 
 /** open-connect's errors never carry a secret, so the default prints them. */
-function report(c: ConnectExtensionConfig, error: Error): void {
-  if (c.onError) c.onError(error);
-  else console.error(`open-connect: ${error.message}`);
+export function report(c: ConnectExtensionConfig, error: unknown): void {
+  callHook(c.onError ?? ((printed) => console.error(`open-connect: ${printed.message}`)), error);
 }
 
 async function build(c: ConnectExtensionConfig): Promise<OpenConnect> {

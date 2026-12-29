@@ -1126,12 +1126,12 @@ describe("self-serve connectors: in use", () => {
       },
       root,
     );
-    expect(await s.connect.connectorPolicy("notes", alice, "search")).toEqual({
+    expect(await s.connect.connectorPolicy("notes", alice, { name: "search" })).toEqual({
       approval: "never",
       dmOnly: false,
       allowed: true,
     });
-    expect(await s.connect.connectorPolicy("notes", alice, "delete")).toEqual({
+    expect(await s.connect.connectorPolicy("notes", alice, { name: "delete" })).toEqual({
       approval: "once",
       dmOnly: false,
       allowed: false,

@@ -96,6 +96,19 @@ describe("client", () => {
     await unavailable(catchAll.connectors.policy("notes", alice));
   });
 
+  it("reads a policy from a service of another version as the stricter one, and refuses a bare tool name", async () => {
+    const older = answering(200, JSON.stringify({ approval: "writes", dmOnly: false, allowed: true }));
+    expect(await older.connectors.policy("notes", alice)).toEqual({
+      approval: "always",
+      dmOnly: false,
+      allowed: true,
+    });
+    const named = older.connectors.policy("notes", alice, "search" as never);
+    await expect(named).rejects.toMatchObject({ code: "bad_request" });
+    const list = { slug: "notes", protocol: "mcp", tools: [], truncated: false, skipped: 0 };
+    await unavailable(answering(200, JSON.stringify(list)).connectors.tools("notes", alice));
+  });
+
   it("maps the probe and tool-list routes' refusals and fails closed on a bad shape", async () => {
     const refused = answering(
       403,
@@ -121,7 +134,7 @@ describe("client", () => {
         return Response.json(
           sent.url?.endsWith("/probe")
             ? { authRequired: false, authorizationServers: [], suggestion: { kind: "no_auth", message: "" } }
-            : { slug: "a/b", protocol: "mcp", tools: [], truncated: false, skipped: 0 },
+            : { slug: "a/b", protocol: "mcp", tools: [], missing: [], truncated: false, skipped: 0 },
         );
       },
     });

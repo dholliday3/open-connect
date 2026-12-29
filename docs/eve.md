@@ -18,7 +18,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 pnpm add @dholliday3/open-connect-eve
 ```
 
-`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`open-connect` and `open-connect-eve`).
+`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24.
 
 ## 2. Mount it
 
@@ -234,7 +234,7 @@ Refusals become eve's errors, with open-connect's own message, which never carri
 | `not_connected`, `reconsent_required`, `missing_scope` | eve asks the person to connect (`ConnectionAuthorizationRequiredError`) | final `ConnectionAuthorizationFailedError`: an admin connects the shared credential |
 | `not_granted` | final | final |
 | `provider_error`, `unavailable` | retryable | retryable |
-| the adapter's own: `principal_required` (no principal for this caller), `config_error` (eve's callback origin isn't in `allowedReturnOrigins`), `turn_steered` (another person joined the turn; shared token only) | final | final |
+| the adapter's own: `principal_required` (no principal for this caller), `config_error` (eve's callback origin isn't in `allowedReturnOrigins`), `turn_steered` (another person joined the turn, [unless you allow it](#turns-other-people-join); shared token only) | final | final |
 
 The failed error's `reason` is the code. Right after a sign-in every refusal is final, so eve never loops. A person who declines at Linear ends the sign-in with the provider's code, such as `access_denied`.
 
@@ -242,9 +242,23 @@ The failed error's `reason` is the code. Right after a sign-in every refusal is 
 
 A tool with `token: "bot"` or `"app"` uses one credential held by `app:app`. The grant check still applies to whoever called the agent; a turn with no caller (a schedule) is checked as `app:app`, so grant `app:app` for scheduled use. A refusal never sends a sign-in: an admin connects the shared credential once, with a link made by `connect.connectUrl({ connection, principal: APP_PRINCIPAL })`. With `allowBearerLinks`, that link connects whoever opens it as everyone's credential, so hand it to the admin directly.
 
+### Turns other people join
+
+Where a channel lets one person's message join another's running turn (eve's `turnPolicy: { mode: "steer", principal: "retain" }`), open-connect refuses a shared token with `turn_steered` until the caller writes again, since someone else may be steering the call. `allowJoinedTurns` lets the turn go on when the caller and everyone who joined may use the tool:
+
+```ts
+eveConnections: { linear: { tool: "linear.triage", url, description, allowJoinedTurns: true } },
+connectors: { allowJoinedTurns: ({ slug }) => slug === "linear" }, // or true for every shared connector
+```
+
+- Each person is mapped with `principal` and must hold the same grant. If one of them doesn't, or can't be identified, the call is refused as before.
+- A person's own credential is never used in such a turn: eve refuses it, and open-connect does for one eve sends as a header.
+- The check runs when eve asks for the token. eve can keep one for the rest of the turn ([why](../packages/eve/README.md#how-a-token-is-asked-for)), so someone who joins after the first call isn't checked until the next turn.
+- The audit event names the caller, not the people who joined.
+
 ## Self-serve connectors
 
-Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or `connectors: { includePersonal, filter, connectionName }`, and every turn the agent gets the connectors the caller may use, as `connect__<slug>` (`<slug>` from eve 1.26, [below](#names-from-eve-126)). A connector with a name one of `eveConnections` already uses is left out and reported to `onError`.
+Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no entry each. Set `connectors: true` in the mount, or an object with [any of its options](../packages/eve/README.md#connectors), and every turn the agent gets the connectors the caller may use, as `connect__<slug>` (`<slug>` from eve 1.26, [below](#names-from-eve-126)). A connector with a name one of `eveConnections` already uses is left out and [reported](#connectors-something-is-wrong-with).
 
 | Connector | eve connection |
 |---|---|
@@ -254,14 +268,62 @@ Connectors an admin stores at runtime ([self-serve.md](self-serve.md)) need no e
 | `id` | `instanceKey: "open-connect:<slug>:<id>"`, which changes when the connector is re-created, repointed, or given a new `identity` or `exactScopes` ([self-serve.md](self-serve.md#the-model)) |
 | `authMode: "user"` | interactive auth on the caller's own credential, like a `token: "user"` tool |
 | `authMode: "app"` | app-scoped auth on the shared credential, checked against the caller's grant |
-| `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names |
+| `toolFilter` | `tools` (MCP) or `operations` (OpenAPI). eve takes an allow list or a block list, so an allow list drops the names its block list also names. With `newTools: "block"` it is always an allow list, of the reviewed tools |
 | `mcpAuth` | `auth` for a bearer key, `headers` for any other header or for no sign-in. `headers` runs `connect.token()` too, so the grant check and the audit event stay |
-| `approval` | `approval`: a policy that reads the tool's name after `connect__<slug>__` (or `<slug>__`, from eve 1.26) and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`). A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
+| `approval` | `approval`: a policy that reads the tool's name after `connect__<slug>__` (or `<slug>__`, from eve 1.26) and runs eve's `always()`, `once()` or `never()` for its mode (`perTool`, else `default`, with [`newTools`](self-serve.md#tools-nobody-has-reviewed) worked in). Mode `writes` is `never()` for a tool eve says the server marks `readOnlyHint: true`, and `always()` for any other. A tool name that isn't this connection's asks every time. OpenAPI names: [below](#approval-and-eves-openapi-names) |
 | `dmOnly` | left out unless `ctx.conversation.space.type` is `"direct"`; a conversation eve doesn't describe counts as shared |
 
-It also leaves out a shared (`app`) connector whose credential nobody connected, and personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call.
+It also leaves out personal connectors unless you pass `includePersonal: true`. The reason: eve calls a connector's MCP server, spec URL and API with its own fetch, not open-connect's guarded one (no address pinning, no allowHosts), so a person's own connector could point the agent's network requests at an internal address. Turn it on only where the agent's host can reach nothing private. The same holds for org connectors: open-connect checked their MCP and spec URLs when the admin saved them, but eve's fetch resolves the name again on each call.
 
-What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter; the audit event records it. The list is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn; errors go to `onError`.
+What still happens on each tool call: `connect.token()` with the grant check, the scope check, refresh and an audit event, exactly as for a tool in code. eve's token callback isn't told which tool is being called, so the request says `toolFilterEnforced: true` instead, which open-connect accepts in-process only, because the same definition gave eve the filter; the audit event records it. The list is read once per turn through `ctx.memo`. A mapping that refuses or throws, or a list that can't be read, gives no connectors for that turn rather than a failed turn, and what went wrong is reported (below).
+
+### Your own approval rule
+
+A connector's settings go by tool name. For a rule that depends on the call's input or its caller, give `connectors.approval`. It gets the whole connector and `base`, the policy open-connect would have used, and returns an eve approval policy:
+
+```ts
+connectors: {
+  approval: (connector, base) => {
+    if (connector.slug !== "tickets") return undefined; // open-connect's own policy
+    return async (ctx) => {
+      const bot = ctx.session.auth.current?.principalType !== "user";
+      if (bot && ctx.toolName.endsWith("__delete_ticket")) {
+        return { type: "denied", reason: "Only a person can ask for a delete." };
+      }
+      return base(ctx);
+    };
+  },
+},
+```
+
+- **Your answer is final.** A policy that answers `"not-applicable"` skips an approval the connector asks for, so end with `base(ctx)`. `undefined`, from the rule or its policy, means `base`.
+- **A blocked tool stays blocked** whatever you answer, by the connector's filter or `newTools: "block"`.
+- **It fails closed.** If the rule or its policy throws, or answers something eve can't take (a promise from the rule itself, say), the call is denied, the model is told that this agent's rule failed, and the error goes to `onError`.
+- **eve's object form works too** (`{ request, prompt, response }`), for your own prompt or for who may answer it. eve handles an error in those two itself.
+- `listRemoteTools` and `connectorPolicy` don't know about your rule: they report the connector's settings.
+- An `eveConnections` entry has its own `approval`.
+
+### Connectors something is wrong with
+
+A connector that quietly disappears is hard to notice, so each problem is told once a turn, to `connectors.onUnavailable` if you give it and otherwise to `onError` (which prints by default):
+
+```ts
+connectors: {
+  onUnavailable: ({ connector, reason, message, offered }) => alertOps(connector?.slug, reason, message),
+},
+```
+
+| `reason` | What happened |
+|---|---|
+| `not_connected`, `reconsent_required` | nobody connected a shared (`app`) connector, or its credential no longer works |
+| `config_error` | a name eve can't take or one in use, a connector open-connect can't load, a provider with no address to call, a function of the mount's that threw, or open-connect's own configuration |
+| `unavailable` | the database, or the mapping from eve's caller to a principal, failed. `connector` is left out: no connector could be offered |
+
+- **A shared connector that isn't connected is still offered** (`offered: true`), so eve tells the model why its tools can't be used and the agent can say so. Leave it out instead with `offerDisconnected: false`.
+- **Its name counts too.** A shared connector that isn't connected gives way to one that works, but on eve 1.26 and later it still can't share a name with the agent's own tools or connections ([below](#names-from-eve-126)).
+- **Not reported:** what is left out on purpose, by a grant, `dmOnly`, `filter` or `includePersonal`; and a person who hasn't connected their own account, whom eve asks. A connector open-connect can't load is reported in every turn, whoever is asking.
+- The turn doesn't wait for your callback, and an error in it goes to `onError`.
+- The mount's functions (`filter`, `connectionName`, `approval`, `allowJoinedTurns`) answer at once. A promise counts as a failure.
 
 ### Names from eve 1.26
 
@@ -277,20 +339,32 @@ You choose the names in `eveConnections`. For self-serve connectors, `connection
 connectors: { connectionName: ({ slug }) => `oc-${slug}` },
 ```
 
-A call waiting for an approval or a sign-in when a name changes has to be asked for again. eve takes at most 64 characters, so a prefix leaves out a connector whose slug is too long for it, reported to `onError`.
+A call waiting for an approval or a sign-in when a name changes has to be asked for again. eve takes at most 64 characters, so a prefix leaves out a connector whose slug is too long for it, which is [reported](#connectors-something-is-wrong-with).
 
-One more change on the way, from eve 1.25: when another person answers a question the agent asked in someone's turn, eve counts them as having joined it, so a tool on the shared credential is refused (`turn_steered`) until the caller sends a message.
+One more change on the way, from eve 1.25: when another person answers a question the agent asked in someone's turn, eve counts them as having joined it, so a tool on the shared credential is refused (`turn_steered`) until the caller sends a message, or [checked for each of them](#turns-other-people-join) if you allow it.
 
 ### Approval and eve's OpenAPI names
 
-eve 1.9.0 keeps an MCP tool's name, so `perTool` is read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). The approval policy sees only eve's name, not the operationId, so for an OpenAPI connector:
+eve keeps an MCP tool's name, so `toolFilter` and `approval.perTool` are read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). An operation with no `operationId` is named by its method and path (`get_invoices_id`). The approval policy sees only eve's name, not the operationId or the method.
 
-- An operationId eve keeps (`list_invoices`) gets its own mode.
-- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`: another operation's own ID could be `invoices_delete`, so a renamed name can make approval stricter than the default, never looser.
+So where a connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools`, open-connect reads the spec itself, at most once a minute, and works out eve's name for each operation, `_2` included. Each operation then gets what `listRemoteTools` says of it, which also shows eve's name (`eveName`):
+
+- A setting can use the operationId or eve's name. When eve's name for one operation is another's operationId (`a.b` and `a_b` in one spec), a mode under it can only make the first stricter.
+- `reviewedTools` goes by operationId, so a new operation that eve gives a reviewed one's name is still new.
+- With such a pair the agent can ask, or be refused, where `listRemoteTools` says less. Never the other way round. Beside `reviewedTools`, an allow list needs the operationId of an operation eve names with `_2`.
+- With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
+
+**When open-connect can't read the spec**, it says so once through `onError`, and the name alone decides. If it read the spec before, that copy counts too, and the stricter answer holds. It reads JSON only, where eve also takes YAML.
+
+- An operationId eve keeps (`list_invoices`) gets its own mode, or a mode of `writes` asks.
+- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`.
 - A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
-- Any other name gets `default`.
+- With both an allow list and a block list, a name eve could give a blocked operation asks before every call.
+- Any other name gets `default`. With `newTools: "ask"` that asks before every call.
 
-A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`). An operationId eve keeps is trusted as the spec's own: a spec that has both `a.b` and `a_b`, with `a.b` first, gives `a.b` the name `a_b` and so the mode set for `a_b`. The tool filter isn't affected: eve matches `operations` against the operationId as well as its own name.
+eve reads the spec on its own, so a change counts up to a minute late: an operation that turns from `GET` into something else, or a new one that takes a reviewed one's name, can run unasked until then.
+
+A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`).
 
 ## Wiring it by hand
 
@@ -309,9 +383,12 @@ export default defineMcpClientConnection({
 });
 ```
 
-With a getter, a failure to build (a key that isn't set) becomes a `config_error` refusal on the token request, not a crash at load. `connectorConnections(getConnect, ctx, options)` takes one too. The pieces for a host that builds its own connector set: `connectorConnection(connect, connector, { principal?, connectionName?, description?, mounted? })`, `approvalFor(connector, connectionName?, { mounted? })`, `allowedIn(connector, spaceType)`, `toolFilterFor(connector)`, and `eveCallbackOrigins()` for `allowedReturnOrigins`.
+With a getter, a failure to build (a key that isn't set) becomes a `config_error` refusal on the token request, not a crash at load. `connectorConnections(getConnect, ctx, options)` takes one too. The pieces for a host that builds its own connector set: `connectorConnection(connect, connector, { principal?, connectionName?, description?, mounted?, approval?, allowJoinedTurns? })`, `approvalFor(connector, connectionName?, { mounted?, operations? })`, `allowedIn(connector, spaceType)`, `toolFilterFor(connector)`, and `eveCallbackOrigins()` for `allowedReturnOrigins`.
 
 ## Limits
 
+- **`writes` and `newTools: "ask"` trust the server's marking.** An MCP server that marks a tool `readOnlyHint: true` has it run unasked, whatever it does. Use `newTools: "block"` for a server you don't trust that far.
+- **OpenAPI specs that open-connect can't read (YAML, say) go by eve's names alone.** Then an operation that takes another's name (`a.b` before `a_b`, both `a_b` to eve) gets that one's settings, new or not. Publish a JSON copy for `writes` and `reviewedTools` to work in full.
+- **Very long tool lists.** eve remembers a turn's connectors in at most 1 MB. A connector with 1,000 reviewed tools takes about 0.1 MB, so about eight that size are too many for one person; none is offered then, and it is reported.
 - **One mount per agent.** The connect routes live at a fixed path, `/eve/v1/open-connect/:path`, so a second mount of the package would claim the same route. Put every connection in one mount.
 - **Callers from several sign-ins.** The default principal mapping uses eve's `principalId` for users. If your agent has two authenticators that can issue the same id (for example a Discord snowflake and a Twilio number space that overlap), pass your own `principal` mapping that includes the authenticator, so two people never share a credential. Access-list members match by id the same way.

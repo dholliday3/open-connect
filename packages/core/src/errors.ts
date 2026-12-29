@@ -6,6 +6,8 @@ export interface RefusalDetails {
   missingScopes?: string[];
   providerStatus?: number;
   providerError?: string;
+  /** `principal` passed, and someone in the request's `alsoFor` didn't. */
+  alsoFor?: true;
 }
 
 /** A token request that was refused. The message says what failed and what to do. */
@@ -16,6 +18,7 @@ export class Refusal extends Error {
   readonly missingScopes?: string[];
   readonly providerStatus?: number;
   readonly providerError?: string;
+  readonly alsoFor?: true;
 
   constructor(code: RefusalCode, message: string, details: RefusalDetails = {}) {
     super(message);
@@ -24,6 +27,7 @@ export class Refusal extends Error {
     if (details.missingScopes !== undefined) this.missingScopes = details.missingScopes;
     if (details.providerStatus !== undefined) this.providerStatus = details.providerStatus;
     if (details.providerError !== undefined) this.providerError = details.providerError;
+    if (details.alsoFor !== undefined) this.alsoFor = details.alsoFor;
   }
 
   toJSON(): { code: RefusalCode; message: string } & RefusalDetails {
@@ -34,6 +38,7 @@ export class Refusal extends Error {
       ...(this.missingScopes !== undefined && { missingScopes: this.missingScopes }),
       ...(this.providerStatus !== undefined && { providerStatus: this.providerStatus }),
       ...(this.providerError !== undefined && { providerError: this.providerError }),
+      ...(this.alsoFor !== undefined && { alsoFor: this.alsoFor }),
     };
   }
 }

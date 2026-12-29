@@ -20,7 +20,7 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `name`, `description` | shown to people; up to 100 and 1000 characters (our choice) |
 | `protocol` | `mcp` or `openapi` |
 | `url` | `mcp`: the MCP server URL. Leave it out to use a catalog MCP entry's own (`provider: "linear-mcp"`) |
-| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below. open-connect fetches it only for `listRemoteTools` (below), through the guarded fetch and with no credential |
+| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below. open-connect fetches it for `listRemoteTools` (below), and for an eve agent's approvals where the connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools` ([eve.md](eve.md#approval-and-eves-openapi-names)), through the guarded fetch and with no credential |
 | `provider` | a catalog provider whose sign-in the connector reuses. `mcp`: a catalog MCP entry (default `mcp-generic`). `openapi`: required; any auth mode a connection in code runs (`OAUTH2`, `OAUTH2_CC`, `API_KEY`, `BASIC`, `JWT`, `TWO_STEP`, `SIGNATURE`, `BILL`, `OAUTH1`, `TBA`, `NONE`, `APP`), with the same limits ([auth modes](#auth-modes)) |
 | `mcpAuth` | `mcp` with a `url` only: the server doesn't use OAuth. `{ type: "key", headers? }` or `{ type: "none" }` ([below](#mcp-servers-with-a-key-or-no-sign-in)). Left out, the connector signs in with MCP OAuth |
 | `connectionConfig` | values for the catalog's `${connectionConfig.*}` templates (a subdomain, a host name, a region), fixed for the connector. Only the keys the provider's templates use, each checked for where it lands ([below](#connectionconfig)). At most 16 keys (our choice; the pinned catalog's most is 4) of up to 64 characters, values up to 8000 printable ASCII characters (our choice). A secret key ([below](#secret-values)) is sealed and never returned; `null` removes a stored one |
@@ -31,8 +31,10 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration (not with an [`OAUTH2` MCP entry](#mcp-servers-with-a-key-or-no-sign-in)). The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret`. It is never copied into a connect flow or a credential: every code exchange and refresh reads the connector's current secret, so rotating or removing it takes effect for every credential at once |
 | `authorizationServer` | `mcp` with a `clientSecret`: required, except with an `OAUTH2` MCP entry, which refuses it. The issuer URL the client is registered with. A connect is refused when the MCP server's metadata names another, so the secret only ever goes to this issuer |
 | `scopes` | provider scopes the tool needs; asked for at consent |
-| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). Names match exactly and case-sensitively, so prefer `allow`: a `block` list misses a tool the server adds later or names differently (`Delete` beside `delete`) |
-| `approval` | `{ default: "always" \| "once" \| "never", perTool? }`, default `{ default: "always" }`. Stored only; the caller enforces it |
+| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). For OpenAPI, the `operationId` or [eve's name for it](eve.md#approval-and-eves-openapi-names); prefer the `operationId`. Names match exactly and case-sensitively, so a `block` list alone misses a tool the server adds later or names differently (`Delete` beside `delete`): use `allow`, or `reviewedTools` |
+| `approval` | `{ default, perTool? }`, each mode `always`, `once`, `writes` or `never` ([below](#when-a-tool-asks)); default `{ default: "always" }`. Stored only; the caller enforces it |
+| `reviewedTools` | the remote tools someone has seen and set the rules above for; a settings page sends the `usable` names it listed. Any other tool is new ([below](#tools-nobody-has-reviewed)). Left out, no tool counts as new |
+| `newTools` | `ask` (default), `block` or `allow`: what happens to a new tool. Only with `reviewedTools` |
 | `dmOnly` | default `true` when `authMode` is `user`. Stored only; the caller enforces it |
 | `allowedGroups` | the groups (from your `groups` resolver) granted `connector:<slug>` |
 | `ownerScope`, `owner` | `org` (default) or `user` with `owner` a user principal: a personal connector, for its owner only |
@@ -57,6 +59,48 @@ A save that changes where tokens come from or which credentials pass (`protocol`
 - A Google service account acting as each person (`impersonate`, domain-wide delegation per user): it is a function, which only code can set. A connector's service account acts as itself, or as its `delegatedAccessEmailAddress`.
 - Slack's app manifest sync and configuration token (`connect.slack.syncManifest`, `saveConfigToken`): code only, as they read the tools in code and name the app (`slackAppId`); called with a connector's slug they are refused with `config_error`.
 - Scopes on a provider whose credential is typed in a form (`API_KEY`, `BASIC`, `TWO_STEP`, `JWT`, `SIGNATURE`, `BILL`, `TBA`) or on `NONE`, and a client on one (except `TBA`, whose client is the consumer pair).
+
+### When a tool asks
+
+| Mode | Asks a person |
+|---|---|
+| `always` | before every call |
+| `once` | before the first call of a session |
+| `writes` | before every call to a tool that isn't marked read-only. A tool is read-only when its MCP server says `readOnlyHint: true`, or it is an OpenAPI `GET` or `HEAD`. One the server says nothing about asks |
+| `never` | never |
+
+`readOnlyHint` is the server's word, not a guarantee, so use `writes` only for a server you trust to mark its tools truthfully. Where two modes meet, the result asks whenever either would: `once` and `writes` together are `always`.
+
+### Tools nobody has reviewed
+
+`toolFilter` and `approval.perTool` go by name. When a vendor renames `delete_issue` to `DeleteIssue`, a rule for the old name no longer covers it. `reviewedTools` closes that gap: it lists the tools someone has seen, and any tool that isn't on it is new, even if another field names it.
+
+```ts
+await connect.admin.saveConnector(
+  {
+    ...connector, // the whole connector, as you save it
+    toolFilter: { block: ["delete_issue"] },
+    approval: { default: "never", perTool: { save_issue: "always" } },
+    reviewedTools: tools.filter((tool) => tool.usable).map((tool) => tool.name), // from listRemoteTools
+    newTools: "ask",
+  },
+  admin,
+);
+```
+
+| `newTools` | A new tool |
+|---|---|
+| `ask` | asks before every call, unless it's marked read-only: then it follows its approval mode, except that `once` becomes `always` |
+| `block` | isn't offered, and `token()` refuses a request that names it |
+| `allow` | is treated like any other, and `listRemoteTools` still marks it `new` |
+
+- **A save sends the whole connector**, so one that leaves `reviewedTools` out removes the list: teach your settings page the two fields before you use them. `newTools` without a list is refused.
+- **Before anyone can list the tools** (a `user` connector nobody has connected), send `reviewedTools: []`: every tool is new.
+- **A name open-connect can't use** (`usable: false`: `GET /x`, `bad name`) can't be on the list, so such a tool is always new.
+- **`listRemoteTools`** shows a rename: the new names are marked `new`, and the old ones are in `missing`.
+- The list doesn't change the connector's `id`: nobody connects again.
+
+`listAvailableConnectors` returns `toolFilter` and `approval` with `newTools` already worked in, so a caller that enforces those two by tool name enforces it too (for OpenAPI by `operationId`, and with rules that name operations so), and `reviewedTools` and `newTools` as they are. `admin.getConnector` returns the admin's own settings.
 
 ## Auth modes
 
@@ -192,8 +236,8 @@ open-connect hands out tokens; it never runs a tool and never sees a channel. So
 |---|---|
 | Who may use the connector (`allowedGroups`, owner) | open-connect: the grant check in `token()` |
 | Scopes | open-connect: the scope check |
-| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed, or when the connector has a filter and the request names no `remoteTool`. A `remoteTool` must be a tool name (1 to 128 letters, digits, `_`, `-` or `.`), and the token's audit event records it. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for. One exception, in the library only: a request with `toolFilterEnforced: true` and no `remoteTool` isn't refused for naming none, since the caller says it gave the filter to its runtime itself. The eve bridge sets it, because eve's token callback is told no tool name; the service and the client never send it |
-| `approval` | the caller: ask the person before running the tool. Read it with `connectorPolicy` |
+| `toolFilter` | open-connect refuses the token (`not_granted`) when the request's `remoteTool` is blocked or not allowed (or new, with `newTools: "block"`), or when the connector has a filter and the request names no `remoteTool`. A `remoteTool` must be a tool name (1 to 128 letters, digits, `_`, `-` or `.`), and the token's audit event records it. The token still reaches the whole server, so the caller must also keep the model to the tools it asked for. One exception, in the library only: a request with `toolFilterEnforced: true` and no `remoteTool` isn't refused for naming none, since the caller says it gave the filter to its runtime itself. The eve bridge sets it, because eve's token callback is told no tool name; the service and the client never send it |
+| `approval`, `newTools: "ask"` | the caller: ask the person before running the tool. Read it with `connectorPolicy` or `listRemoteTools` |
 | `dmOnly` | the caller: run the connector only in a direct message. Read it with `connectorPolicy` |
 | `identity` | open-connect, at the OAuth callback, before the credential is stored |
 | `exactScopes` | open-connect, at the callback and at every refresh |
@@ -231,15 +275,16 @@ await connect.admin.probeMcp("https://mcp.notes.example/mcp", { actor: { type: "
 // A person's side.
 await connect.listAvailableConnectors({ type: "user", id: "alice" });
 // [{ slug, name, description?, protocol, authMode, status: "connected" | "not_connected" | "reconsent_required",
-//    canConnect, id, ownerScope, url?, specUrl?, baseUrl?, toolFilter?, approval, dmOnly,
+//    canConnect, id, ownerScope, url?, specUrl?, baseUrl?, toolFilter?, approval, reviewedTools?, newTools?, dmOnly,
 //    credential?: { scopes, connectedAt, refreshedAt, expiresAt } }]
-await connect.listRemoteTools("notes", alice); // { slug, protocol, tools: [{ name, title?, description?, annotations?, usable, allowed }], truncated, skipped }
+await connect.listRemoteTools("notes", alice); // { slug, protocol, tools: [{ name, title?, description?, annotations?, eveName?, usable, allowed, approval, new? }], missing, truncated, skipped }
 await connect.connectUrl({ connection: "notes", principal: alice }); // the usual connect link; not_granted unless alice may use it
 await connect.connections.revoke("notes", alice); // the usual disconnect
 
 // Each tool call.
 await connect.token({ connection: "notes", principal: alice, tool: "notes", remoteTool: "search_notes" });
-await connect.connectorPolicy("notes", alice, "search_notes"); // { approval, dmOnly, allowed }
+await connect.connectorPolicy("notes", alice, { name: "search_notes", readOnly: true }); // { approval, dmOnly, allowed }
+// approval is "always", "once" or "never": mode "writes" is settled by readOnly (the tool is marked read-only). Left out, it may write.
 // connectorPolicy refuses not_granted unless alice may use "notes", the same answer as for no such connector.
 ```
 
@@ -272,9 +317,13 @@ Who may probe: an admin; with `allowUserConnectors`, anyone, under a personal co
 `connect.listRemoteTools(slug, principal, { caller?, refusalLinks? })` lists what the connector's server offers, for anyone who may use the connector (the same grant and scope checks as `token()`, and `not_granted` for one they may not use, the same answer as for no connector of that name). It is audited as `list_remote_tools`.
 
 - **MCP:** open-connect gets the principal's (or, for an `app` connector, the shared) token through the normal token path, then speaks MCP over streamable HTTP itself: `initialize`, `notifications/initialized`, then `tools/list`, following `nextCursor` for at most `MCP_TOOLS_MAX_PAGES` (10, our choice) pages, then a best-effort `DELETE` of the session. Each answer may be JSON or an SSE stream, and is capped at `MCP_TOOLS_MAX_BYTES` (2 MiB after decompression, our choice). `truncated` says the server kept paging; a repeated cursor stops it too. eve 1.9.0 reads up to 100 pages and fails the connection past that, so a listing marked `truncated` may leave out tools eve offers; a filter can still name them. The token never leaves open-connect: an error names an HTTP status or a JSON-RPC error code, never the server's message, which could echo the request.
-- **OpenAPI:** open-connect fetches `specUrl` through the guarded fetch with no credential, at most `OPENAPI_MAX_BYTES` (16 MiB, our choice). JSON only: a spec that isn't JSON (YAML, say) is refused with `provider_error`, because open-connect has no YAML parser and won't add one for this. Each operation is listed by `operationId`, else `METHOD /path`, with its `summary`, `method`, `path` and `readOnly` (GET or HEAD).
+- **OpenAPI:** open-connect fetches `specUrl` through the guarded fetch with no credential, at most `OPENAPI_MAX_BYTES` (16 MiB, our choice). JSON only: a spec that isn't JSON (YAML, say) is refused with `provider_error`, because open-connect has no YAML parser and won't add one for this. Each operation is listed by `operationId`, else `METHOD /path`, with its `summary`, `method`, `path`, `readOnly` (GET or HEAD) and `eveName`, what eve calls its tool.
 
-Each tool says `usable` (its name is a tool name, so a filter and `token()` can name it; `GET /x` and `bad name` aren't) and `allowed` (usable, and the tool filter lets it through). The filter decides only what is reported here: listing shows every tool. MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) are the server's hints, not guarantees. Entries open-connect can't list are counted in `skipped`: an MCP tool with no name, an operation that isn't an object, and an OpenAPI path item that is a `$ref` (not followed; eve 1.9.0 doesn't follow it either, so it offers no tool for it).
+Each tool says `usable` (its name is a tool name, so a filter and `token()` can name it; `GET /x` and `bad name` aren't), `allowed` (usable, and the tool filter and `newTools` let it through), `approval` (`always`, `once` or `never`, with `writes` settled by the tool's own marking) and `new: true` (the connector has `reviewedTools` and this isn't on it). These are the answers `connectorPolicy` gives and the eve bridge enforces. Three exceptions. A setting under eve's name for an operation counts in full here and in eve, but `token()` and `connectorPolicy` are told only the `operationId`, so there it can only make things stricter: an `allow` list for them needs the `operationId`. A tool with no usable name is never `allowed` here, but the bridge goes by its settings all the same. For OpenAPI the bridge can be stricter where eve gives one operation another's name, and goes by eve's names alone when the spec isn't JSON ([eve.md](eve.md#approval-and-eves-openapi-names)). They decide only what is reported here: listing shows every tool.
+
+`missing` lists the names in `toolFilter`, `approval.perTool` and `reviewedTools` that the server doesn't list, so a health check or a settings page can show a rename. It is empty when the list is `truncated`, since a tool may be on a page that wasn't read. For OpenAPI, a name eve gives an operation counts as listed too.
+
+MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) are the server's hints, not guarantees. Entries open-connect can't list are counted in `skipped`: an MCP tool with no name, an operation that isn't an object, and an OpenAPI path item that is a `$ref` (not followed; eve 1.9.0 doesn't follow it either, so it offers no tool for it).
 
 ## Tool sources
 
@@ -401,7 +450,7 @@ What it guarantees: open-connect never stores or hands out a token whose reporte
 | List, read, save, delete connectors | `admin.listConnectors`, `getConnector`, `saveConnector`, `deleteConnector` | `GET`, `GET /:slug`, `PUT /:slug`, `DELETE /:slug` under `/v1/connectors` | `connectors.list`, `.get`, `.save`, `.delete` |
 | Providers, and the tool sources known for each ([above](#tool-sources)) | `admin.listProviders()`, `admin.toolSources(provider)` | `GET /v1/providers`, `GET /v1/providers/:name/tool-sources` | `providers.list(actor)`, `providers.toolSources(name, actor)` |
 | Probe an MCP URL before saving | `admin.probeMcp(url, { actor })` | `POST /v1/connectors/probe` | `connectors.probe(url, actor)` |
-| Preview a connector's tools to set the filter | `listRemoteTools(slug, principal)` (an admin who may use it) | `POST /v1/connectors/:slug/tools` | `connectors.tools(slug, principal)` |
+| Preview a connector's tools to set the filter and `reviewedTools`, and see renames | `listRemoteTools(slug, principal)` (an admin who may use it) | `POST /v1/connectors/:slug/tools` | `connectors.tools(slug, principal)` |
 | Connect a shared (`app`) connector | `connectUrl({ connection, principal: APP_PRINCIPAL })` | `POST /v1/connect-url` | `connectUrl` |
 | **User settings UI** | | | |
 | My connectors, status, policy | `listAvailableConnectors(principal)` | `POST /v1/connectors/available` | `connectors.available(principal)` |
@@ -425,7 +474,7 @@ Connect links are made when asked for, not in the listing, so listing creates no
 | `GET /v1/providers` | `manageConnectors` | `?actor=` (an admin) | `{ snapshot, providers }` ([tool sources](#tool-sources)) |
 | `GET /v1/providers/:name/tool-sources` | `manageConnectors` | `?actor=` (an admin) | `{ provider, source, toolSources, snapshot }`; 404 `{ error: "provider_not_found" }` |
 | `POST /v1/connectors/available` | `connectors` | `{ principal }` | `{ connectors }` |
-| `GET /v1/connectors/:slug/policy` | `connectors` | `?principal=user:alice&remoteTool=` | `{ approval, dmOnly, allowed }`; 403 `not_granted` unless the principal may use the connector, whether or not it exists |
+| `GET /v1/connectors/:slug/policy` | `connectors` | `?principal=user:alice&remoteTool=search&readOnly=true` (`readOnly` only with `remoteTool`; default false) | `{ approval, dmOnly, allowed }`; 403 `not_granted` unless the principal may use the connector, whether or not it exists |
 | `POST /v1/connectors/probe` | `manageConnectors` | `{ actor, url, ownerScope? }` | `McpProbe`; 403 `not_granted` unless the actor is an admin, or may make a personal connector |
 | `POST /v1/connectors/:slug/tools` | `connectors` | `{ principal }` | `RemoteToolList`; 403 `not_granted` unless the principal may use the connector, whether or not it exists; 409 `not_connected` before they connect, with a connect link only for a `refusalLinks` caller (audited as `connect_url`, as for `/v1/token`) |
 | `DELETE /v1/connections/:slug` | `connectors` | `?principal=` | `{ deleted, revokedAtProvider }`: one person's disconnect |
@@ -450,9 +499,9 @@ Caller config:
 - `connectors: true` lets the caller use every connector the way it uses its `connections`: tokens, links, the tool list, the connection list and revokes. `connections` may then be empty.
 - `manageConnectors: true` lets the caller call the admin routes. The service has no session for the person, so it trusts the caller to name the actor truthfully; the actor still needs `open-connect:admin` from the config (or owns the personal connector). Give it only to a caller that authenticates its users, like your web UI's backend.
 - A refused call is `403 not_granted` and audited with the caller.
-- `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 943,996 bytes. Every other `/v1` route keeps the smaller bound (design §7).
+- `PUT /v1/connectors/:slug` has its own body bound, the largest connector `CONNECTOR_LIMITS` allows with its actor and a revision: 1,077,705 bytes. Every other `/v1` route keeps the smaller bound (design §7).
 
-The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null only for the route's own `connector_not_found` 404: another 404, such as an older server's, is `unavailable`), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, principal, remoteTool?)`, `.probe(url, actor, { ownerScope? })`, `.tools(slug, principal)`, `client.providers.list(actor)`, `.toolSources(name, actor)` (null only for the route's own `provider_not_found` 404), and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
+The client mirrors these: `client.connectors.list(actor)`, `.get(slug, actor)` (null only for the route's own `connector_not_found` 404: another 404, such as an older server's, is `unavailable`), `.save(connector, actor, { expectedRevision? })`, `.delete(slug, actor)`, `.available(principal)`, `.policy(slug, principal, { name, readOnly? }?)`, `.probe(url, actor, { ownerScope? })`, `.tools(slug, principal)`, `client.providers.list(actor)`, `.toolSources(name, actor)` (null only for the route's own `provider_not_found` 404), and `client.token({ …, remoteTool })`. A 409 conflict comes back as `OpenConnectError("conflict")`.
 
 ## Storage
 

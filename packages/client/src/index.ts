@@ -7,6 +7,7 @@ import {
   type ConnectSessionInput,
   type McpProbe,
   OpenConnectError,
+  type PolicyTool,
   type Principal,
   type ProviderInfo,
   type ProviderToolSources,
@@ -190,7 +191,7 @@ export function createClient(options: ClientOptions) {
   return {
     /** Returns a token for one tool call, or throws a Refusal. */
     async token(
-      request: Omit<TokenRequest, "caller" | "refusalLinks" | "toolFilterEnforced">,
+      request: Omit<TokenRequest, "caller" | "refusalLinks" | "toolFilterEnforced" | "alsoFor">,
       callOptions: CallOptions = {},
     ): Promise<TokenResult> {
       const body = await call(
@@ -450,6 +451,7 @@ export function createClient(options: ClientOptions) {
           !isObject(body) ||
           typeof body.slug !== "string" ||
           !Array.isArray(body.tools) ||
+          !Array.isArray(body.missing) ||
           typeof body.truncated !== "boolean"
         ) {
           throw shapeError("a remote tool list");
@@ -457,18 +459,22 @@ export function createClient(options: ClientOptions) {
         return body as unknown as RemoteToolList;
       },
       /**
-       * The approval and DM-only rules to enforce for one remote tool. Refused (not_granted) unless
+       * What to enforce for one remote tool: approval, DM-only and whether it may be offered. Say
+       * `readOnly: true` of a tool marked so; any other counts as one that may write. Refused (not_granted) unless
        * the principal may use the connector, the same as for none of that name.
        */
       async policy(
         slug: string,
         principal: Principal,
-        remoteTool?: string,
+        tool?: Pick<PolicyTool, "name" | "readOnly">,
         callOptions: CallOptions = {},
       ): Promise<ConnectorPolicy> {
+        if (tool !== undefined && typeof tool?.name !== "string") {
+          throw new OpenConnectError("bad_request", "The tool must be { name, readOnly? }.");
+        }
         const query = new URLSearchParams({
           principal: principalKey(principal),
-          ...(remoteTool !== undefined ? { remoteTool } : {}),
+          ...(tool !== undefined ? { remoteTool: tool.name, readOnly: String(tool.readOnly === true) } : {}),
         });
         const body = await call(
           "GET",
@@ -484,7 +490,13 @@ export function createClient(options: ClientOptions) {
         ) {
           throw shapeError("a connector policy");
         }
-        return body as unknown as ConnectorPolicy;
+        const { approval, dmOnly, allowed } = body;
+        // A service of another version can have a mode this one doesn't know.
+        return {
+          approval: approval === "never" || approval === "once" ? approval : "always",
+          dmOnly,
+          allowed,
+        };
       },
     },
   };

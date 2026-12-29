@@ -263,6 +263,12 @@ export interface TokenRequest {
    */
   toolFilterEnforced?: boolean;
   /**
+   * Shared tokens, library only (the service never forwards it): the other people whose messages led to
+   * this call. Each must hold the tool's capability, as `principal` must, or the request is `not_granted`.
+   * The audit event names `principal` alone. A tool on a person's own token refuses it.
+   */
+  alsoFor?: Principal[];
+  /**
    * The API call this token is for, when the connection signs each request (OAUTH1, NetSuite TBA, or
    * catalog headers that read the request's endpoint). The answer's headers are good for exactly this
    * request; `url` must be on the provider's API base URL. Ignored by every other connection.

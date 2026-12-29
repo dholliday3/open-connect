@@ -22,6 +22,11 @@ export interface EveConnectionConfig {
   baseUrl?: string | undefined;
   /** eve's approval policy for this connection's tools, for example `always()` from `eve/tools/approval`. */
   approval?: Parameters<typeof defineMcpClientConnection>[0]["approval"];
+  /**
+   * For a tool on the shared token (`bot`, `app`): go on using it in a turn other people joined, when each of
+   * them holds the tool's grant too. Off by default: such a turn is refused (`turn_steered`).
+   */
+  allowJoinedTurns?: boolean | undefined;
 }
 
 export interface ConnectExtensionConfig
@@ -72,10 +77,7 @@ export interface ConnectExtensionConfig
    * A connector with a name one of `eveConnections` already uses is left out. `connectionName` names each one
    * for eve (default: its slug), for a slug the agent already uses.
    */
-  connectors?:
-    | boolean
-    | Pick<ConnectorConnectionsOptions, "includePersonal" | "filter" | "connectionName">
-    | undefined;
+  connectors?: boolean | Omit<ConnectorConnectionsOptions, "principal" | "mounted" | "reserved"> | undefined;
   /** Called once open-connect is built, for example to keep it for your own tools or admin pages. */
   onReady?: ((connect: OpenConnect) => void) | undefined;
 }
@@ -108,6 +110,19 @@ const FUNCTIONS = [
 ] as const;
 const STRINGS = ["databaseUrl", "schema", "publicUrl"] as const;
 const BOOLEANS = ["migrate", "allowBearerLinks", "allowUserConnectors", "checkKeys"] as const;
+/** What `connectors` takes, and the types each may have. */
+const CONNECTORS = {
+  includePersonal: ["boolean"],
+  filter: ["function"],
+  connectionName: ["function"],
+  approval: ["function"],
+  allowJoinedTurns: ["boolean", "function"],
+  offerDisconnected: ["boolean"],
+  onUnavailable: ["function"],
+} as const satisfies Record<
+  keyof Omit<ConnectorConnectionsOptions, "principal" | "mounted" | "reserved">,
+  readonly string[]
+>;
 const OBJECTS = ["tools", "grants", "catalog", "audit"] as const;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -171,8 +186,19 @@ export const configSchema: Schema<ConnectExtensionConfig> = {
       ) {
         fail(
           "connectors",
-          "connectors must be true, false, or { includePersonal?, filter?, connectionName? }.",
+          `connectors must be true, false, or an object with any of ${Object.keys(CONNECTORS).join(", ")}.`,
         );
+      }
+      for (const [key, option] of Object.entries(isObject(value.connectors) ? value.connectors : {})) {
+        const path = `connectors.${key}`;
+        if (!Object.hasOwn(CONNECTORS, key)) {
+          fail(path, `${path} isn't an option. The options are ${Object.keys(CONNECTORS).join(", ")}.`);
+          continue;
+        }
+        const types: readonly string[] = CONNECTORS[key as keyof typeof CONNECTORS];
+        if (option !== undefined && !types.includes(typeof option)) {
+          fail(path, `${path} must be a ${types.join(" or a ")}.`);
+        }
       }
       if (value.eveConnections !== undefined) {
         if (!isObject(value.eveConnections)) fail("eveConnections", "eveConnections must be an object.");
@@ -221,6 +247,16 @@ function checkEveConnections(
     }
     if (def.approval !== undefined && typeof def.approval !== "function" && !isObject(def.approval)) {
       fail(`${path}.approval`, `${path}.approval must be an eve approval policy.`);
+    }
+    if (def.allowJoinedTurns !== undefined && typeof def.allowJoinedTurns !== "boolean") {
+      fail(`${path}.allowJoinedTurns`, `${path}.allowJoinedTurns must be true or false.`);
+    }
+    const tool = typeof def.tool === "string" ? tools[def.tool] : undefined;
+    if (def.allowJoinedTurns === true && isObject(tool) && tool.token === "user") {
+      fail(
+        `${path}.allowJoinedTurns`,
+        `${path}.allowJoinedTurns is for a tool on the shared token: a person's own is never used once others join.`,
+      );
     }
   }
 }
