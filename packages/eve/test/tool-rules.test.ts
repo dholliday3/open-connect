@@ -1,223 +1,25 @@
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import {
-  type ApprovalMode,
-  type ConnectorInput,
-  memoryStorage,
-  type OpenConnect,
-  openConnect,
-  type Principal,
-} from "@dholliday3/open-connect";
-import { type FakeMcpServer, startFakeMcpServer } from "@dholliday3/open-connect-fake-provider";
-import type { AuthorizationDefinition, ConnectionAuthResolver, DynamicContext } from "eve/connections";
-import type { ApprovalContext, ApprovalStatus } from "eve/tools/approval";
-import { afterEach, describe, expect, it } from "vitest";
+import { type ConnectorInput, type OpenConnect, openConnect, type Principal } from "@dholliday3/open-connect";
+import type { AuthorizationDefinition, ConnectionAuthResolver } from "eve/connections";
+import type { ApprovalContext } from "eve/tools/approval";
+import { describe, expect, it, vi } from "vitest";
 import {
   type ConnectorConnectionsOptions,
   connectorConnections,
   openConnectAuth,
   type UnavailableConnector,
 } from "../extension/lib/runtime.js";
-
-const root: Principal = { type: "user", id: "root" };
-const APP: Principal = { type: "app", id: "app" };
-const READ = { readOnlyHint: true };
-
-const closers: (() => Promise<unknown>)[] = [];
-afterEach(async () => {
-  await Promise.all(closers.splice(0).map((close) => close()));
-});
-
-function setup() {
-  const errors: Error[] = [];
-  const clock = { now: Date.parse("2026-12-29T00:00:00Z") };
-  const connect = openConnect({
-    storage: memoryStorage(),
-    encryptionKeys: { current: "k1", keys: { k1: Buffer.alloc(32, 7).toString("base64") } },
-    baseUrl: "https://agent.example.com/connect",
-    allowBearerLinks: true,
-    connections: {},
-    grants: { "open-connect:admin": ["user:root"] },
-    groups: ({ id }) => (id === "ada" || id === "bob" ? ["team"] : []),
-    onError: (error) => errors.push(error),
-    now: () => new Date(clock.now),
-    definitionsRefreshMs: 0,
-    allowHosts: ["127.0.0.1"],
-    checkKeys: false,
-  });
-  return { connect, errors, clock };
-}
-
-async function mcp(quirks: Parameters<typeof startFakeMcpServer>[0] = {}): Promise<FakeMcpServer> {
-  const server = await startFakeMcpServer({ noAuth: true, ...quirks });
-  closers.push(() => server.close());
-  return server;
-}
-
-const save = (connect: OpenConnect, extra: Partial<ConnectorInput>) =>
-  connect.admin.saveConnector(
-    {
-      slug: "issues",
-      name: "Issues",
-      protocol: "mcp",
-      authMode: "app",
-      allowedGroups: ["team"],
-      ...(extra.protocol === "openapi" ? {} : { mcpAuth: { type: "none" } }),
-      ...extra,
-    },
-    root,
-  );
-
-const person = (id: string) => ({
-  attributes: {},
-  authenticator: "test",
-  issuer: "test",
-  principalId: id,
-  principalType: "user",
-});
-
-/** A turn as eve gives it to a resolver, with a memo that caches like eve's. */
-function turn(id = "ada", joined: string[] = [], turnId = "t1") {
-  const cache = new Map<string, unknown>();
-  const auth = person(id);
-  return {
-    session: {
-      id: "s1",
-      auth: {
-        current: auth,
-        initiator: auth,
-        ...(joined.length > 0 ? { steeredBy: joined.map(person) } : {}),
-      },
-    },
-    conversation: { space: { id: "c1", type: "shared" } },
-    turn: { id: turnId, status: "running", input: [] },
-    memo: async (key: unknown, fn: () => unknown) => {
-      const k = JSON.stringify(key);
-      if (!cache.has(k)) cache.set(k, JSON.parse(JSON.stringify(await fn())));
-      return cache.get(k);
-    },
-  } as unknown as Pick<DynamicContext, "session" | "conversation" | "turn" | "memo">;
-}
-
-interface Offered {
-  tools?: { allow?: string[]; block?: string[] };
-  approval: (ctx: ApprovalContext) => ApprovalStatus | Promise<ApprovalStatus>;
-  auth?: ConnectionAuthResolver;
-  headers?: (ctx: unknown) => Promise<Record<string, string>>;
-}
-
-async function offered(connect: OpenConnect, options: ConnectorConnectionsOptions = {}, slug = "issues") {
-  const set = await connectorConnections(connect, turn(), options);
-  return (set as unknown as Record<string, Offered>)[slug]!;
-}
-
-/** What eve does with a tool: whether its filter offers it, then what the policy answers. */
-async function verdict(definition: Offered, name: string, annotations?: object, slug = "issues") {
-  const { allow, block } = definition.tools ?? {};
-  if (allow ? !allow.includes(name) : block?.includes(name)) return "blocked";
-  const status = await definition.approval({
-    toolName: `${slug}__${name}`,
-    ...(annotations ? { toolAnnotations: annotations } : {}),
-  } as unknown as ApprovalContext);
-  return status === "not-applicable" ? "never" : "asks";
-}
-
-describe("what eve enforces for a server that renames its tools", () => {
-  const before = [{ name: "list", annotations: READ }, { name: "save" }, { name: "delete" }];
-  const after = [{ name: "List", annotations: READ }, { name: "Save" }, { name: "Delete" }];
-
-  const modes: ApprovalMode[] = ["never", "once", "writes", "always"];
-  const rules = [undefined, "allow", "ask", "block"] as const;
-  it.each(modes.flatMap((mode) => rules.map((newTools) => [mode, newTools] as const)))(
-    "is what listRemoteTools says, with default %s and newTools %s",
-    async (mode, newTools) => {
-      const { connect } = setup();
-      const server = await mcp({ tools: [...before, ...after] });
-      await save(connect, {
-        url: server.serverUrl,
-        toolFilter: { block: ["delete"] },
-        approval: { default: mode, perTool: { save: "always" } },
-        ...(newTools ? { reviewedTools: before.map((tool) => tool.name), newTools } : {}),
-      });
-      const definition = await offered(connect);
-      const { tools } = await connect.listRemoteTools("issues", { type: "user", id: "ada" });
-      expect(tools).toHaveLength(6);
-      for (const tool of tools) {
-        const said = !tool.allowed ? "blocked" : tool.approval === "never" ? "never" : "asks";
-        expect([tool.name, await verdict(definition, tool.name, tool.annotations)]).toEqual([
-          tool.name,
-          said,
-        ]);
-      }
-      if (newTools === "ask") expect(await verdict(definition, "Delete")).toBe("asks");
-      if (newTools === "block") expect(await verdict(definition, "Delete")).toBe("blocked");
-    },
-  );
-});
-
-describe("mode writes on an OpenAPI connector, whose methods eve doesn't tell", () => {
-  async function billing(spec: string, approval: ConnectorInput["approval"]) {
-    const s = setup();
-    const served = { spec, reads: 0 };
-    const server = createServer((_request, response) => {
-      served.reads++;
-      response.writeHead(200, { "content-type": "application/json" }).end(served.spec);
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    closers.push(() => new Promise((resolve) => server.close(resolve)));
-    const specUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/openapi.json`;
-    await save(s.connect, {
-      protocol: "openapi",
-      provider: "sybill",
-      authMode: "user",
-      dmOnly: false,
-      specUrl,
-      approval,
-    });
-    return { ...s, served, definition: await offered(s.connect) };
-  }
-  const spec = JSON.stringify({
-    openapi: "3.1.0",
-    paths: {
-      "/invoices": { get: { operationId: "invoices.list" }, post: { operationId: "invoices.create" } },
-      "/invoices/{id}": { head: {}, delete: {} },
-      "/a": { get: { operationId: "a.b" }, delete: { operationId: "a_b" } },
-    },
-  });
-
-  it("asks before everything but a GET or HEAD, by eve's names, reading the spec once a minute", async () => {
-    const { definition, served, clock } = await billing(spec, {
-      default: "writes",
-      perTool: { "invoices.create": "never" },
-    });
-    for (const [name, said] of [
-      ["invoices_list", "never"],
-      ["invoices_create", "never"],
-      ["head_invoices_id", "never"],
-      ["delete_invoices_id", "asks"],
-      // Either could be the DELETE: eve gives one of the two the name and the other a "_2".
-      ["a_b", "asks"],
-      ["a_b_2", "asks"],
-      ["unheard_of", "asks"],
-    ]) {
-      expect([name, await verdict(definition, name!)]).toEqual([name, said]);
-    }
-    expect(served.reads).toBe(1);
-    // The GET becomes a DELETE: a minute later it asks.
-    served.spec = JSON.stringify({
-      openapi: "3.1.0",
-      paths: { "/invoices": { delete: { operationId: "invoices.list" } } },
-    });
-    clock.now += 60_000;
-    expect(await verdict(definition, "invoices_list")).toBe("asks");
-  });
-
-  it("asks every time when the spec can't be read, and says why", async () => {
-    const { definition, errors } = await billing("openapi: 3.1.0", { default: "writes" });
-    expect(await verdict(definition, "invoices_list")).toBe("asks");
-    expect(errors.map((e) => e.message).join()).toContain("isn't JSON");
-  });
-});
+import {
+  APP,
+  mcp,
+  type Offered,
+  offered,
+  openApi,
+  openApiConnector,
+  save,
+  setup,
+  specServer,
+  turn,
+} from "./rules-helpers.js";
 
 describe("the host's own approval rule", () => {
   async function ruled(approval: ConnectorConnectionsOptions["approval"]) {
@@ -277,7 +79,18 @@ describe("the host's own approval rule", () => {
       },
     ],
     ["its policy rejects", () => async () => Promise.reject(new Error("rule broke"))],
-    ["it returns something that isn't a policy", (async () => () => "approved") as never],
+    ["it answers with a promise", (async () => () => "approved") as never],
+    ["it answers with a promise that rejects", (() => Promise.reject(new Error("rule broke"))) as never],
+    ["it returns a policy's answer, not a policy", (() => ({ type: "denied", reason: "no" })) as never],
+    ["it returns a string", (() => "user-approval") as never],
+    [
+      "its object has a part eve doesn't know",
+      ((_: unknown, base: unknown) => ({ request: base, extra: 1 })) as never,
+    ],
+    [
+      "its prompt isn't a function",
+      ((_: unknown, base: unknown) => ({ request: base, prompt: "Sure?" })) as never,
+    ],
   ])("refuses the call when %s", async (_, rule) => {
     const { definition, errors } = await ruled(rule);
     const approval = definition.approval as unknown as Offered["approval"] & {
@@ -287,6 +100,23 @@ describe("the host's own approval rule", () => {
     expect(status).toMatchObject({ type: "denied" });
     expect(JSON.stringify(status)).not.toContain("rule broke");
     expect(errors).toHaveLength(1);
+  });
+});
+
+describe("a host rule and a blocked tool", () => {
+  it("can't run what the connector blocks", async () => {
+    const { connect } = setup();
+    const { url } = await specServer(openApi({ "/a": { post: { operationId: "things.list" } } }));
+    await save(connect, {
+      ...openApiConnector(url),
+      reviewedTools: ["things_list"],
+      newTools: "block",
+      approval: { default: "never" },
+    });
+    const definition = await offered(connect, { approval: () => () => "not-applicable" });
+    // eve's filter lets it through: the new operation has a reviewed one's name.
+    const status = await definition.approval({ toolName: "issues__things_list" } as never);
+    expect(status).toMatchObject({ type: "denied" });
   });
 });
 
@@ -322,13 +152,47 @@ describe("a shared connector in a turn other people joined", () => {
     const on = await offered(connect, { allowJoinedTurns: true });
     expect(await tokenFor(on, "ada", ["bob"])).toBe(KEY);
     expect(await tokenFor(on, "ada", ["bob", "carol"])).toBe("turn_steered");
-    expect(await tokenFor(on, "carol", ["bob"])).toBe("turn_steered");
+    // Carol's own grant is what's missing, so writing again wouldn't help.
+    expect(await tokenFor(on, "carol", ["bob"])).toBe("not_granted");
+    const chosen = await offered(connect, { allowJoinedTurns: () => false });
+    expect(await tokenFor(chosen, "ada", ["bob"])).toBe("turn_steered");
 
     const unmapped = await offered(connect, {
       allowJoinedTurns: ({ slug }) => slug === "issues",
       principal: (caller) => ("id" in caller && caller.id === "ada" ? { type: "user", id: "ada" } : null),
     });
     expect(await tokenFor(unmapped, "ada", ["bob"])).toBe("turn_steered");
+  });
+
+  it("holds nothing against the caller when looking up someone who joined fails", async () => {
+    const { connect } = await shared();
+    let down = false;
+    const flaky = openConnect({
+      ...connect.engine.options,
+      groups: ({ id }) => {
+        if (down && id === "bob") throw new Error("directory down");
+        return ["team"];
+      },
+    });
+    const definition = await offered(flaky, { allowJoinedTurns: true });
+    expect(await tokenFor(definition, "ada", [])).toBe(KEY);
+    const auth = (await definition.auth!(turn("ada") as never)) as Token & { evict: () => Promise<void> };
+    await auth.evict();
+    down = true;
+    expect(await tokenFor(definition, "ada", ["bob"])).toBe("unavailable");
+    expect(await tokenFor(definition, "ada", [])).toBe(KEY);
+  });
+
+  it("says a failed mapping may pass, rather than that someone may not use it", async () => {
+    const { connect } = await shared();
+    const definition = await offered(connect, {
+      allowJoinedTurns: true,
+      principal: (who) => {
+        if ("id" in who && who.id === "bob") throw new Error("directory down");
+        return { type: "user", id: "ada" };
+      },
+    });
+    expect(await tokenFor(definition, "ada", ["bob"])).toBe("unavailable");
   });
 
   it("goes by the same rule when the credential is sent as headers, and never for a person's own", async () => {
@@ -451,6 +315,94 @@ describe("connectors something is wrong with", () => {
     connect.listAvailableConnectors = () => Promise.reject(new Error("database down"));
     expect((await told(connect)).problems).toMatchObject([
       { reason: "unavailable", error: { message: "database down" } },
+    ]);
+  });
+
+  /** Rewrites a stored connector's URL to one no process may call. */
+  async function repoint({ engine: { storage } }: OpenConnect, slug: string) {
+    const { version: _, ...row } = (await storage.getDefinition(slug))!;
+    await storage.saveDefinition({ ...row, url: "https://10.0.0.1/mcp" }, {});
+  }
+
+  it("gives a name to a connector that works before one that doesn't, and tells of each once", async () => {
+    const { connect } = setup();
+    const open = await mcp();
+    const keyed = await mcp({ noAuth: false });
+    await save(connect, { slug: "a-old", url: keyed.serverUrl, mcpAuth: { type: "key" } });
+    await save(connect, { slug: "b-new", url: open.serverUrl });
+    const problems: UnavailableConnector[] = [];
+    const set = await connectorConnections(connect, turn(), {
+      connectionName: () => "tracker",
+      onUnavailable: (p) => void problems.push(p),
+    });
+    await settle();
+    expect(set!.tracker).toMatchObject({ instanceKey: expect.stringContaining("open-connect:b-new:") });
+    expect(problems).toMatchObject([
+      { connector: { slug: "a-old" }, reason: "config_error", offered: false },
+    ]);
+  });
+
+  it("tells again next turn", async () => {
+    const { connect } = setup();
+    const server = await mcp({ noAuth: false });
+    await save(connect, { url: server.serverUrl, mcpAuth: { type: "key" } });
+    const onUnavailable = vi.fn();
+    const first = turn();
+    for (const ctx of [first, first, { ...first, turn: { id: "t2" } } as typeof first]) {
+      await connectorConnections(connect, ctx, { onUnavailable });
+    }
+    await settle();
+    expect(onUnavailable).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds the same in the process that goes on after an approval", async () => {
+    // eve refuses the approved call when what the turn's memos hold has changed.
+    const { connect } = setup();
+    const server = await mcp();
+    await save(connect, { url: server.serverUrl });
+    await save(connect, {
+      url: "https://elsewhere.example.com/mcp",
+      slug: "wrong",
+      mcpAuth: { type: "none" },
+    });
+    await repoint(connect, "wrong");
+    const used: string[] = [];
+    const base = turn();
+    const memo = (key: string[], fn: () => unknown) => {
+      used.push(JSON.stringify(key));
+      return base.memo(key, fn as () => null);
+    };
+    const ctx = { ...base, memo } as unknown as typeof base;
+    const onUnavailable = vi.fn();
+    await connectorConnections(connect, ctx, { onUnavailable });
+    const before = used.splice(0);
+    expect(before).toHaveLength(2);
+    await connectorConnections(openConnect(connect.engine.options), ctx, { onUnavailable });
+    expect(used).toEqual(before);
+    await settle();
+    expect(onUnavailable).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells a person of their own connector only where personal ones are offered", async () => {
+    const { connect } = setup();
+    const mine = openConnect({ ...connect.engine.options, allowUserConnectors: true });
+    const ada: Principal = { type: "user", id: "ada" };
+    await mine.admin.saveConnector(
+      {
+        slug: "mine",
+        name: "Mine",
+        protocol: "mcp",
+        url: "https://93.184.215.14/mcp",
+        authMode: "user",
+        ownerScope: "user",
+        owner: ada,
+      },
+      ada,
+    );
+    await repoint(mine, "mine");
+    expect((await told(mine)).problems).toEqual([]);
+    expect((await told(mine, { includePersonal: true })).problems).toMatchObject([
+      { connector: { slug: "mine" }, reason: "config_error" },
     ]);
   });
 

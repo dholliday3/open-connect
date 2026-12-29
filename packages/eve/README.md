@@ -70,7 +70,7 @@ The mount checks only the shape of what it's given, because env vars are unset w
 | `includePersonal` | `false` | offer connectors a person made for themselves |
 | `filter` | | `(connector) => boolean`: keep only these |
 | `connectionName` | the slug | `(connector) => string`: the name eve gets |
-| `approval` | | `(connector, base) => policy`: [your own rule](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#your-own-approval-rule) for a connector's tools. If it throws, the call is denied |
+| `approval` | | `(connector, base) => policy`: [your own rule](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#your-own-approval-rule) for a connector's tools. If it fails, the call is denied, and a tool the connector blocks stays blocked |
 | `allowJoinedTurns` | `false` | `true`, or `(connector) => boolean`: go on using a shared connector in [a turn other people joined](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#turns-other-people-join), when each of them may use it |
 | `offerDisconnected` | `true` | offer a shared connector that isn't connected, so the agent can say what's wrong; `false` leaves it out |
 | `onUnavailable` | `onError` | called once a turn for each connector [something is wrong with](https://github.com/dholliday3/open-connect/blob/main/docs/eve.md#connectors-something-is-wrong-with) |
@@ -124,7 +124,7 @@ For an agent that writes its own connection files, or a host that builds its own
 - A person's own key that goes in `Authorization` with a scheme other than Bearer can't use eve's sign-in: eve refuses that header beside `auth`. Before they connect, the tool call fails and says where to.
 - A provider whose key goes in the query string isn't supported ([self-serve.md](../../docs/self-serve.md#the-model) says why).
 - The adapter takes the library (`openConnect`). The HTTP client for the open-connect service is not supported yet.
-- Approval mode `writes` and `newTools: "ask"` go by the MCP server's own `readOnlyHint`. For an OpenAPI connector they go by the spec, which must be JSON; with one open-connect can't read, every call asks.
+- Approval mode `writes` and `newTools: "ask"` go by the MCP server's own `readOnlyHint`. For an OpenAPI connector they go by the spec, which must be JSON; with one open-connect can't read, every call asks but those to a tool with a mode of its own.
 - With `allowJoinedTurns`, someone who joins after eve fetched the token isn't checked until the next turn, and the audit event names only the caller.
 - One eve connection maps to one open-connect tool. For read and write with different grants, add two `eveConnections` entries.
 - Nothing here has run against a real provider that needs a credential, with a real model, or in a deployed agent yet. CI builds [examples/eve-minimal](../../examples/eve-minimal) with no env vars and checks its built server's routes and token refusals, and builds [testing/eve-agent](../../testing/eve-agent), whose scripted model calls tools on fake MCP servers in real turns, renamed tools and turns other people join included.

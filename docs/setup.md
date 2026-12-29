@@ -102,7 +102,11 @@ It deletes 1,000 rows at a time, oldest first, one short statement each, and ski
 
 ### Upgrading
 
-**From 0.2.2 to 0.3.0.** No migration, and nobody connects again. Stored connectors keep their settings. Upgrade every process on a database, and the service before its clients, before you save a connector with `reviewedTools` or mode `writes`: an older process ignores `reviewedTools`, and asks every time for `writes`.
+**From 0.2.2 to 0.3.0.** No migration, and nobody connects again. Stored connectors keep their settings. In this order:
+
+1. Upgrade the service before its clients: `connectors.tools()` needs the new one.
+2. Upgrade every process on a database before you save a connector with `reviewedTools` or mode `writes`. An older process ignores `reviewedTools` (and drops it when it saves the connector), and asks every time for `writes`.
+3. Have your settings page send `reviewedTools` and `newTools` back, or its next save removes them.
 
 Breaking changes:
 
@@ -112,10 +116,12 @@ Breaking changes:
   await connect.connectorPolicy("notes", alice, "search"); // before
   await connect.connectorPolicy("notes", alice, { name: "search", readOnly: true }); // after; readOnly if the server marks it so
   ```
-- **A shared (`app`) connector that nobody connected, or that must be connected again, is now offered to an eve agent**, whose call fails with the reason. To leave it out as before, set `connectors: { offerDisconnected: false }` in the mount.
+- **A shared (`app`) connector that nobody connected, or that must be connected again, is now offered to an eve agent**, whose call fails with the reason. To leave it out as before, set `connectors: { offerDisconnected: false }` in the mount. On eve 1.26 and later its name now counts before it is connected: a connector called `lookup` beside the agent's own tool `lookup` fails every turn ([names from eve 1.26](eve.md#names-from-eve-126)).
 - **`onError` hears of more.** A connector an eve agent can't use is reported once a turn, also when open-connect itself can't be built. Give `connectors: { onUnavailable }` to get these apart from other errors.
-- **The mount refuses a `connectors` option it doesn't know,** or one of the wrong type.
-- **`listAvailableConnectors`** returns the rules to enforce: `toolFilter` and `approval` with `newTools` worked in. Read the admin's own settings with `admin.getConnector`. `ApprovalMode` has a fourth value, `writes`; code that handles each mode by name should ask for one it doesn't know.
+- **The mount refuses a `connectors` option it doesn't know,** or one of the wrong type. Its functions must answer at once: a connector whose `filter` returns a promise is now left out, where it was let through.
+- **OpenAPI names.** `toolFilter` and `approval.perTool` have always gone by eve's name for an operation in eve. `token()`, `connectorPolicy` and `listRemoteTools` now go by it too, so a block on `report_delete` also blocks the `operationId` `report.delete` there, and an allow list lets it through.
+- **The service refuses `alsoFor`** on `POST /v1/token`, since only the library checks it.
+- **`listAvailableConnectors`** returns the rules to enforce: `toolFilter` and `approval` with `newTools` worked in, so `toolFilter` can have both lists. Read the admin's own settings with `admin.getConnector`. `ApprovalMode` has a fourth value, `writes`; code that handles each mode by name should ask for one it doesn't know.
 - **A custom reader of `listRemoteTools`** gets `approval` on each tool and `missing` on the list.
 
 New: [tools nobody has reviewed](self-serve.md#tools-nobody-has-reviewed), [mode `writes`](self-serve.md#when-a-tool-asks), and for eve agents [your own approval rule](eve.md#your-own-approval-rule), [turns other people join](eve.md#turns-other-people-join) and [connectors something is wrong with](eve.md#connectors-something-is-wrong-with).

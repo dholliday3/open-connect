@@ -10,12 +10,12 @@ import {
   type ConnectorPolicy,
   connectorInfo,
   isToolName,
-  openApiOperationToolName,
   type PolicyTool,
   parseConnectorInput,
-  policyFor,
   type SendAs,
+  settingNames,
   storableText,
+  toolPolicy,
   toolRules,
 } from "./connectors.js";
 import { connectorAad, connectorConfigAad, connectorKeyAad, randomToken } from "./crypto.js";
@@ -125,9 +125,15 @@ function onlyReads(tool: RemoteToolInfo): boolean {
 
 /** The names a connector's settings hold that none of these tools goes by. */
 function missingNames(def: ConnectorFields, tools: RemoteToolInfo[]): string[] {
-  const listed = new Set(tools.map((tool) => tool.name));
-  // eve matches an OpenAPI filter against its own name for the operation too.
-  if (def.protocol === "openapi") for (const tool of tools) listed.add(openApiOperationToolName(tool));
+  const listed = new Set<string>();
+  const taken = new Map<string, number>();
+  for (const name of tools.flatMap((tool) => settingNames(def.protocol, tool).slice(1))) {
+    const count = (taken.get(name) ?? 0) + 1;
+    taken.set(name, count);
+    // As eve does with a name an earlier operation took.
+    listed.add(count === 1 ? name : `${name}_${count}`);
+  }
+  for (const { name } of tools) listed.add(name);
   const named = new Set([
     ...(def.toolFilter?.allow ?? []),
     ...(def.toolFilter?.block ?? []),
@@ -581,6 +587,9 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           ...(def.specUrl !== undefined ? { specUrl: def.specUrl } : {}),
           ...(baseUrl ? { baseUrl } : {}),
           ...structuredClone(toolRules(def)),
+          ...(def.reviewedTools
+            ? { reviewedTools: [...def.reviewedTools], newTools: def.newTools ?? "ask" }
+            : {}),
           dmOnly: def.dmOnly,
           ...(row
             ? {
@@ -646,20 +655,19 @@ export function createSelfServe(engine: Engine, checks: Checks) {
           } else {
             listed = await engine.remoteOperations(slug);
           }
+          const policy = toolPolicy(def);
           return {
             slug,
             protocol: def.protocol,
             tools: listed.tools.map((tool) => {
               const usable = isToolName(tool.name);
-              const { allowed, approval } = policyFor(def, { name: tool.name, readOnly: onlyReads(tool) });
+              const { allowed, approval, isNew } = policy({ ...tool, readOnly: onlyReads(tool) });
               return {
                 ...tool,
                 usable,
                 allowed: usable && allowed,
                 approval,
-                ...(def.reviewedTools && !def.reviewedTools.includes(tool.name)
-                  ? { new: true as const }
-                  : {}),
+                ...(isNew ? { new: true as const } : {}),
               };
             }),
             missing: listed.truncated === true ? [] : missingNames(def, listed.tools),
@@ -685,10 +693,7 @@ export function createSelfServe(engine: Engine, checks: Checks) {
     principal: Principal,
     tool?: PolicyTool,
   ): Promise<ConnectorPolicy> {
-    if (
-      tool !== undefined &&
-      (typeof tool?.name !== "string" || !["undefined", "boolean"].includes(typeof tool.readOnly))
-    ) {
+    if (tool !== undefined && typeof tool?.name !== "string") {
       throw new OpenConnectError("bad_request", "The tool must be { name, readOnly? }.");
     }
     try {
@@ -696,7 +701,9 @@ export function createSelfServe(engine: Engine, checks: Checks) {
       await engine.ensureDefinitions();
       const loaded = typeof slug === "string" ? engine.connectors().get(slug) : undefined;
       if (loaded && loaded.problem === undefined && checks.mayUse(await checks.holders(principal), slug)) {
-        return policyFor(loaded.def, tool);
+        const { dmOnly } = loaded.def;
+        const { approval, allowed } = toolPolicy(loaded.def)(tool);
+        return { approval, dmOnly, allowed: allowed && (tool === undefined || isToolName(tool.name)) };
       }
     } catch (error) {
       if (error instanceof OpenConnectError && error.code === "bad_request") throw error;

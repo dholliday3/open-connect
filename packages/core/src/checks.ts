@@ -1,5 +1,5 @@
 import { CREDENTIAL_MODES } from "./catalog.js";
-import { CONNECTOR_CAPABILITY_PREFIX, isToolName, remoteToolAllowed, toolRules } from "./connectors.js";
+import { CONNECTOR_CAPABILITY_PREFIX, isToolName, toolPolicy } from "./connectors.js";
 import type { AccessResult, ConnectSessionInput, Engine } from "./engine.js";
 import { OpenConnectError, Refusal } from "./errors.js";
 import { createGitHub, isGitHubApp, permissionsOf } from "./github.js";
@@ -173,7 +173,8 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
     const loaded = engine.connectors().get(request.connection);
     if (!loaded) return;
     if (request.remoteTool === undefined && request.toolFilterEnforced === true) return;
-    if (!remoteToolAllowed(toolRules(loaded.def).toolFilter, request.remoteTool)) {
+    const tool = request.remoteTool === undefined ? undefined : { name: request.remoteTool };
+    if (!toolPolicy(loaded.def)(tool).allowed) {
       throw new Refusal(
         "not_granted",
         request.remoteTool === undefined
@@ -237,6 +238,7 @@ export function createChecks(engine: Engine, github = createGitHub(engine)) {
         throw new Refusal(
           "not_granted",
           `Someone else this request is for doesn't hold "${tool.capability}", which "${request.tool}" needs.`,
+          { alsoFor: true },
         );
       }
     }

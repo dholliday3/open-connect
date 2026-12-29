@@ -6,9 +6,10 @@ export default defineTool({
   description: "Wait.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   execute: async () => {
-    for (let i = 0; i < 100 && !existsSync(process.env.JOINED_FILE ?? ""); i++) {
+    for (let i = 0; i < 100; i++) {
+      if (existsSync(process.env.JOINED_FILE ?? "")) return { waited: true };
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return { waited: true };
+    throw new Error("Nobody joined.");
   },
 });

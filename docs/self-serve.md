@@ -20,7 +20,7 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `name`, `description` | shown to people; up to 100 and 1000 characters (our choice) |
 | `protocol` | `mcp` or `openapi` |
 | `url` | `mcp`: the MCP server URL. Leave it out to use a catalog MCP entry's own (`provider: "linear-mcp"`) |
-| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below. open-connect fetches it only for `listRemoteTools` (below), through the guarded fetch and with no credential |
+| `specUrl` | `openapi`: where the spec is. Checked against the URL rules below. open-connect fetches it for `listRemoteTools` (below), and for an eve agent's approvals in mode `writes` or with `newTools` ([eve.md](eve.md#approval-and-eves-openapi-names)), through the guarded fetch and with no credential |
 | `provider` | a catalog provider whose sign-in the connector reuses. `mcp`: a catalog MCP entry (default `mcp-generic`). `openapi`: required; any auth mode a connection in code runs (`OAUTH2`, `OAUTH2_CC`, `API_KEY`, `BASIC`, `JWT`, `TWO_STEP`, `SIGNATURE`, `BILL`, `OAUTH1`, `TBA`, `NONE`, `APP`), with the same limits ([auth modes](#auth-modes)) |
 | `mcpAuth` | `mcp` with a `url` only: the server doesn't use OAuth. `{ type: "key", headers? }` or `{ type: "none" }` ([below](#mcp-servers-with-a-key-or-no-sign-in)). Left out, the connector signs in with MCP OAuth |
 | `connectionConfig` | values for the catalog's `${connectionConfig.*}` templates (a subdomain, a host name, a region), fixed for the connector. Only the keys the provider's templates use, each checked for where it lands ([below](#connectionconfig)). At most 16 keys (our choice; the pinned catalog's most is 4) of up to 64 characters, values up to 8000 printable ASCII characters (our choice). A secret key ([below](#secret-values)) is sealed and never returned; `null` removes a stored one |
@@ -31,7 +31,7 @@ The tool is the whole connector: open-connect doesn't know an MCP server's tools
 | `clientId`, `clientSecret` | an OAuth client registered ahead of time. `OAUTH2` providers need one. For `mcp`, leave both out to use dynamic client registration (not with an [`OAUTH2` MCP entry](#mcp-servers-with-a-key-or-no-sign-in)). The secret is sealed with the encryption keyring and never returned: reads say `hasClientSecret`. It is never copied into a connect flow or a credential: every code exchange and refresh reads the connector's current secret, so rotating or removing it takes effect for every credential at once |
 | `authorizationServer` | `mcp` with a `clientSecret`: required, except with an `OAUTH2` MCP entry, which refuses it. The issuer URL the client is registered with. A connect is refused when the MCP server's metadata names another, so the secret only ever goes to this issuer |
 | `scopes` | provider scopes the tool needs; asked for at consent |
-| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). Names match exactly and case-sensitively, so a `block` list alone misses a tool the server adds later or names differently (`Delete` beside `delete`): use `allow`, or `reviewedTools` |
+| `toolFilter` | `{ allow?, block? }`: remote tool names (enforced at token time, below). For OpenAPI, the `operationId` or [eve's name for it](eve.md#approval-and-eves-openapi-names); prefer the `operationId`. Names match exactly and case-sensitively, so a `block` list alone misses a tool the server adds later or names differently (`Delete` beside `delete`): use `allow`, or `reviewedTools` |
 | `approval` | `{ default, perTool? }`, each mode `always`, `once`, `writes` or `never` ([below](#when-a-tool-asks)); default `{ default: "always" }`. Stored only; the caller enforces it |
 | `reviewedTools` | the remote tools someone has seen and set the rules above for; a settings page sends the `usable` names it listed. Any other tool is new ([below](#tools-nobody-has-reviewed)). Left out, no tool counts as new |
 | `newTools` | `ask` (default), `block` or `allow`: what happens to a new tool. Only with `reviewedTools` |
@@ -78,7 +78,7 @@ A save that changes where tokens come from or which credentials pass (`protocol`
 ```ts
 await connect.admin.saveConnector(
   {
-    ...connector,
+    ...connector, // the whole connector, as you save it
     toolFilter: { block: ["delete_issue"] },
     approval: { default: "never", perTool: { save_issue: "always" } },
     reviewedTools: tools.filter((tool) => tool.usable).map((tool) => tool.name), // from listRemoteTools
@@ -94,13 +94,13 @@ await connect.admin.saveConnector(
 | `block` | isn't offered, and `token()` refuses a request that names it |
 | `allow` | is treated like any other, and `listRemoteTools` still marks it `new` |
 
-- **A save sends the whole connector**, so one that leaves `reviewedTools` out removes the list. `newTools` without a list is refused.
+- **A save sends the whole connector**, so one that leaves `reviewedTools` out removes the list: teach your settings page the two fields before you use them. `newTools` without a list is refused.
 - **Before anyone can list the tools** (a `user` connector nobody has connected), send `reviewedTools: []`: every tool is new.
 - **A name open-connect can't use** (`usable: false`: `GET /x`, `bad name`) can't be on the list, so such a tool is always new.
 - **`listRemoteTools`** shows a rename: the new names are marked `new`, and the old ones are in `missing`.
 - The list doesn't change the connector's `id`: nobody connects again.
 
-`listAvailableConnectors` returns `toolFilter` and `approval` with `newTools` already worked in, so a caller that enforces those two enforces it too. `admin.getConnector` returns the admin's own settings.
+`listAvailableConnectors` returns `toolFilter` and `approval` with `newTools` already worked in, so a caller that enforces those two enforces it too, and `reviewedTools` and `newTools` as they are. `admin.getConnector` returns the admin's own settings.
 
 ## Auth modes
 
@@ -319,7 +319,7 @@ Who may probe: an admin; with `allowUserConnectors`, anyone, under a personal co
 - **MCP:** open-connect gets the principal's (or, for an `app` connector, the shared) token through the normal token path, then speaks MCP over streamable HTTP itself: `initialize`, `notifications/initialized`, then `tools/list`, following `nextCursor` for at most `MCP_TOOLS_MAX_PAGES` (10, our choice) pages, then a best-effort `DELETE` of the session. Each answer may be JSON or an SSE stream, and is capped at `MCP_TOOLS_MAX_BYTES` (2 MiB after decompression, our choice). `truncated` says the server kept paging; a repeated cursor stops it too. eve 1.9.0 reads up to 100 pages and fails the connection past that, so a listing marked `truncated` may leave out tools eve offers; a filter can still name them. The token never leaves open-connect: an error names an HTTP status or a JSON-RPC error code, never the server's message, which could echo the request.
 - **OpenAPI:** open-connect fetches `specUrl` through the guarded fetch with no credential, at most `OPENAPI_MAX_BYTES` (16 MiB, our choice). JSON only: a spec that isn't JSON (YAML, say) is refused with `provider_error`, because open-connect has no YAML parser and won't add one for this. Each operation is listed by `operationId`, else `METHOD /path`, with its `summary`, `method`, `path` and `readOnly` (GET or HEAD).
 
-Each tool says `usable` (its name is a tool name, so a filter and `token()` can name it; `GET /x` and `bad name` aren't), `allowed` (usable, and the tool filter and `newTools` let it through), `approval` (`always`, `once` or `never`, with `writes` settled by the tool's own marking) and `new: true` (the connector has `reviewedTools` and this isn't on it). These are the answers `connectorPolicy` gives and the eve bridge enforces, except where eve's own names can't tell two OpenAPI operations apart ([eve.md](eve.md#approval-and-eves-openapi-names)). They decide only what is reported here: listing shows every tool.
+Each tool says `usable` (its name is a tool name, so a filter and `token()` can name it; `GET /x` and `bad name` aren't), `allowed` (usable, and the tool filter and `newTools` let it through), `approval` (`always`, `once` or `never`, with `writes` settled by the tool's own marking) and `new: true` (the connector has `reviewedTools` and this isn't on it). These are the answers `connectorPolicy` gives and the eve bridge enforces. For OpenAPI the bridge can be stricter, where eve's own names don't say which operation is meant ([eve.md](eve.md#approval-and-eves-openapi-names)), and it offers an operation with no `operationId`, which has no usable name here. They decide only what is reported here: listing shows every tool.
 
 `missing` lists the names in `toolFilter`, `approval.perTool` and `reviewedTools` that the server doesn't list, so a health check or a settings page can show a rename. It is empty when the list is `truncated`, since a tool may be on a page that wasn't read. For OpenAPI, a name eve gives an operation counts as listed too.
 

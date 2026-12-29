@@ -269,6 +269,9 @@ export interface AvailableConnector {
   /** What the caller enforces, with `newTools` worked in: open-connect never runs a tool. */
   toolFilter?: ToolFilter;
   approval: ApprovalPolicy;
+  /** As the admin set them, for telling a new tool from a reviewed one. */
+  reviewedTools?: string[];
+  newTools?: NewToolsMode;
   dmOnly: boolean;
   /** The credential this principal (or, for an `app` connector, the app) holds for it, if any. Never a token. */
   credential?: {
@@ -279,6 +282,21 @@ export interface AvailableConnector {
     /** When the access token expires; null if it doesn't say. */
     expiresAt: number | null;
   };
+}
+
+/** The settings that say which of a connector's tools may run, and when to ask. */
+export type ToolSettings = Pick<
+  ConnectorFields,
+  "protocol" | "toolFilter" | "approval" | "reviewedTools" | "newTools"
+>;
+
+/** What {@link ToolSettings} say of one tool. */
+export interface ToolVerdict {
+  approval: SettledApproval;
+  /** The filter and `newTools` let it through. */
+  allowed: boolean;
+  /** There are `reviewedTools` and this isn't one of them. */
+  isNew: boolean;
 }
 
 /** What the caller (the eve bridge, a web UI) must enforce, since open-connect never runs a tool. */
@@ -295,6 +313,9 @@ export interface PolicyTool {
   name: string;
   /** The tool only reads: MCP's `readOnlyHint: true`, or an OpenAPI GET or HEAD. Left out, it may write. */
   readOnly?: boolean;
+  /** OpenAPI: the operation's method and path, which name it for eve when it has no operationId. */
+  method?: string;
+  path?: string;
 }
 
 /**
@@ -509,22 +530,20 @@ export function openApiToolName(operationId: string): string {
 }
 
 /**
- * The name eve gives a listed operation, before any "_2": from its operationId, else from its method and
- * path (`operationName` in eve 1.0.0 to 1.30.0).
+ * What eve may call an operation, before any "_2": from its operationId, else from its method and path
+ * (`operationName` in eve 1.0.0 to 1.30.0). A name like "GET /x" is what open-connect lists for an operation
+ * with no operationId, and could be an operationId too, so it gives both.
  */
-export function openApiOperationToolName(operation: {
-  name: string;
-  method?: string;
-  path?: string;
-}): string {
-  const { name, method = "", path = "" } = operation;
-  const own = name === `${method} ${path}` ? "" : openApiToolName(name);
-  if (own !== "") return own;
-  const words = path
+export function openApiToolNames({ name, method = "", path = "" }: PolicyTool): string[] {
+  const own = openApiToolName(name);
+  const [, verb = "", at = ""] = method !== "" ? ["", method, path] : (/^([A-Z]+) (\/.*)$/.exec(name) ?? []);
+  if (own !== "" && name !== `${verb} ${at}`) return [own];
+  const words = at
     .replace(/[{}]/g, "")
     .replace(/[^a-zA-Z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
-  return openApiToolName(`${method.toLowerCase()}_${words}`);
+  const byPath = openApiToolName(`${verb.toLowerCase()}_${words}`);
+  return [own, byPath].filter((candidate) => candidate !== "");
 }
 
 /** Refuses OpenAPI per-tool modes eve couldn't tell apart, or couldn't find, by its own tool names. */
@@ -967,22 +986,14 @@ export function synthesize(
   };
 }
 
-/** Whether the connector's tool filter lets a remote tool through. */
-export function remoteToolAllowed(filter: ToolFilter | undefined, remoteTool: string | undefined): boolean {
-  if (!filter || (filter.allow === undefined && filter.block === undefined)) return true;
-  if (remoteTool === undefined) return false;
-  if (filter.allow !== undefined && !filter.allow.includes(remoteTool)) return false;
-  return !(filter.block ?? []).includes(remoteTool);
-}
-
 const STRICTNESS: Record<ApprovalMode, number> = { never: 0, once: 1, writes: 1, always: 2 };
 
 /**
  * A mode that asks whenever one of these would. `once` and `writes` each ask where the other doesn't, so
  * together they are `always`, and so is a mode this version doesn't know.
  */
-export function strictestApproval(...modes: ApprovalMode[]): ApprovalMode {
-  let out: ApprovalMode = "never";
+export function strictestApproval<M extends ApprovalMode>(...modes: M[]): M | "never" | "always" {
+  let out: M | "never" | "always" = "never";
   for (const mode of modes) {
     if (!Object.hasOwn(STRICTNESS, mode)) return "always";
     if (STRICTNESS[mode] > STRICTNESS[out]) out = mode;
@@ -1005,45 +1016,100 @@ export function approvalModeOf(approval: ApprovalPolicy, remoteTool: string | un
     : approval.default;
 }
 
+/** The names a connector's settings may use for a tool: for an OpenAPI operation, eve's name counts too. */
+export function settingNames(protocol: ConnectorProtocol, tool: PolicyTool): string[] {
+  return protocol === "openapi" ? [tool.name, ...openApiToolNames(tool)] : [tool.name];
+}
+
+/** Whether a filter lets a tool that goes by these names through. */
+function filterAllows({ allow, block = [] }: ToolFilter, names: string[]): boolean {
+  if (names.some((name) => block.includes(name))) return false;
+  return allow === undefined || names.some((name) => allow.includes(name));
+}
+
+/** What a new tool asks for on top of its own mode, unless new tools are treated as any other. */
+const FOR_NEW_TOOLS: ApprovalMode = "writes";
+
 /**
- * The connector's filter and approval with `newTools` worked in, so that whoever enforces those two
- * enforces it as well. The admin's own settings stay as they are on the connector.
+ * What a connector's settings say of each of its tools: the one place that is decided. It gives the same
+ * answers for the admin's own settings and for those listAvailableConnectors returns.
  */
-export function toolRules(def: ConnectorFields): { toolFilter?: ToolFilter; approval: ApprovalPolicy } {
-  const { toolFilter, approval, reviewedTools, newTools } = def;
-  const filter = toolFilter ? { toolFilter } : {};
-  if (!reviewedTools || newTools === "allow") return { ...filter, approval };
-  if (newTools === "block") {
+export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefined) => ToolVerdict {
+  const { protocol, toolFilter = {}, approval, reviewedTools, newTools } = settings;
+  const reviewed = reviewedTools && new Set(reviewedTools);
+  const perTool = approval.perTool ?? {};
+  const limited =
+    toolFilter.allow !== undefined || toolFilter.block !== undefined || (reviewed && newTools === "block");
+  const modeOf = (mode: ApprovalMode, isNew: boolean) =>
+    isNew && newTools !== "allow" ? strictestApproval(mode, FOR_NEW_TOOLS) : mode;
+  return (tool) => {
+    if (!tool) {
+      const mode = modeOf(approval.default, reviewed !== undefined);
+      return { approval: settleApproval(mode, false), allowed: !limited, isNew: false };
+    }
+    const isNew = reviewed !== undefined && !reviewed.has(tool.name);
+    const names = settingNames(protocol, tool);
+    const modes = names.filter((name) => Object.hasOwn(perTool, name)).map((name) => perTool[name]!);
+    // eve's name for an operation can be another's operationId, so by itself it only makes approval stricter,
+    // unless the operation has no name of its own that a setting could use.
+    if (modes.length === 0 || (isToolName(tool.name) && !Object.hasOwn(perTool, tool.name))) {
+      modes.push(approval.default);
+    }
     return {
-      toolFilter: { allow: reviewedTools.filter((name) => remoteToolAllowed(toolFilter, name)) },
-      approval,
+      approval: settleApproval(modeOf(strictestApproval(...modes), isNew), tool.readOnly === true),
+      allowed: !(isNew && newTools === "block") && filterAllows(toolFilter, names),
+      isNew,
     };
-  }
-  const reviewed = new Set(reviewedTools);
-  const forNew = (mode: ApprovalMode) => strictestApproval(mode, "writes");
+  };
+}
+
+/**
+ * The connector's filter and approval with `newTools` worked in, so that a caller that enforces those two by
+ * name enforces it as well. The admin's own settings stay as they are on the connector.
+ */
+export function toolRules(def: ToolSettings): Pick<ToolSettings, "toolFilter" | "approval"> {
+  const { protocol, toolFilter, approval, reviewedTools, newTools } = def;
+  if (!reviewedTools || newTools === "allow") return { ...(toolFilter ? { toolFilter } : {}), approval };
+  const reviewed = new Set(reviewedTools.flatMap((name) => settingNames(protocol, { name })));
   const names = new Set([...reviewedTools, ...Object.keys(approval.perTool ?? {})]);
+  const allowed = reviewedTools.filter((name) =>
+    filterAllows(toolFilter ?? {}, settingNames(protocol, { name })),
+  );
   return {
-    ...filter,
+    ...(newTools === "block"
+      ? { toolFilter: { ...toolFilter, allow: allowed } }
+      : toolFilter
+        ? { toolFilter }
+        : {}),
     approval: {
-      default: forNew(approval.default),
+      default: strictestApproval(approval.default, FOR_NEW_TOOLS),
       perTool: Object.fromEntries(
         [...names].map((name) => {
           const mode = approvalModeOf(approval, name);
-          return [name, reviewed.has(name) ? mode : forNew(mode)];
+          return [name, reviewed.has(name) ? mode : strictestApproval(mode, FOR_NEW_TOOLS)];
         }),
       ),
     },
   };
 }
 
-/** The policy the caller enforces for one remote tool. */
-export function policyFor(def: ConnectorFields, tool: PolicyTool | undefined): ConnectorPolicy {
-  const { toolFilter, approval } = toolRules(def);
-  return {
-    approval: settleApproval(approvalModeOf(approval, tool?.name), tool?.readOnly === true),
-    dmOnly: def.dmOnly,
-    allowed: remoteToolAllowed(toolFilter, tool?.name),
-  };
+/** Refuses a stored row whose tool rules this version can't read (a newer one wrote it, say). */
+export function checkStoredRules(def: ConnectorFields): void {
+  const { toolFilter, approval, reviewedTools, newTools } = def as unknown as Record<string, unknown>;
+  const optional = (value: unknown, check: (value: unknown) => boolean) =>
+    value === undefined || check(value);
+  const names = (value: unknown) => Array.isArray(value) && value.every((name) => typeof name === "string");
+  const readable =
+    isRecord(approval) &&
+    optional(approval.perTool, isRecord) &&
+    optional(toolFilter, (f) => isRecord(f) && optional(f.allow, names) && optional(f.block, names)) &&
+    optional(reviewedTools, names) &&
+    optional(newTools, (mode) => NEW_TOOLS.has(mode) && reviewedTools !== undefined);
+  if (!readable) {
+    throw bad(
+      `Connector "${def.slug}": this version can't read its toolFilter, approval, reviewedTools or newTools. Save it again.`,
+    );
+  }
 }
 
 /** A read of a connector: everything but the secret. */

@@ -490,7 +490,13 @@ export function createClient(options: ClientOptions) {
         ) {
           throw shapeError("a connector policy");
         }
-        return body as unknown as ConnectorPolicy;
+        const { approval, dmOnly, allowed } = body;
+        // A service of another version can have a mode this one doesn't know.
+        return {
+          approval: approval === "never" || approval === "once" ? approval : "always",
+          dmOnly,
+          allowed,
+        };
       },
     },
   };

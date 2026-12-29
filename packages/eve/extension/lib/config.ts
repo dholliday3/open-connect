@@ -119,7 +119,10 @@ const CONNECTORS = {
   allowJoinedTurns: ["boolean", "function"],
   offerDisconnected: ["boolean"],
   onUnavailable: ["function"],
-} as const;
+} as const satisfies Record<
+  keyof Omit<ConnectorConnectionsOptions, "principal" | "mounted" | "reserved">,
+  readonly string[]
+>;
 const OBJECTS = ["tools", "grants", "catalog", "audit"] as const;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

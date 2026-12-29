@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { toolRules } from "../src/connectors.js";
 import {
   type ApprovalMode,
   type ConnectorInput,
-  openApiOperationToolName,
+  openApiToolNames,
   type Principal,
+  settleApproval,
   strictestApproval,
+  type ToolSettings,
+  toolPolicy,
 } from "../src/index.js";
 import { connectorConnect, mcpConnector, mcpServer, root, type Setup, setup } from "./connector-helpers.js";
 import { alice } from "./helpers.js";
@@ -104,7 +108,11 @@ describe("a server that renames its tools", () => {
   it("gives every caller the same rules, and an admin their own settings back", async () => {
     const { s } = await saved({ reviewedTools: names, newTools: "block" });
     const [available] = await s.connect.listAvailableConnectors(alice);
-    expect(available?.toolFilter).toEqual({ allow: ["list_issues", "save_issue"] });
+    expect(available).toMatchObject({
+      toolFilter: { allow: ["list_issues", "save_issue"], block: ["delete_issue"] },
+      reviewedTools: names,
+      newTools: "block",
+    });
     expect(await s.connect.admin.getConnector("notes")).toMatchObject({
       toolFilter: { block: ["delete_issue"] },
       reviewedTools: names,
@@ -129,8 +137,16 @@ describe("approval mode writes", () => {
       { name: "write", annotations: { readOnlyHint: false } },
       { name: "silent" },
       { name: "odd", annotations: { readOnlyHint: "true" } },
+      { name: "bad name", annotations: READ },
     ];
-    expect(await verdicts(s)).toEqual({ read: "never", write: "always", silent: "always", odd: "always" });
+    expect(await verdicts(s)).toEqual({
+      read: "never",
+      write: "always",
+      silent: "always",
+      odd: "always",
+      // open-connect can't name it, so neither the list nor the policy says it is allowed.
+      "bad name": "blocked",
+    });
     // A caller that doesn't say whether the tool reads is told to ask.
     expect((await s.connect.connectorPolicy("notes", alice, { name: "read" })).approval).toBe("always");
     await expect(s.connect.connectorPolicy("notes", alice, "read" as never)).rejects.toMatchObject({
@@ -169,15 +185,118 @@ describe("a shared token asked for on behalf of several people", () => {
     for (const others of [[carol], [bob, carol], [{ type: "robot", id: "bob" } as unknown as Principal]]) {
       await expect(ask("notes", others)).rejects.toMatchObject({ code: "not_granted" });
     }
+    await expect(ask("notes", [carol])).rejects.toMatchObject({ alsoFor: true });
+    const other = s.connect.token({ connection: "notes", tool: "notes", principal: carol, alsoFor: [bob] });
+    await expect(other).rejects.toMatchObject({ code: "not_granted", alsoFor: undefined });
     await expect(ask("own", [bob])).rejects.toMatchObject({ code: "not_granted" });
   });
 });
 
-describe("openApiOperationToolName", () => {
-  it("takes the operationId, else the method and path", () => {
-    const named = (name: string) => openApiOperationToolName({ name, method: "GET", path: "/a/{id}/b-c" });
-    expect(named("things.list")).toBe("things_list");
-    expect(named("GET /a/{id}/b-c")).toBe("get_a_id_b_c");
-    expect(named("...")).toBe("get_a_id_b_c");
+describe("what eve may call an OpenAPI operation", () => {
+  it("comes from the operationId, else from the method and path", () => {
+    const named = (name: string) => openApiToolNames({ name, method: "GET", path: "/a/{id}/b-c" });
+    expect(named("things.list")).toEqual(["things_list"]);
+    expect(named("DELETE /x")).toEqual(["DELETE_x"]);
+    expect(named("GET /a/{id}/b-c")).toEqual(["GET_a_id_b-c", "get_a_id_b_c"]);
+    expect(named("...")).toEqual(["get_a_id_b_c"]);
+    expect(openApiToolNames({ name: "GET /a" })).toEqual(["GET_a", "get_a"]);
+    expect(openApiToolNames({ name: "..." })).toEqual([]);
+  });
+});
+
+describe("the rules a caller gets", () => {
+  it("decide the same as the admin's own settings, for any of them", () => {
+    // Every tool here has a name eve changes or could mistake for another's.
+    const tools = ["a.b", "a_b", "c", "DELETE /x"].flatMap((name) =>
+      [true, false].map((readOnly) => ({ name, readOnly })),
+    );
+    const modes: ApprovalMode[] = ["never", "once", "writes", "always"];
+    let seed = 7;
+    const pick = <T>(from: readonly T[]): T => {
+      seed = (seed * 48271) % 2147483647;
+      return from[seed % from.length]!;
+    };
+    const some = (from: string[]) => from.filter(() => pick([true, false]));
+    const all = ["a.b", "a_b", "c", "DELETE_x"];
+    for (let i = 0; i < 5_000; i++) {
+      const settings: ToolSettings = {
+        protocol: pick(["mcp", "openapi"]),
+        toolFilter: pick([
+          undefined,
+          { allow: some(all) },
+          { block: some(all) },
+          { allow: some(all), block: some(all) },
+        ]),
+        approval: {
+          default: pick(modes),
+          perTool: Object.fromEntries(some(all).map((name) => [name, pick(modes)])),
+        },
+        ...pick([{}, { reviewedTools: some(all.slice(0, 3)), newTools: pick(["allow", "ask", "block"]) }]),
+      };
+      const own = toolPolicy(settings);
+      const given = toolPolicy({ ...settings, ...toolRules(settings) });
+      const plain = toolPolicy({ ...settings, reviewedTools: undefined, newTools: undefined });
+      for (const tool of [undefined, ...tools]) {
+        const strict = { never: 0, once: 1, always: 2 };
+        // eve calls both a.b and a_b "a_b", so a reviewed a_b can only make a.b stricter for a caller.
+        const shared = tool?.name === "a.b" && settings.reviewedTools?.includes("a_b");
+        if (!shared) expect({ settings, tool, ...given(tool) }).toEqual({ settings, tool, ...own(tool) });
+        expect(strict[given(tool).approval]).toBeGreaterThanOrEqual(strict[own(tool).approval]);
+        expect(given(tool).allowed).toBe(own(tool).allowed);
+        // Setting reviewedTools never makes a tool freer.
+        expect(strict[own(tool).approval]).toBeGreaterThanOrEqual(strict[plain(tool).approval]);
+        if (own(tool).allowed) expect(plain(tool).allowed).toBe(true);
+      }
+    }
+    expect(settleApproval("later" as ApprovalMode, true)).toBe("always");
+  });
+});
+
+describe("a stored connector whose tool rules this version can't read", () => {
+  it.each([
+    { reviewedTools: { v: 2 } },
+    { reviewedTools: null, newTools: "block" },
+    { newTools: "block" },
+    { reviewedTools: ["a"], newTools: "hide" },
+    { toolFilter: { allow: "a" } },
+    { approval: null },
+  ])("is ignored with a reason, and the others go on: %j", async (odd) => {
+    const { s } = await saved({});
+    const { version: _, ...row } = (await s.storage.getDefinition("notes"))!;
+    await s.storage.saveDefinition({ ...row, ...odd, slug: "odd" } as never);
+    expect((await s.connect.listAvailableConnectors(alice)).map((c) => c.slug)).toEqual(["notes"]);
+    expect(await s.connect.admin.getConnector("odd")).toMatchObject({
+      active: false,
+      problem: expect.stringContaining("can't read its toolFilter"),
+    });
+  });
+});
+
+describe("names the settings hold that an OpenAPI spec no longer has", () => {
+  it("counts eve's names for an operation as there", async () => {
+    const spec = {
+      openapi: "3.1.0",
+      paths: {
+        "/a": { get: { operationId: "a.b" }, post: { operationId: "a_b" } },
+        "/r/{id}": { get: {} },
+      },
+    };
+    const s = setup({ fetch: async () => Response.json(spec), allowHosts: ["127.0.0.1"] });
+    await s.connect.admin.saveConnector(
+      {
+        slug: "notes",
+        name: "Notes",
+        protocol: "openapi",
+        provider: "sybill",
+        specUrl: "http://127.0.0.1/openapi.json",
+        authMode: "user",
+        allowedGroups: ["support"],
+        toolFilter: { allow: ["a.b", "a_b_2", "gone"], block: ["get_r_id"] },
+        approval: { default: "never", perTool: { a_b: "always", lost: "once" } },
+        reviewedTools: ["a.b", "old"],
+      },
+      root,
+    );
+    expect((await s.connect.listRemoteTools("notes", alice)).missing).toEqual(["gone", "lost", "old"]);
   });
 });

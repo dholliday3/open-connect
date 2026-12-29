@@ -1,8 +1,9 @@
 // Drives the built agent as a deploy runs it (node .output/server/index.mjs), against fake MCP servers on
 // 127.0.0.1 and a real Postgres: each kind of MCP credential, a key or token the server turns down, and the
-// daily audit clean-up; and the rules for tools: a server that renames them, approval before writes, the host's own
-// rule, turns other people join, and a connector nobody connected. No provider and no real model is contacted. It fails if a key or token shows up in
-// anything the model was sent, the event stream, the agent's log, or a request to another server.
+// daily audit clean-up; and the rules for tools: a server that renames them, approval before writes, the
+// host's own rule, an approval that comes after a restart, turns other people join, and a connector nobody
+// connected. No provider and no real model is contacted. It fails if a key or token shows up in anything the
+// model was sent, the event stream, the agent's log, or a request to another server.
 // Needs OPEN_CONNECT_TEST_DATABASE_URL (a transaction-mode pooler URL works), and `pnpm run build` first.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -65,7 +66,7 @@ async function mcp(quirks: Partial<McpQuirks> = {}): Promise<FakeMcpServer> {
   return server;
 }
 
-async function start(args: string[], port: number, ready: string): Promise<void> {
+async function start(args: string[], port: number, ready: string): Promise<ChildProcess> {
   const child = spawn(process.execPath, args, {
     env: {
       ...process.env,
@@ -86,23 +87,28 @@ async function start(args: string[], port: number, ready: string): Promise<void>
   for (const stream of [child.stdout!, child.stderr!]) stream.on("data", (chunk) => (log += chunk));
   for (let i = 0; i < 300; i++) {
     const up = await fetch(`http://127.0.0.1:${port}${ready}`).catch(() => undefined);
-    if (up?.ok) return;
+    if (up?.ok) return child;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`The agent didn't start on port ${port}.`);
 }
 
+const as = (user: string) => ({ "x-test-user": user, "content-type": "application/json" });
+
 /** One message in a new session, as this user; returns the turn's events as text. */
 async function say(user: string, message: string): Promise<string> {
-  const headers = { "x-test-user": user, "content-type": "application/json" };
+  return read(`${await session(user, message)}/stream`, as(user));
+}
+
+async function session(user: string, message: string): Promise<string> {
   const created = await fetch(`${AGENT}/eve/v1/session`, {
     method: "POST",
-    headers,
+    headers: as(user),
     body: JSON.stringify({ message }),
   });
   const { sessionId } = (await created.json()) as { sessionId: string };
   if (!sessionId) throw new Error(`No session: ${created.status}`);
-  return read(`${AGENT}/eve/v1/session/${sessionId}/stream`, headers);
+  return `${AGENT}/eve/v1/session/${sessionId}`;
 }
 
 /** Ada asks for something, and before the agent gets to it someone else joins her turn. */
@@ -112,26 +118,40 @@ async function joined(message: string, by: string): Promise<string> {
   const post = async (user: string, text: string) => {
     const answer = await fetch(room, {
       method: "POST",
-      headers: { "x-test-user": user, "content-type": "application/json" },
+      headers: as(user),
       body: JSON.stringify({ message: text }),
     });
     return (await answer.json()) as { sessionId: string };
   };
   const { sessionId } = await post("ada", message);
-  const waiting = () => readFile(modelLog, "utf8").then((seen) => seen.includes(message));
-  for (let i = 0; i < 100 && !(await waiting()); i++) await new Promise((r) => setTimeout(r, 100));
+  await until(`the model to read "${message}"`, async () =>
+    (await readFile(modelLog, "utf8")).includes(message),
+  );
   await post(by, "and hurry");
   await writeFile(joinedFile, "");
   return read(`${AGENT}/rooms/stream/${sessionId}`, {});
 }
 
-async function read(url: string, headers: Record<string, string>): Promise<string> {
+async function until(what: string, done: () => boolean | Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (await done()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Waited 10 seconds for ${what}.`);
+}
+
+/** A session's events as text, up to the first that matches `end`. */
+async function read(
+  url: string,
+  headers: Record<string, string>,
+  end = /"type":"turn\.(settled|paused)"/,
+): Promise<string> {
   const stream = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
   let text = "";
   const decoder = new TextDecoder();
   for await (const chunk of stream.body!) {
     text += decoder.decode(chunk as Uint8Array, { stream: true });
-    if (/"type":"turn\.(settled|paused)"/.test(text)) break;
+    if (end.test(text)) break;
   }
   streams += text;
   return text;
@@ -195,7 +215,8 @@ try {
   const callback = new URL(await oauth.approve(begun.url));
   await admin.engine.finishConnect(callback.searchParams, begun.browserNonce);
 
-  await start([".output/server/index.mjs"], PORT, "/eve/v1/health");
+  const agent = () => start([".output/server/index.mjs"], PORT, "/eve/v1/health");
+  const running = await agent();
 
   for (const [slug, server, name, value] of [
     ["header-key", header, "x-api-key", keys.header],
@@ -331,6 +352,51 @@ try {
     /search ran with/,
   );
 
+  // A person approves once the agent runs in another process, as after a deploy or on another instance. eve
+  // refuses the call when anything the turn remembered has changed, and a connector the agent can't load (its
+  // host isn't in the agent's allowHosts) is something to remember.
+  const approved = await mcp({ noAuth: true, noResourceMetadata: true });
+  await save("approved", approved, {
+    mcpAuth: { type: "none" },
+    authMode: "app",
+    approval: { default: "always" },
+  });
+  const other = openConnect({ ...admin.engine.options, allowHosts: ["localhost"] });
+  await other.admin.saveConnector(
+    {
+      slug: "wrong",
+      name: "wrong",
+      protocol: "mcp",
+      url: "http://localhost:9/mcp",
+      mcpAuth: { type: "none" },
+      authMode: "app",
+      allowedGroups: ["team"],
+    },
+    ROOT,
+  );
+  const approving = await session("ada", "call approved");
+  const asked = await read(`${approving}/stream`, as("ada"));
+  expect("approved: asks first", asked, PAUSED);
+  // unmeasured: eve writes the paused step down just after it says so, and runs one it hadn't again.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  process.kill(-running.pid!, "SIGTERM");
+  await until("the agent to stop", () => running.exitCode !== null || running.signalCode !== null);
+  await agent();
+  const interactionId = /"interactionId":"([^"]+)"/.exec(asked)?.[1];
+  const answer = await fetch(approving, {
+    method: "POST",
+    headers: as("ada"),
+    body: JSON.stringify({ answers: [{ interactionId, optionId: "approve" }] }),
+  });
+  expect("approved: the answer is taken after a restart", answer.ok, true);
+  expect(
+    "approved: and the call runs",
+    await read(`${approving}/stream`, as("ada"), /"type":"turn\.settled"/),
+    /search ran with/,
+  );
+  expect("approved: once", approved.calls.tools_call, 1);
+  await admin.admin.deleteConnector("wrong", ROOT);
+
   // A shared credential nobody connected: the agent can say so, and the host is told once a turn.
   const broken = await mcp({ keyHeaders: { "x-api-key": "unset" } });
   await save("broken", broken, {
@@ -344,8 +410,8 @@ try {
     /isn't connected for this app/,
   );
   const told = (await readFile(unavailableLog, "utf8"))
-    .trim()
     .split("\n")
+    .filter((line) => line !== "")
     .map((line) => JSON.parse(line));
   expect(
     "broken: the host is told once",
@@ -405,7 +471,7 @@ try {
   expect(
     "every connection's calls are audited, the open server's too",
     audit.rows.map((row) => row.connection).join(),
-    "bearer-key,billing,header-key,issues,locked,loose,notes,oauth,open,ruled,shared-key,writes",
+    "approved,bearer-key,billing,header-key,issues,locked,loose,notes,oauth,open,ruled,shared-key,writes",
   );
 
   // `eve start` runs schedules by the clock; `eve dev` has a route that runs one now.

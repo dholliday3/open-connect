@@ -297,7 +297,8 @@ connectors: {
 ```
 
 - **Your answer is final.** A policy that answers `"not-applicable"` skips an approval the connector asks for, so end with `base(ctx)`. `undefined`, from the rule or its policy, means `base`.
-- **It fails closed.** If the rule or its policy throws, the call is denied, the model is told that this agent's rule failed, and the error goes to `onError`.
+- **A blocked tool stays blocked.** The connector's filter and `newTools: "block"` hold whatever you answer.
+- **It fails closed.** If the rule or its policy throws, or answers something eve can't take (a promise from the rule itself, say), the call is denied, the model is told that this agent's rule failed, and the error goes to `onError`.
 - **eve's object form works too** (`{ request, prompt, response }`), for your own prompt or for who may answer it.
 - `listRemoteTools` and `connectorPolicy` don't know about your rule: they report the connector's settings.
 - An `eveConnections` entry has its own `approval`.
@@ -319,8 +320,10 @@ connectors: {
 | `unavailable` | the database, or the mapping from eve's caller to a principal, failed. `connector` is left out: no connector could be offered |
 
 - **A shared connector that isn't connected is still offered** (`offered: true`), so eve tells the model why its tools can't be used and the agent can say so. Leave it out instead with `offerDisconnected: false`.
-- **Not reported:** what is left out on purpose, by a grant, `dmOnly`, `filter` or `includePersonal`; and a person who hasn't connected their own account, whom eve asks.
+- **Its name counts too.** A shared connector that isn't connected gives way to one that works, but on eve 1.26 and later it still can't share a name with the agent's own tools or connections ([below](#names-from-eve-126)).
+- **Not reported:** what is left out on purpose, by a grant, `dmOnly`, `filter` or `includePersonal`; and a person who hasn't connected their own account, whom eve asks. A connector open-connect can't load is reported in every turn, whoever is asking.
 - The turn doesn't wait for your callback, and an error in it goes to `onError`.
+- The mount's functions (`filter`, `connectionName`, `approval`, `allowJoinedTurns`) answer at once. A promise counts as a failure.
 
 ### Names from eve 1.26
 
@@ -351,9 +354,14 @@ eve 1.9.0 keeps an MCP tool's name, so `perTool` is read as written. It renames 
 
 A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`). An operationId eve keeps is trusted as the spec's own: a spec that has both `a.b` and `a_b`, with `a.b` first, gives `a.b` the name `a_b` and so the mode set for `a_b`. 
 
-eve gives the policy nothing about an OpenAPI operation but its name, so for mode `writes` (and `newTools: "ask"`, which uses it) open-connect reads the spec itself, at most once a minute per connector, and finds the operations the name can stand for. The call runs without asking only when each of them may. It asks every time when open-connect can't read the spec: it reads JSON only, where eve also takes YAML. eve reads the spec on its own, so an operation that changes from `GET` to something else can run unasked for up to a minute.
+eve gives the policy nothing about an OpenAPI operation but its name, so for mode `writes` and for `newTools` (`ask` or `block`) open-connect reads the spec itself, at most once a minute per connector, and finds the operations the name can stand for. Then each operation gets its own mode, as `listRemoteTools` reports it, and:
 
-The tool filter isn't affected: eve matches `operations` against the operationId as well as its own name.
+- A name that can stand for several operations gets the strictest answer of them all.
+- With `newTools: "block"`, a new operation that eve gives a reviewed one's name is refused. When the name could be either's, it asks.
+- **When open-connect can't read the spec** (it reads JSON only, where eve also takes YAML), the name alone decides, as above: a name with its own mode keeps it, and any other asks before every call.
+- eve reads the spec on its own, so an operation that changes from `GET` to something else can run unasked for up to a minute.
+
+The tool filter goes by both names: eve matches `operations` against the operationId as well as its own name, and so does open-connect. A block on eve's name holds with `_2` too.
 
 ## Wiring it by hand
 
@@ -377,6 +385,6 @@ With a getter, a failure to build (a key that isn't set) becomes a `config_error
 ## Limits
 
 - **`writes` and `newTools: "ask"` trust the server's marking.** An MCP server that marks a tool `readOnlyHint: true` has it run unasked, whatever it does. Use `newTools: "block"` for a server you don't trust that far.
-- **A renamed OpenAPI operation** that eve gives the same name (`a.b` to `a_b`) keeps the old name's settings in eve.
+- **An OpenAPI operation that takes a name eve gave another** (`a.b` after `a_b`) gets that one's settings in eve, unless the connector has `reviewedTools` and its spec is JSON.
 - **One mount per agent.** The connect routes live at a fixed path, `/eve/v1/open-connect/:path`, so a second mount of the package would claim the same route. Put every connection in one mount.
 - **Callers from several sign-ins.** The default principal mapping uses eve's `principalId` for users. If your agent has two authenticators that can issue the same id (for example a Discord snowflake and a Twilio number space that overlap), pass your own `principal` mapping that includes the authenticator, so two people never share a credential. Access-list members match by id the same way.

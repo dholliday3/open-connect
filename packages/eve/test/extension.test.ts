@@ -45,6 +45,13 @@ describe("the extension's config", () => {
     [
       {
         ...atBuild,
+        eveConnections: { linear: { ...atBuild.eveConnections.linear, allowJoinedTurns: "yes" } },
+      },
+      "eveConnections.linear.allowJoinedTurns must be true or false",
+    ],
+    [
+      {
+        ...atBuild,
         eveConnections: { linear: { ...atBuild.eveConnections.linear, allowJoinedTurns: true } },
       },
       "allowJoinedTurns is for a tool on the shared token",
@@ -144,6 +151,65 @@ describe("the extension's connections", () => {
     // The key isn't set: the token request says so, and the turn goes on.
     const auth = await (linear.auth as (ctx: unknown) => Promise<{ getToken: () => Promise<unknown> }>)(ctx);
     await expect(auth.getToken()).rejects.toMatchObject({ reason: "config_error" });
+    // So does the report on self-serve connectors, which has no open-connect to go through.
+    await vi.waitFor(() =>
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/^open-connect: /)),
+    );
+  });
+
+  it("hands every option on, and sends an error in onUnavailable to onError", async () => {
+    const errors: string[] = [];
+    const every = {
+      includePersonal: false,
+      filter: () => true,
+      connectionName: () => "x",
+      approval: () => undefined,
+      allowJoinedTurns: true,
+      offerDisconnected: false,
+      onUnavailable: () => Promise.reject(new Error("pager down")),
+    };
+    expect(messages({ ...atBuild, connectors: every })).toBe("");
+    await mount({ connectors: every, onError: (error) => errors.push(error.message) });
+    const connections = resolverOf((await import("../extension/connections/tools.ts")).default);
+    const auth = { current: null, initiator: null };
+    await connections({ session: { auth }, memo: async (_key: unknown, fn: () => unknown) => fn() });
+    await vi.waitFor(() => expect(errors).toEqual(["pager down"]));
+  });
+
+  it.each([
+    [undefined, "turn_steered"],
+    [true, "not_connected"],
+  ])("goes on in a turn others joined when an entry says so: %s", async (allowJoinedTurns, reason) => {
+    await mount({
+      storage: memoryStorage(),
+      encryptionKeys: { current: "k1", keys: { k1: randomBytes(32).toString("base64") } },
+      publicUrl: "https://agent.example.com",
+      allowBearerLinks: true,
+      connections: { calls: { provider: "sybill" } },
+      tools: { "calls.read": { connection: "calls", token: "app", capability: "calls" } },
+      grants: { calls: ["user:ada", "user:bob"] },
+      eveConnections: {
+        calls: {
+          tool: "calls.read",
+          url: "https://calls.example.com/mcp",
+          description: "Calls",
+          ...(allowJoinedTurns ? { allowJoinedTurns } : {}),
+        },
+      },
+    });
+    const person = (principalId: string) => ({
+      principalId,
+      principalType: "user",
+      authenticator: "test",
+      attributes: {},
+    });
+    const ctx = {
+      session: { auth: { current: person("ada"), initiator: person("ada"), steeredBy: [person("bob")] } },
+    };
+    const connections = resolverOf((await import("../extension/connections/tools.ts")).default);
+    const { calls } = (await connections(ctx))!;
+    const auth = await (calls!.auth as (ctx: unknown) => Promise<{ getToken: () => Promise<unknown> }>)(ctx);
+    await expect(auth.getToken()).rejects.toMatchObject({ reason });
   });
 });
 

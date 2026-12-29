@@ -1,7 +1,3 @@
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
   type AvailableConnector,
   type ConnectorInput,
@@ -34,6 +30,7 @@ import {
   type PrincipalMapper,
   toolFilterFor,
 } from "../extension/lib/runtime.js";
+import { eveOperations } from "./eve-operations.js";
 
 const BASE = "https://agent.example.com/connect";
 const root: Principal = { type: "user", id: "root" };
@@ -175,7 +172,9 @@ describe("connectorConnections refusals", () => {
       throw new Error("directory down: PLANTED-secret");
     };
     expect(await connectorConnections(s.connect, dynamicContext(ALICE), { principal: failing })).toBeNull();
-    expect(s.errors.map((e) => e.message)).toContain("directory down: PLANTED-secret");
+    expect(s.errors.map((e) => e.message)).toEqual([
+      "The mapping from eve's caller to a principal failed. (directory down: PLANTED-secret)",
+    ]);
   });
 
   it("offers nothing when the connector list can't be read, rather than failing the turn", async () => {
@@ -183,7 +182,7 @@ describe("connectorConnections refusals", () => {
     await s.connect.admin.saveConnector(connector(), root);
     s.connect.listAvailableConnectors = () => Promise.reject(new Error("database down"));
     expect(await connectorConnections(s.connect, dynamicContext(ALICE))).toBeNull();
-    expect(s.errors.map((e) => e.message)).toContain("database down");
+    expect(s.errors.map((e) => e.message)).toEqual(["The connectors couldn't be read. (database down)"]);
   });
 
   it("leaves a DM-only connector out of a shared conversation and one eve doesn't describe", async () => {
@@ -263,21 +262,6 @@ describe("approvalFor", () => {
     expect(mounted(approvalContext("Connect__notes__search"))).toBe("user-approval");
   });
 });
-
-/** eve's own OpenAPI naming (not exported), which decides `ctx.toolName` for an OpenAPI tool. */
-interface EveOperations {
-  operationName(operation: { operationId?: string }, method: string, path: string): string;
-  uniqueName(name: string, taken: Set<string>): string;
-}
-/** Where eve keeps that module: 1.9 and 1.16 differ. */
-const EVE_OPERATIONS_PATHS = [
-  "runtime/connections/openapi-operations.js",
-  "connections/runtime/openapi-operations.js",
-];
-const eveRoot = dirname(createRequire(import.meta.url).resolve("eve"));
-const eveOperationsPath = EVE_OPERATIONS_PATHS.map((p) => join(eveRoot, p)).find((p) => existsSync(p));
-if (!eveOperationsPath) throw new Error("eve's openapi-operations module moved; add its path here");
-const eveOperations = (await import(pathToFileURL(eveOperationsPath).href)) as EveOperations;
 
 /** eve's names for these operationIds, in order, as one spec would get them. */
 function eveNames(operationIds: string[]): string[] {
@@ -404,7 +388,7 @@ describe("connectorConnections names", () => {
     await s.connect.admin.saveConnector(connector({ slug: "notes" }), root);
     // The default name is the slug; eve's names start with a letter.
     expect(Object.keys((await connectorConnections(s.connect, dynamicContext(ALICE)))!)).toEqual(["notes"]);
-    expect(s.errors.map((e) => e.message).join("\n")).toContain('connector "1notes" left out');
+    expect(s.errors.map((e) => e.message).join("\n")).toContain('Connector "1notes" is left out');
     // Two connectors mapped to one name: the second is left out.
     const same = await connectorConnections(s.connect, dynamicContext(ALICE, undefined, "turn-2"), {
       connectionName: () => "shared",
@@ -421,7 +405,7 @@ describe("connectorConnections names", () => {
       },
     });
     expect(failing).toEqual({});
-    expect(s.errors.map((e) => e.message)).toContain("naming broke");
+    expect(s.errors.map((e) => e.message).join()).toContain("naming broke");
   });
 });
 
@@ -435,7 +419,7 @@ describe("connectorConnections from an extension", () => {
       reserved: ["notes"],
     }))!;
     expect(Object.keys(set)).toEqual(["wiki"]);
-    expect(s.errors.map((e) => e.message).join("\n")).toContain('connector "notes" left out');
+    expect(s.errors.map((e) => e.message).join("\n")).toContain('Connector "notes" is left out');
     const approval = defined(set.wiki).approval as (ctx: ApprovalContext) => unknown;
     expect(approval(approvalContext("connect__wiki__search"))).toBe("not-applicable");
   });

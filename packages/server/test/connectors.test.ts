@@ -287,6 +287,18 @@ describe("connectors through the service and the client", () => {
         )
       ).code,
     ).toBe("not_granted");
+    // alsoFor is too: nobody who sends it may think those people were checked.
+    const several = await raw("/v1/token", {
+      method: "POST",
+      body: JSON.stringify({
+        connection: "notes",
+        principal: alice,
+        tool: "notes",
+        remoteTool: "search",
+        alsoFor: [],
+      }),
+    });
+    expect(several.status).toBe(400);
     // toolFilterEnforced is library-only: the service never forwards it, so naming no tool is refused.
     const unnamed = await raw("/v1/token", {
       method: "POST",
@@ -306,6 +318,18 @@ describe("connectors through the service and the client", () => {
       allowed: true,
     });
     expect(await web.connectors.policy("notes", alice, { name: "delete" })).toMatchObject({ allowed: false });
+    await web.connectors.save(notes({ approval: { default: "writes" } }), root);
+    const asks = async (readOnly?: boolean) =>
+      (
+        await web.connectors.policy("notes", alice, {
+          name: "search",
+          ...(readOnly === undefined ? {} : { readOnly }),
+        })
+      ).approval;
+    expect([await asks(true), await asks(false), await asks()]).toEqual(["never", "always", "always"]);
+    for (const query of ["remoteTool=search&readOnly=yes", "readOnly=true"]) {
+      expect((await raw(`/v1/connectors/notes/policy?principal=user:alice&${query}`)).status).toBe(400);
+    }
     // carol isn't in support: no policy for her, the same answer as for a connector that doesn't exist.
     const carol: Principal = { type: "user", id: "carol" };
     const unusable = await refusal(web.connectors.policy("notes", carol));

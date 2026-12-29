@@ -271,6 +271,9 @@ export function createService(options: ServiceOptions): Service {
   app.post("/v1/token", async (c) => {
     const body = await jsonBody(c);
     if (body instanceof Response) return body;
+    if (body.alsoFor !== undefined) {
+      return badRequest(c, "The service doesn't check alsoFor. Ask for each person's token by itself.");
+    }
     if (!(await inScope(c, body.connection)))
       return outOfScope(c, "token", body.connection, body.principal, body.tool);
     const caller = c.get("caller");

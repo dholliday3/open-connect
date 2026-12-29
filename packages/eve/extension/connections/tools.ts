@@ -8,7 +8,7 @@ import {
 import extension from "../extension.js";
 import type { ConnectExtensionConfig, EveConnectionConfig } from "../lib/config.js";
 import { ready, report } from "../lib/connect.js";
-import { connectorConnections, openConnectCredentials } from "../lib/runtime.js";
+import { connectorConnections, openConnectCredentials, unavailableAsError } from "../lib/runtime.js";
 
 let built: Record<string, DynamicConnectionDefinition> | undefined;
 
@@ -73,7 +73,14 @@ export default defineDynamic(async (ctx) => {
   const more = await connectorConnections(ready, ctx, {
     ...options,
     // Here, since there is no engine to report to when open-connect itself couldn't be built.
-    onUnavailable: options.onUnavailable ?? (({ error, message }) => report(c, error ?? new Error(message))),
+    onUnavailable: async (problem) => {
+      try {
+        if (options.onUnavailable) await options.onUnavailable(problem);
+        else report(c, unavailableAsError(problem));
+      } catch (error) {
+        report(c, error instanceof Error ? error : new Error(String(error)));
+      }
+    },
     ...(c.principal ? { principal: c.principal } : {}),
     mounted: true,
     reserved: Object.keys(set),
