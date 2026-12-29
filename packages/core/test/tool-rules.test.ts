@@ -226,7 +226,9 @@ describe("the rules a caller gets", () => {
       for (const tool of [undefined, ...tools]) {
         const strict = { never: 0, once: 1, always: 2 };
         // eve calls both a.b and a_b "a_b", so a reviewed a_b can only make a.b stricter for a caller.
-        const shared = tool?.name === "a.b" && settings.reviewedTools?.includes("a_b");
+        // So can a mode set for a.b as a_b, where nothing says the two are one operation.
+        const underEve = !Object.hasOwn(settings.approval.perTool!, "a.b") && settings.approval.perTool!.a_b;
+        const shared = tool?.name === "a.b" && (settings.reviewedTools?.includes("a_b") || underEve);
         if (!shared) expect({ settings, tool, ...given(tool) }).toEqual({ settings, tool, ...own(tool) });
         expect(strict[given(tool).approval]).toBeGreaterThanOrEqual(strict[own(tool).approval]);
         expect(given(tool).allowed).toBe(own(tool).allowed);

@@ -1091,7 +1091,12 @@ export function toolRules(def: ToolSettings): Pick<ToolSettings, "toolFilter" | 
     return { toolFilter: { ...toolFilter, allow }, approval };
   }
   const reviewed = new Set(reviewedTools.flatMap((name) => settingNames(protocol, { name })));
-  const names = new Set([...reviewedTools, ...Object.keys(approval.perTool ?? {})]);
+  const perTool = approval.perTool ?? {};
+  // A reviewed tool keeps the default by name, unless its mode is set under eve's name for it.
+  const byDefault = reviewedTools.filter(
+    (name) => !settingNames(protocol, { name }).some((other) => Object.hasOwn(perTool, other)),
+  );
+  const names = new Set([...byDefault, ...Object.keys(perTool)]);
   return {
     ...filter,
     approval: {

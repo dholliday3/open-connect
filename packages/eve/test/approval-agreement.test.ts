@@ -364,8 +364,8 @@ describe("an OpenAPI operation eve names otherwise", () => {
     };
     const { connect } = setup();
     const served = await specServer(openApi({}));
-    const same: object[] = [];
-    const stricter: object[] = [];
+    let same = 0;
+    const stricter: { name: string; id: string; others: string[] }[] = [];
     for (let round = 0; round < 400; round++) {
       const paths: Paths = {};
       for (let p = 0; p < 5; p++) {
@@ -405,14 +405,26 @@ describe("an OpenAPI operation eve names otherwise", () => {
           ...about,
           ok: true,
         });
-        if (exact && tool.usable) (enforced === said ? same : stricter).push(about);
+        if (exact && tool.usable) {
+          if (enforced === said) same++;
+          else
+            stricter.push({
+              name,
+              id: id!,
+              others: [...eve.map((t) => t.id ?? ""), ...(settings.reviewedTools ?? [])],
+            });
+        }
       }
       const known = new Set([...eve.map((t) => t.name), ...tools.map((t) => t.name)]);
       expect(missing.filter((name) => known.has(name))).toEqual([]);
     }
-    // Stricter only where eve's name for an operation is another one's operationId.
-    expect(same.length).toBeGreaterThan(2_000);
-    expect(stricter.length).toBeLessThan(20);
+    expect(same).toBeGreaterThan(2_000);
+    // Stricter only where eve's name for the operation has a "_2", or is another operation's or reviewed tool's own.
+    for (const { name, id, others } of stricter) {
+      const own = openApiToolName(id);
+      const shared = name !== own || others.some((other) => other !== id && openApiToolName(other) === own);
+      expect({ name, id, shared }).toEqual({ name, id, shared: true });
+    }
   });
 
   it("goes by a setting for eve's own name: with `_2`, and for an operation with no operationId", async () => {
@@ -471,6 +483,37 @@ describe("an OpenAPI operation eve names otherwise", () => {
       clock.now += 60_000;
       expect(await ask("a_b", "a.b")).toBe("blocked");
     }
+  });
+
+  it("asks what the name alone would, too, once the last spec it read may be out of date", async () => {
+    const writes = await api({ "/a": { get: { operationId: "x" } } }, { approval: { default: "writes" } });
+    expect(await writes.ask("x")).toBe("never");
+    writes.served.spec = "openapi: 3.1.0";
+    writes.clock.now += 60_000;
+    expect(await writes.ask("x")).toBe("always");
+
+    // An allow list and a block list from before the new settings: only then is the name in doubt.
+    const both = await api(
+      { "/r": { get: { operationId: "report_delete" } } },
+      { approval: { default: "never" }, toolFilter: { allow: ["report_delete"], block: ["report.delete"] } },
+    );
+    expect(await both.ask("report_delete")).toBe("never");
+    both.served.spec = "openapi: 3.1.0";
+    both.clock.now += 60_000;
+    expect(await both.ask("report_delete")).toBe("always");
+  });
+
+  it("goes by a mode under eve's name for a reviewed tool", async () => {
+    const { ask, connect } = await api(
+      { "/i": { get: { operationId: "invoices.list" } } },
+      {
+        approval: { default: "always", perTool: { invoices_list: "never" } },
+        reviewedTools: ["invoices.list"],
+      },
+    );
+    expect(await ask("invoices_list", "invoices.list")).toBe("never");
+    const { tools } = await connect.listRemoteTools("issues", alice);
+    expect(tools[0]?.approval).toBe("never");
   });
 
   it("says once, not every minute, that a spec can't be read", async () => {

@@ -658,38 +658,43 @@ function approvalModes(approval: AvailableConnector["approval"]): (name: string)
  */
 const OPERATIONS_TTL_MS = 60_000;
 
+/** What an OpenAPI spec holds. `stale`: it couldn't be read again since. */
+interface SpecRead {
+  operations: RemoteToolInfo[];
+  stale?: boolean;
+}
+
 interface ReadOperations {
   id: string;
   until: number;
   /** Why it couldn't be read, once that has been reported. */
   problem?: string;
-  operations: Promise<RemoteToolInfo[]>;
+  spec: Promise<SpecRead>;
 }
 const readOperations = new WeakMap<OpenConnect, Map<string, ReadOperations>>();
 
 /** An OpenAPI connector's operations; none when its spec can't be read (it's YAML, say). */
-function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector): Promise<RemoteToolInfo[]> {
+function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector): Promise<SpecRead> {
   const known = readOperations.get(connect) ?? new Map<string, ReadOperations>();
   readOperations.set(connect, known);
   const now = connect.engine.now();
   const last = known.get(slug);
-  if (last && last.id === id && now < last.until) return last.operations;
+  if (last && last.id === id && now < last.until) return last.spec;
   const read: ReadOperations = {
     id,
     until: now + OPERATIONS_TTL_MS,
-    operations: connect.engine.remoteOperations(slug, id).then(
-      ({ tools }) => tools,
-      (error: unknown) => {
+    spec: connect.engine.remoteOperations(slug, id).then(
+      ({ tools }): SpecRead => ({ operations: tools }),
+      async (error: unknown) => {
         read.problem = String(error);
         // A YAML spec fails every time it's read: said once, not every minute.
         if (read.problem !== last?.problem) reportTo(connect, error);
-        // What it said before is a better guess than the names alone.
-        return last?.id === id ? last.operations : [];
+        return { operations: last?.id === id ? (await last.spec).operations : [], stale: true };
       },
     ),
   };
   known.set(slug, read);
-  return read.operations;
+  return read.spec;
 }
 
 /**
@@ -706,7 +711,7 @@ function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector): P
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & Partial<ToolSettings>,
   connectionName: string = connector.slug,
-  options: { mounted?: boolean; operations?: () => Promise<RemoteToolInfo[]> } = {},
+  options: { mounted?: boolean; operations?: () => Promise<SpecRead> } = {},
 ): ApprovalPolicy {
   const prefix = `${connectionName}${TOOL_SEPARATOR}`;
   const { protocol = "openapi", toolFilter, reviewedTools, newTools } = connector;
@@ -728,15 +733,19 @@ export function approvalFor(
     blocked: false,
   });
   /** What the settings say of the OpenAPI operation eve gave this name. */
-  const byOperation = (all: RemoteToolInfo[], name: string): Verdict => {
+  const byOperation = ({ operations: all, stale }: SpecRead, name: string): Verdict => {
     const operation = all.find(({ eveName }) => eveName === name);
     // eve has read another spec than open-connect: the tool is as good as new.
     if (!operation)
       return reviewing && all.length > 0 ? { approval: "always", blocked: false } : byName(name);
     const readOnly = operation.readOnly === true;
     const { approval, blocked } = toolPolicy(settings, all)({ ...operation, readOnly });
+    const modes = [approval];
+    // The spec may have changed since, so what is known of the name alone counts too.
+    if (stale) modes.push(byName(name).approval);
     // Connectors from before these settings keep asking wherever they did.
-    return { approval: usesSpec ? approval : strictestApproval(approval, byName(name).approval), blocked };
+    if (!usesSpec) modes.push(settleApproval(modeOfName(name), false));
+    return { approval: strictestApproval(...modes), blocked };
   };
 
   const policies = new Map<SettledApproval, ApprovalPolicy>();
@@ -770,9 +779,9 @@ export function approvalFor(
       );
     }
     if (!options.operations || !nameMatters) return answer(names.map(byName), ctx);
-    return options.operations().then((all) =>
+    return options.operations().then((spec) =>
       answer(
-        names.map((name) => byOperation(all, name)),
+        names.map((name) => byOperation(spec, name)),
         ctx,
       ),
     );

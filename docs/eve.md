@@ -351,10 +351,10 @@ So where a connector has a block list, a `perTool` mode, mode `writes` or `revie
 
 - A setting can use the operationId or eve's name. When eve's name for one operation is another's operationId (`a.b` and `a_b` in one spec), a mode under it can only make the first stricter.
 - `reviewedTools` goes by operationId, so a new operation that eve gives a reviewed one's name is still new.
-- With such a pair the agent can ask, or be refused, where `listRemoteTools` says less. Never the other way round.
+- With such a pair the agent can ask, or be refused, where `listRemoteTools` says less. Never the other way round. Beside `reviewedTools`, an allow list needs the operationId of an operation eve names with `_2`.
 - With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
 
-**When open-connect can't read the spec**, it goes by the last copy it read, and says so once through `onError`. If it never read one, the name alone decides. It reads JSON only, where eve also takes YAML.
+**When open-connect can't read the spec**, it says so once through `onError`, and the name alone decides. If it read the spec before, that copy counts too, and the stricter answer holds. It reads JSON only, where eve also takes YAML.
 
 - An operationId eve keeps (`list_invoices`) gets its own mode, or a mode of `writes` asks.
 - A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`.
