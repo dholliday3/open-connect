@@ -359,6 +359,7 @@ So where a connector has a block list, a `perTool` mode, mode `writes` or `revie
 - An operationId eve keeps (`list_invoices`) gets its own mode, or a mode of `writes` asks.
 - A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`.
 - A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
+- With both an allow list and a block list, a name eve could give a blocked operation asks before every call.
 - Any other name gets `default`. With `newTools: "ask"` that asks before every call.
 
 eve reads the spec on its own, so a change counts up to a minute late: an operation that turns from `GET` into something else, or a new one that takes a reviewed one's name, can run unasked until then.

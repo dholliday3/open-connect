@@ -175,6 +175,23 @@ describe("a connection that shares its mount's name", () => {
     ]);
     expect(await ask("issues__issues__b")).toMatchObject({ type: "denied" });
   });
+
+  it("refuses a blocked OpenAPI operation, which only one reading of the name finds", async () => {
+    const settings = {
+      slug: "issues",
+      protocol: "openapi" as const,
+      approval: { default: "never" as const },
+      reviewedTools: ["things_list"],
+      newTools: "block" as const,
+    };
+    const operations = async () => ({
+      operations: [{ name: "things.list", eveName: "things_list", readOnly: false }],
+    });
+    const policy = approvalFor(settings, "issues", { mounted: true, operations });
+    const ask = (toolName: string) => policy({ toolName } as ApprovalContext);
+    expect(await ask("issues__issues__things_list")).toMatchObject({ type: "denied" });
+    expect(await ask("issues__issues__unheard_of")).toBe("user-approval");
+  });
 });
 
 describe("an OpenAPI operation eve names otherwise", () => {
@@ -501,6 +518,14 @@ describe("an OpenAPI operation eve names otherwise", () => {
     both.served.spec = "openapi: 3.1.0";
     both.clock.now += 60_000;
     expect(await both.ask("report_delete")).toBe("always");
+  });
+
+  it("asks for a reviewed tool whose name in eve is another reviewed tool's, when it can't read the spec", async () => {
+    const { ask } = await api("openapi: 3.1.0", {
+      approval: { default: "always", perTool: { x: "never" } },
+      reviewedTools: ["x.", "x"],
+    });
+    expect(await ask("x")).toBe("always");
   });
 
   it("goes by a mode under eve's name for a reviewed tool", async () => {

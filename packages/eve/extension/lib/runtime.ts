@@ -723,7 +723,8 @@ export function approvalFor(
   const usesSpec = reviewing || [approval.default, ...Object.values(perTool)].includes("writes");
   const nameMatters = usesSpec || toolFilter?.block !== undefined || Object.keys(perTool).length > 0;
 
-  type Verdict = Pick<ToolVerdict, "approval" | "blocked">;
+  /** `unknown`: the spec has no such operation. */
+  type Verdict = Pick<ToolVerdict, "approval" | "blocked"> & { unknown?: boolean };
   // Beside an allow list eve isn't given the block list, and matches the first by its own names too.
   const doubtful = new Set(
     toolFilter?.allow && toolFilter.block?.flatMap((name) => settingNames(protocol, { name })),
@@ -736,8 +737,10 @@ export function approvalFor(
   const byOperation = ({ operations: all, stale }: SpecRead, name: string): Verdict => {
     const operation = all.find(({ eveName }) => eveName === name);
     // eve has read another spec than open-connect: the tool is as good as new.
-    if (!operation)
-      return reviewing && all.length > 0 ? { approval: "always", blocked: false } : byName(name);
+    if (!operation) {
+      const isNew = reviewing && all.length > 0;
+      return { ...(isNew ? { approval: "always", blocked: false } : byName(name)), unknown: true };
+    }
     const readOnly = operation.readOnly === true;
     const { approval, blocked } = toolPolicy(settings, all)({ ...operation, readOnly });
     const modes = [approval];
@@ -750,7 +753,9 @@ export function approvalFor(
 
   const policies = new Map<SettledApproval, ApprovalPolicy>();
   const answer = (verdicts: Verdict[], ctx: ApprovalContext) => {
-    if (verdicts.every(({ blocked }) => blocked)) {
+    // Of two readings of a name, one that names no operation can't free a blocked one.
+    const known = verdicts.filter(({ unknown }) => !unknown);
+    if (known.length > 0 && known.every(({ blocked }) => blocked)) {
       const reason = `This agent isn't allowed to use this tool of ${connector.slug}. An admin can allow it.`;
       return { type: "denied", reason } as const;
     }
