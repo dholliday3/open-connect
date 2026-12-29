@@ -732,6 +732,10 @@ export function createEngine(options: OpenConnectOptions) {
           "this provider signs in at the endpoints the catalog names, so leave authorizationServer out.",
         );
       }
+      // No server lists scopes to ask for here, so without any the token would connect and reach no tool.
+      if (mode === "OAUTH2" && fields.scopes.length === 0 && !spec.default_scopes?.length) {
+        throw fail("this provider needs scopes: the ones its MCP server's tools use, from its own docs.");
+      }
     }
     // Signed providers run code written per provider, as for a connection in code.
     const signedMode = (mode === "JWT" || mode === "TWO_STEP") && isSignedProvider(providerName);

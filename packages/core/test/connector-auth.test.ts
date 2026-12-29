@@ -615,6 +615,7 @@ describe("catalog MCP entries that sign in with the provider's own OAuth", () =>
       { authorizationServer: "https://accounts.google.com" },
       /leave authorizationServer out/,
     ],
+    ["no scopes, which would connect and reach no tool", { scopes: undefined }, /needs scopes/],
     ["no client", { clientId: undefined, clientSecret: undefined }, /needs clientId and clientSecret/],
   ])("refuses %s", async (_name, change, why) => {
     const s = setup();
@@ -637,7 +638,7 @@ describe("catalog MCP entries that sign in with the provider's own OAuth", () =>
         tried.add(source.provider);
         const client =
           catalog.spec(source.provider)!.auth_mode === "OAUTH2"
-            ? { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }
+            ? { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, scopes: ["read"] }
             : {};
         await s.connect.admin
           .saveConnector({ slug: "svc", name, authMode: "user", ...source.connector, ...client }, root)
