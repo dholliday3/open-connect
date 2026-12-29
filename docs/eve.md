@@ -18,7 +18,7 @@ It is built for self-hosted eve (one long-running Node process: a VM, a containe
 pnpm add @dholliday3/open-connect-eve
 ```
 
-`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24. The packages aren't on npm yet; until they are, pack them from this repository as in [setup.md, step 1](setup.md#1-install) (`open-connect` and `open-connect-eve`).
+`eve` (1.0.0 or later; eve refuses an extension built with a newer eve than the agent's, so it's built with 1.0.0) and `pg` are peer dependencies; pnpm and npm install `pg` for you unless you turned that off. eve needs Node 24.
 
 ## 2. Mount it
 
@@ -252,7 +252,7 @@ connectors: { allowJoinedTurns: ({ slug }) => slug === "linear" }, // or true fo
 ```
 
 - Each person is mapped with `principal` and must hold the same grant. If one of them doesn't, or can't be identified, the call is refused as before.
-- A person's own token is never used in such a turn: eve refuses it, and so does open-connect.
+- A person's own credential is never used in such a turn: eve refuses it, and open-connect does for one eve sends as a header.
 - The check runs when eve asks for the token. eve can keep one for the rest of the turn ([why](../packages/eve/README.md#how-a-token-is-asked-for)), so someone who joins after the first call isn't checked until the next turn.
 - The audit event names the caller, not the people who joined.
 
@@ -297,9 +297,9 @@ connectors: {
 ```
 
 - **Your answer is final.** A policy that answers `"not-applicable"` skips an approval the connector asks for, so end with `base(ctx)`. `undefined`, from the rule or its policy, means `base`.
-- **A blocked tool stays blocked.** The connector's filter and `newTools: "block"` hold whatever you answer.
+- **A blocked tool stays blocked** whatever you answer, by the connector's filter or `newTools: "block"`.
 - **It fails closed.** If the rule or its policy throws, or answers something eve can't take (a promise from the rule itself, say), the call is denied, the model is told that this agent's rule failed, and the error goes to `onError`.
-- **eve's object form works too** (`{ request, prompt, response }`), for your own prompt or for who may answer it.
+- **eve's object form works too** (`{ request, prompt, response }`), for your own prompt or for who may answer it. eve handles an error in those two itself.
 - `listRemoteTools` and `connectorPolicy` don't know about your rule: they report the connector's settings.
 - An `eveConnections` entry has its own `approval`.
 
@@ -345,23 +345,25 @@ One more change on the way, from eve 1.25: when another person answers a questio
 
 ### Approval and eve's OpenAPI names
 
-eve 1.9.0 keeps an MCP tool's name, so `perTool` is read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). The approval policy sees only eve's name, not the operationId, so for an OpenAPI connector:
+eve keeps an MCP tool's name, so `toolFilter` and `approval.perTool` are read as written. It renames OpenAPI operations: each run of characters other than letters, digits, `_` and `-` becomes `_`, leading and trailing `_` and `-` go, the name is cut at 64 characters, and a name an earlier operation took gets `_2`, `_3`… (`openApiToolName` in core does the first three). An operation with no `operationId` is named by its method and path (`get_invoices_id`). The approval policy sees only eve's name, not the operationId or the method.
 
-- An operationId eve keeps (`list_invoices`) gets its own mode.
-- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`: another operation's own ID could be `invoices_delete`, so a renamed name can make approval stricter than the default, never looser.
+So where a connector has a block list, a `perTool` mode, mode `writes` or `reviewedTools`, open-connect reads the spec itself, at most once a minute, and finds the operations the name can stand for. Each gets what `listRemoteTools` says of it:
+
+- A setting can use the operationId or eve's name. A block holds for either. A mode under eve's name can only make approval stricter than the default, since the name could be another operation's own ID.
+- A name that can stand for several operations gets the strictest answer of them all. When only some of them are blocked, it asks.
+- A new operation that eve gives a reviewed one's name counts as new.
+- With none of the new settings (`writes`, `reviewedTools`), an operation eve renamed also goes on asking wherever it did in 0.2: `invoices.list` set to `never` under a default of `always` still asks. Set `reviewedTools`, or a default of `writes`, to have it follow its own mode.
+
+**When open-connect can't read the spec**, the name alone decides. It reads JSON only, where eve also takes YAML, and says so once through `onError`.
+
+- An operationId eve keeps (`list_invoices`) gets its own mode, or a mode of `writes` asks.
+- A renamed one (`invoices.delete` → `invoices_delete`) gets the stricter of its mode and `default`.
 - A name that could be a renamed one with eve's `_N` added (`invoices_delete_2`) gets the strictest of `default` and every mode it could stand for.
-- Any other name gets `default`.
+- Any other name gets `default`. With `newTools: "ask"` that asks before every call.
 
-A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`). An operationId eve keeps is trusted as the spec's own: a spec that has both `a.b` and `a_b`, with `a.b` first, gives `a.b` the name `a_b` and so the mode set for `a_b`. 
+eve reads the spec on its own, so an operation that changes from `GET` to something else can run unasked for up to a minute.
 
-eve gives the policy nothing about an OpenAPI operation but its name, so for mode `writes` and for `newTools` (`ask` or `block`) open-connect reads the spec itself, at most once a minute per connector, and finds the operations the name can stand for. Then each operation gets its own mode, as `listRemoteTools` reports it, and:
-
-- A name that can stand for several operations gets the strictest answer of them all.
-- With `newTools: "block"`, a new operation that eve gives a reviewed one's name is refused. When the name could be either's, it asks.
-- **When open-connect can't read the spec** (it reads JSON only, where eve also takes YAML), the name alone decides, as above: a name with its own mode keeps it, and any other asks before every call.
-- eve reads the spec on its own, so an operation that changes from `GET` to something else can run unasked for up to a minute.
-
-The tool filter goes by both names: eve matches `operations` against the operationId as well as its own name, and so does open-connect. A block on eve's name holds with `_2` too.
+A save is refused (`bad_request`) when two `perTool` names on an OpenAPI connector are one name to eve (`a.b` and `a_b`), or when eve keeps nothing of a name (`...`).
 
 ## Wiring it by hand
 
@@ -385,6 +387,7 @@ With a getter, a failure to build (a key that isn't set) becomes a `config_error
 ## Limits
 
 - **`writes` and `newTools: "ask"` trust the server's marking.** An MCP server that marks a tool `readOnlyHint: true` has it run unasked, whatever it does. Use `newTools: "block"` for a server you don't trust that far.
-- **An OpenAPI operation that takes a name eve gave another** (`a.b` after `a_b`) gets that one's settings in eve, unless the connector has `reviewedTools` and its spec is JSON.
+- **OpenAPI specs in YAML go by eve's names alone.** Then an operation that takes another's name (`a.b` before `a_b`, both `a_b` to eve) gets that one's settings, new or not. Publish a JSON copy for `writes` and `reviewedTools` to work in full.
+- **Very long tool lists.** eve remembers a turn's connectors in at most 1 MB. A connector with 1,000 reviewed tools takes about 0.1 MB, so about eight that size are too many for one person; none is offered then, and it is reported.
 - **One mount per agent.** The connect routes live at a fixed path, `/eve/v1/open-connect/:path`, so a second mount of the package would claim the same route. Put every connection in one mount.
 - **Callers from several sign-ins.** The default principal mapping uses eve's `principalId` for users. If your agent has two authenticators that can issue the same id (for example a Discord snowflake and a Twilio number space that overlap), pass your own `principal` mapping that includes the authenticator, so two people never share a credential. Access-list members match by id the same way.

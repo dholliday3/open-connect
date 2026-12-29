@@ -120,6 +120,8 @@ Breaking changes:
 - **`onError` hears of more.** A connector an eve agent can't use is reported once a turn, also when open-connect itself can't be built. Give `connectors: { onUnavailable }` to get these apart from other errors.
 - **The mount refuses a `connectors` option it doesn't know,** or one of the wrong type. Its functions must answer at once: a connector whose `filter` returns a promise is now left out, where it was let through.
 - **OpenAPI names.** `toolFilter` and `approval.perTool` have always gone by eve's name for an operation in eve. `token()`, `connectorPolicy` and `listRemoteTools` now go by it too, so a block on `report_delete` also blocks the `operationId` `report.delete` there, and an allow list lets it through.
+- **An eve agent reads an OpenAPI connector's spec** when the connector has a block list or a `perTool` mode, so that both hold for the operation and not only for its name. A tool never asks less often than before.
+- **A custom `Storage`** must keep `reviewedTools` and `newTools` with the rest of the connector, or new tools aren't held back. Run the conformance suite again.
 - **The service refuses `alsoFor`** on `POST /v1/token`, since only the library checks it.
 - **`listAvailableConnectors`** returns the rules to enforce: `toolFilter` and `approval` with `newTools` worked in, so `toolFilter` can have both lists. Read the admin's own settings with `admin.getConnector`. `ApprovalMode` has a fourth value, `writes`; code that handles each mode by name should ask for one it doesn't know.
 - **A custom reader of `listRemoteTools`** gets `approval` on each tool and `missing` on the list.

@@ -173,6 +173,7 @@ describe("connectorConnections refusals", () => {
     };
     expect(await connectorConnections(s.connect, dynamicContext(ALICE), { principal: failing })).toBeNull();
     expect(s.errors.map((e) => e.message)).toEqual([
+      expect.stringContaining("must return { type, id }, or null to refuse"),
       "The mapping from eve's caller to a principal failed. (directory down: PLANTED-secret)",
     ]);
   });

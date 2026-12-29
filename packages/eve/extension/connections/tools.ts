@@ -78,7 +78,7 @@ export default defineDynamic(async (ctx) => {
         if (options.onUnavailable) await options.onUnavailable(problem);
         else report(c, unavailableAsError(problem));
       } catch (error) {
-        report(c, error instanceof Error ? error : new Error(String(error)));
+        report(c, error);
       }
     },
     ...(c.principal ? { principal: c.principal } : {}),

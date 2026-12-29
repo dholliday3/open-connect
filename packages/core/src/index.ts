@@ -13,7 +13,6 @@ export {
   type ApprovalMode,
   type ApprovalPolicy,
   type AvailableConnector,
-  approvalModeOf,
   CONNECTOR_LIMITS,
   CONNECTOR_SLUG,
   type ConnectorAuthMode,
@@ -44,6 +43,7 @@ export {
   type ToolSettings,
   type ToolVerdict,
   toolPolicy,
+  toolRules,
 } from "./connectors.js";
 export {
   connectorAad,

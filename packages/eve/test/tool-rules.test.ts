@@ -1,4 +1,10 @@
-import { type ConnectorInput, type OpenConnect, openConnect, type Principal } from "@dholliday3/open-connect";
+import {
+  type ConnectorInput,
+  type OpenConnect,
+  OpenConnectError,
+  openConnect,
+  type Principal,
+} from "@dholliday3/open-connect";
 import type { AuthorizationDefinition, ConnectionAuthResolver } from "eve/connections";
 import type { ApprovalContext } from "eve/tools/approval";
 import { describe, expect, it, vi } from "vitest";
@@ -90,6 +96,19 @@ describe("the host's own approval rule", () => {
     [
       "its prompt isn't a function",
       ((_: unknown, base: unknown) => ({ request: base, prompt: "Sure?" })) as never,
+    ],
+    ["its policy answers null", () => () => null as never],
+    ["its policy answers a word eve doesn't know", () => () => "allow" as never],
+    ["its policy answers a type eve doesn't know", () => () => ({ type: "deny" }) as never],
+    [
+      "its policy gives a reason with an ask",
+      () => () => ({ type: "user-approval", reason: "why" }) as never,
+    ],
+    [
+      "it throws a string",
+      () => {
+        throw "rule broke";
+      },
     ],
   ])("refuses the call when %s", async (_, rule) => {
     const { definition, errors } = await ruled(rule);
@@ -306,6 +325,15 @@ describe("connectors something is wrong with", () => {
     expect(broken).toMatchObject({ set: [], problems: [{ reason: "unavailable", offered: false }] });
     expect(broken.problems[0]!.error?.message).toBe("no key");
     expect(broken.problems[0]!.connector).toBeUndefined();
+    const unset = new OpenConnectError("config_error", "The key isn't set.");
+    expect((await told(() => Promise.reject(unset))).problems).toMatchObject([
+      { reason: "config_error", message: "The key isn't set." },
+    ]);
+    const printed = vi.spyOn(console, "error").mockImplementation(() => {});
+    await connectorConnections(() => Promise.reject(unset), turn());
+    await settle();
+    expect(printed.mock.calls).toEqual([["open-connect: The key isn't set."]]);
+    printed.mockRestore();
 
     const { connect } = setup();
     const principal = () => {
@@ -404,6 +432,10 @@ describe("connectors something is wrong with", () => {
     expect((await told(mine, { includePersonal: true })).problems).toMatchObject([
       { connector: { slug: "mine" }, reason: "config_error" },
     ]);
+    const others = vi.fn();
+    await connectorConnections(mine, turn("bob"), { includePersonal: true, onUnavailable: others });
+    await settle();
+    expect(others).not.toHaveBeenCalled();
   });
 
   it("tells of a connector set up wrong, and of none left out on purpose", async () => {
@@ -437,9 +469,35 @@ describe("connectors something is wrong with", () => {
     const server = await mcp({ noAuth: false });
     await save(connect, { url: server.serverUrl, mcpAuth: { type: "key" } });
     const { set } = await told(connect, {
-      onUnavailable: () => Promise.reject(new Error("pager down")),
+      onUnavailable: () => Promise.reject("pager down"),
     });
     expect(set).toEqual(["issues"]);
     expect(errors.map((e) => e.message)).toEqual(["pager down"]);
+    // One that never answers doesn't hold up the turn.
+    const hung = await told(connect, { onUnavailable: () => new Promise(() => {}) });
+    expect(hung.set).toEqual(["issues"]);
   });
+
+  it("leaves a person's own connector to eve, which asks them to connect", async () => {
+    const { connect } = setup();
+    const server = await mcp({ noAuth: false });
+    await save(connect, { url: server.serverUrl, authMode: "user", dmOnly: false, mcpAuth: { type: "key" } });
+    expect(await told(connect, { offerDisconnected: false })).toEqual({ set: ["issues"], problems: [] });
+  });
+
+  it.each(["filter", "allowJoinedTurns", "connectionName"])(
+    "leaves a connector out when %s answers with a promise",
+    async (option) => {
+      const { connect } = setup();
+      const server = await mcp();
+      await save(connect, { url: server.serverUrl });
+      // biome-ignore lint/suspicious/noThenProperty: a promise of another library's, such as a query builder.
+      for (const promise of [() => Promise.reject(new Error("late")), () => ({ then: () => undefined })]) {
+        const { set, problems } = await told(connect, { [option]: promise });
+        expect(set).toEqual([]);
+        expect(problems).toMatchObject([{ reason: "config_error", offered: false }]);
+        expect(problems[0]!.error?.message).toContain(`connectors.${option} must answer at once`);
+      }
+    },
+  );
 });

@@ -466,7 +466,7 @@ export function createClient(options: ClientOptions) {
       async policy(
         slug: string,
         principal: Principal,
-        tool?: PolicyTool,
+        tool?: Pick<PolicyTool, "name" | "readOnly">,
         callOptions: CallOptions = {},
       ): Promise<ConnectorPolicy> {
         if (tool !== undefined && typeof tool?.name !== "string") {

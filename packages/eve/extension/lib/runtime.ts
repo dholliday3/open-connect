@@ -2,7 +2,6 @@ import {
   APP_PRINCIPAL,
   type ApprovalMode,
   type AvailableConnector,
-  approvalModeOf,
   FLOW_TTL_MS,
   type GroupResolver,
   isRefusal,
@@ -21,7 +20,9 @@ import {
   settleApproval,
   strictestApproval,
   type ToolSettings,
+  type ToolVerdict,
   toolPolicy,
+  toolRules,
 } from "@dholliday3/open-connect";
 import {
   type AuthorizationDefinition,
@@ -329,14 +330,6 @@ interface Bridge {
 function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
   const { connection, toolName, displayName, map } = spec;
 
-  function report(error: Error): void {
-    try {
-      connect.engine.options.onError?.(error);
-    } catch {
-      // A failing error hook must not change the refusal.
-    }
-  }
-
   function failed(reason: string, message: string, retryable = false): ConnectionAuthorizationFailedError {
     return new ConnectionAuthorizationFailedError(connection, { message, reason, retryable });
   }
@@ -347,7 +340,7 @@ function bridge(connect: OpenConnect, spec: AuthSpec): Bridge {
     try {
       mapped = await map(who);
     } catch (error) {
-      if (error instanceof Error) report(error);
+      reportTo(connect, error);
       throw failed("unavailable", `Couldn't work out who is asking for ${displayName}. Try again.`, true);
     }
     const valid = mapped && typeof mapped.id === "string" && parsePrincipal(`${mapped.type}:${mapped.id}`);
@@ -620,10 +613,9 @@ function policyOf(mode: SettledApproval): ApprovalPolicy {
 const DUPLICATE_SUFFIX = /_([2-9]|[1-9][0-9]+)$/;
 
 /**
- * The approval mode for one remote tool, as eve names it. An MCP tool keeps its server's name, so
- * `perTool` is read as written. eve renames OpenAPI operations ({@link openApiToolName}), and adds
- * `_2`, `_3`… to a name an earlier operation took, without telling the policy which operationId it
- * renamed, so for OpenAPI (and a connector that doesn't say its protocol):
+ * The approval mode for an OpenAPI tool where only eve's name for it is known. eve renames operations
+ * ({@link openApiToolName}), and adds `_2`, `_3`… to a name an earlier operation took, without telling the
+ * policy which operationId it renamed, so:
  * - a name eve keeps gets its own mode;
  * - a renamed name gets the stricter of its mode and the default, because another operation's own
  *   ID could be that name;
@@ -631,11 +623,7 @@ const DUPLICATE_SUFFIX = /_([2-9]|[1-9][0-9]+)$/;
  *   every mode it could stand for;
  * - any other name gets the default.
  */
-function approvalModes(
-  approval: AvailableConnector["approval"],
-  protocol: AvailableConnector["protocol"] | undefined,
-): (remote: string) => ApprovalMode {
-  if (protocol === "mcp") return (remote) => approvalModeOf(approval, remote);
+function approvalModes(approval: AvailableConnector["approval"]): (name: string) => ApprovalMode {
   const perTool = approval.perTool ?? {};
   const byName = new Map<string, ApprovalMode>();
   // Modes whose operation eve names by method and path: any name could be theirs.
@@ -674,6 +662,8 @@ const OPERATIONS_TTL_MS = 60_000;
 interface ReadOperations {
   id: string;
   until: number;
+  /** Why it couldn't be read, once that has been reported. */
+  problem?: string;
   operations: Promise<RemoteToolInfo[]>;
 }
 const readOperations = new WeakMap<OpenConnect, Map<string, ReadOperations>>();
@@ -685,42 +675,46 @@ function operationsOf(connect: OpenConnect, { slug, id }: AvailableConnector): P
   const now = connect.engine.now();
   const last = known.get(slug);
   if (last && last.id === id && now < last.until) return last.operations;
-  const operations = connect.engine.remoteOperations(slug, id).then(
-    ({ tools }) => tools,
-    (error: unknown) => {
-      reportTo(connect, error);
-      return [];
-    },
-  );
-  known.set(slug, { id, until: now + OPERATIONS_TTL_MS, operations });
-  return operations;
+  const read: ReadOperations = {
+    id,
+    until: now + OPERATIONS_TTL_MS,
+    operations: connect.engine.remoteOperations(slug, id).then(
+      ({ tools }) => tools,
+      (error: unknown) => {
+        read.problem = String(error);
+        // A YAML spec fails every time it's read: said once, not every minute.
+        if (read.problem !== last?.problem) reportTo(connect, error);
+        return [];
+      },
+    ),
+  };
+  known.set(slug, read);
+  return read.operations;
 }
 
-/** The operations eve may have given this name: its own, or the same with a `_N` eve added. */
+/** The operations eve may have given this name: its own, or the same with a `_N` eve added to a second one. */
 function operationsNamed(operations: RemoteToolInfo[], name: string): RemoteToolInfo[] {
-  const suffix = DUPLICATE_SUFFIX.exec(name)?.[0] ?? "";
-  const stem = suffix && name.slice(0, -suffix.length);
-  return operations.filter((operation) =>
-    openApiToolNames(operation).some(
-      (own) => own === name || (suffix && own.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === stem),
-    ),
-  );
+  const called = (matches: (own: string) => boolean) =>
+    operations.filter((operation) => openApiToolNames(operation).some(matches));
+  const own = called((other) => other === name);
+  const suffix = DUPLICATE_SUFFIX.exec(name)?.[0];
+  if (suffix === undefined) return own;
+  const stem = name.slice(0, -suffix.length);
+  const same = called((other) => other.slice(0, OPENAPI_TOOL_NAME_MAX - suffix.length) === stem);
+  return own.length > 0 && same.length < 2 ? own : [...own, ...same];
 }
 
 /**
  * The connector's approval policy as an eve approval policy, for an eve connection named
- * `connectionName` (the connector's slug unless you name it otherwise). A tool with its own mode in
- * `approval.perTool` gets that mode; any other gets `approval.default`. A tool name that doesn't start with
+ * `connectionName` (the connector's slug unless you name it otherwise). It gives each tool what
+ * `toolPolicy` in core says of it, and refuses one the connector blocks. A tool name that doesn't start with
  * `<connectionName>__` (so isn't this connection's) asks every time. `mounted`: the connection comes from an
  * extension's dynamic connections, so eve up to 1.25 puts the mount's name in front
  * (`<mount>__<connectionName>__<tool>`). A name that can be read with and without a mount gets the stricter mode.
  *
- * In mode `writes` an MCP tool runs without asking when the server marks it `readOnlyHint: true`.
- *
- * For an OpenAPI connector eve renames operations and tells the policy neither the operationId nor the method,
- * so where they matter (mode `writes`, `newTools`) `operations` gives the spec's, and the answer is the
- * strictest for every operation the name can stand for. For a name they don't hold, and where only the name
- * matters, a name eve changed can only make approval stricter than the default (see docs/eve.md).
+ * eve renames OpenAPI operations and tells the policy neither the operationId nor the method, so
+ * `operations` gives the spec's, and the answer is the strictest for every operation the name can stand for.
+ * Without them, or for a name they don't hold, the name decides (see {@link approvalModes} and docs/eve.md).
  */
 export function approvalFor(
   connector: Pick<AvailableConnector, "slug" | "approval"> & Partial<ToolSettings>,
@@ -728,62 +722,76 @@ export function approvalFor(
   options: { mounted?: boolean; operations?: () => Promise<RemoteToolInfo[]> } = {},
 ): ApprovalPolicy {
   const prefix = `${connectionName}${TOOL_SEPARATOR}`;
-  const { approval, protocol, toolFilter, reviewedTools, newTools } = connector;
-  const modeOf = approvalModes(approval, protocol);
+  const { protocol = "openapi", toolFilter, reviewedTools, newTools } = connector;
+  const settings = { ...connector, protocol };
+  const { approval } = toolRules(settings);
   const perTool = approval.perTool ?? {};
-  const policies = new Map<SettledApproval, ApprovalPolicy>();
-  const run = (mode: SettledApproval, ctx: ApprovalContext) => {
-    let policy = policies.get(mode);
-    if (!policy) {
-      policy = policyOf(mode);
-      policies.set(mode, policy);
+  const policyOfTool = toolPolicy(settings);
+  const modeOfName = approvalModes(approval);
+  const reviewing = reviewedTools !== undefined && newTools !== "allow";
+  const usesSpec = reviewing || [approval.default, ...Object.values(perTool)].includes("writes");
+  const nameMatters = usesSpec || toolFilter?.block !== undefined || Object.keys(perTool).length > 0;
+
+  type Verdict = Pick<ToolVerdict, "approval" | "blocked">;
+  const byName = (name: string): Verdict => ({
+    approval: settleApproval(modeOfName(name), false),
+    blocked: false,
+  });
+  /** What the settings say of an OpenAPI tool, by the operations its name can stand for. */
+  const byOperation = (all: RemoteToolInfo[], name: string): Verdict[] => {
+    const found = operationsNamed(all, name);
+    // eve has read another spec than open-connect: the tool is as good as new.
+    if (found.length === 0) {
+      return [reviewing && all.length > 0 ? { approval: "always", blocked: false } : byName(name)];
     }
-    return policy(ctx);
-  };
-  const blocked: ApprovalStatus = {
-    type: "denied",
-    reason: `This agent isn't allowed to use this tool of ${connector.slug}. An admin can allow it.`,
+    return found.map((operation) => {
+      const readOnly = operation.readOnly === true;
+      const { approval, blocked } = policyOfTool({ ...operation, readOnly });
+      const modes = [approval];
+      // A setting can name eve's own `_2` too.
+      if (Object.hasOwn(perTool, name)) modes.push(settleApproval(perTool[name]!, readOnly));
+      // Connectors from before these settings keep asking wherever they did.
+      if (!usesSpec) modes.push(byName(name).approval);
+      return { approval: strictestApproval(...modes), blocked };
+    });
   };
 
-  const policyOfTool = toolPolicy({ ...connector, protocol: "openapi" });
-  /** For an OpenAPI tool by the operations its name can stand for, or null when it's one new tool that is blocked. */
-  const byOperation = async (names: string[], operations: () => Promise<RemoteToolInfo[]>) => {
-    const all = await operations();
-    const modes: SettledApproval[] = [];
-    let refused = 0;
-    for (const name of names) {
-      const found = operationsNamed(all, name);
-      if (found.length === 0) modes.push(settleApproval(modeOf(name), false));
-      for (const operation of found) {
-        const readOnly = operation.readOnly === true;
-        const verdict = policyOfTool({ ...operation, readOnly });
-        // A setting can name eve's own `_2` too.
-        const own = Object.hasOwn(perTool, name) ? settleApproval(perTool[name]!, readOnly) : "never";
-        const refuse = verdict.isNew && newTools === "block";
-        if (refuse) refused++;
-        modes.push(refuse ? "always" : strictestApproval(verdict.approval, own));
-      }
+  const policies = new Map<SettledApproval, ApprovalPolicy>();
+  const answer = (verdicts: Verdict[], ctx: ApprovalContext) => {
+    if (verdicts.every(({ blocked }) => blocked)) {
+      const reason = `This agent isn't allowed to use this tool of ${connector.slug}. An admin can allow it.`;
+      return { type: "denied", reason } as const;
     }
-    return refused === modes.length ? null : strictestApproval(...modes);
+    const mode = strictestApproval(
+      ...verdicts.map(({ approval, blocked }) => (blocked ? "always" : approval)),
+    );
+    const policy = policies.get(mode) ?? policyOf(mode);
+    policies.set(mode, policy);
+    return policy(ctx);
   };
-  const { operations } = options;
-  const byName =
-    protocol !== "openapi" ||
-    !operations ||
-    ((!reviewedTools || newTools === "allow") &&
-      ![approval.default, ...Object.values(perTool)].includes("writes"));
   return (ctx: ApprovalContext) => {
     const names = ownNames(ctx.toolName, options.mounted === true)
       .filter((name) => name.startsWith(prefix))
       .map((name) => name.slice(prefix.length));
-    if (names.length === 0) return run("always", ctx);
+    if (names.length === 0) return answer([{ approval: "always", blocked: false }], ctx);
     // eve has the filter too, but as an allow list alone where there is one, and then not the names it blocks.
-    if (names.some((name) => toolFilter?.block?.includes(name))) return blocked;
-    if (byName) {
-      const readOnly = protocol === "mcp" && ctx.toolAnnotations?.readOnlyHint === true;
-      return run(settleApproval(strictestApproval(...names.map(modeOf)), readOnly), ctx);
+    if (names.some((name) => toolFilter?.block?.includes(name))) {
+      return answer([{ approval: "always", blocked: true }], ctx);
     }
-    return byOperation(names, operations).then((mode) => (mode === null ? blocked : run(mode, ctx)));
+    if (protocol === "mcp") {
+      const readOnly = ctx.toolAnnotations?.readOnlyHint === true;
+      return answer(
+        names.map((name) => policyOfTool({ name, readOnly })),
+        ctx,
+      );
+    }
+    if (!options.operations || !nameMatters) return answer(names.map(byName), ctx);
+    return options.operations().then((all) =>
+      answer(
+        names.flatMap((name) => byOperation(all, name)),
+        ctx,
+      ),
+    );
   };
 }
 
@@ -801,11 +809,30 @@ export type ConnectorApproval = (connector: AvailableConnector, base: ApprovalPo
  * failure mustn't go unhandled.
  */
 function answered<T>(what: string, value: T): T {
-  if (value instanceof Promise) {
-    value.catch(() => undefined);
+  if (typeof (value as { then?: unknown } | null | undefined)?.then === "function") {
+    Promise.resolve(value).catch(() => undefined);
     throw new TypeError(`${what} must answer at once, not with a promise.`);
   }
   return value;
+}
+
+const APPROVAL_ANSWERS = ["not-applicable", "approved", "denied", "user-approval"];
+
+/** The policy's answer, unless eve can't take it: eve would refuse the call with a message of its own. */
+function approvalAnswer(status: unknown): ApprovalStatus {
+  if (status === undefined || typeof status === "boolean") return status;
+  const { type, reason } = (typeof status === "object" ? status : { type: status }) as {
+    type?: unknown;
+    reason?: unknown;
+  };
+  const explained = type === "approved" || type === "denied";
+  if (
+    APPROVAL_ANSWERS.includes(type as string) &&
+    (reason === undefined || (explained && typeof reason === "string"))
+  ) {
+    return status as ApprovalStatus;
+  }
+  throw new TypeError("connectors.approval's policy must answer with an eve approval status.");
 }
 
 const APPROVAL_PARTS = ["request", "prompt", "response"];
@@ -831,8 +858,7 @@ function withHostRule(
         const settled = await base(ctx);
         // Only for a tool the connector blocks.
         if (typeof settled === "object" && settled.type === "denied") return settled;
-        const status = await policy(ctx);
-        return status === undefined ? settled : status;
+        return approvalAnswer(await policy(ctx)) ?? settled;
       } catch (error) {
         return denied(error);
       }
@@ -871,20 +897,19 @@ export function allowedIn(
 
 /**
  * The connector's tool filter as eve's (`tools` for MCP, `operations` for OpenAPI), which takes an
- * allow list or a block list, not both: an allow list loses the names its block list also names.
+ * allow list or a block list, not both: an allow list loses the names its block list also names, and for
+ * OpenAPI those of any operation eve would give the same name as a blocked one.
  * Undefined when the connector has no filter.
  */
-export function toolFilterFor(
-  connector: Pick<AvailableConnector, "toolFilter"> & Partial<Pick<AvailableConnector, "protocol">>,
-): ToolFilterDefinition | undefined {
-  const filter = connector.toolFilter;
-  if (filter?.allow !== undefined) {
-    const blocked = new Set(filter.block ?? []);
-    const names = (name: string) => settingNames(connector.protocol ?? "openapi", { name });
-    return { allow: filter.allow.filter((name) => !names(name).some((n) => blocked.has(n))) };
+export function toolFilterFor(connector: Partial<ToolSettings>): ToolFilterDefinition | undefined {
+  const { protocol = "openapi", approval = { default: "always" } } = connector;
+  const { allow, block } = toolRules({ ...connector, protocol, approval }).toolFilter ?? {};
+  if (allow !== undefined) {
+    const names = (name: string) => settingNames(protocol, { name });
+    const blocked = new Set(block?.flatMap(names));
+    return { allow: allow.filter((name) => !names(name).some((other) => blocked.has(other))) };
   }
-  if (filter?.block !== undefined) return { block: [...filter.block] };
-  return undefined;
+  return block && { block: [...block] };
 }
 
 export interface ConnectorConnectionOptions {
@@ -1066,7 +1091,13 @@ export async function connectorConnections(
     await tell({ reason: "unavailable", message, offered: false }, error);
     return null;
   }
-  if (!who || typeof who.id !== "string" || !parsePrincipal(`${who.type}:${who.id}`)) return null;
+  if (who === null) return null;
+  if (typeof who?.id !== "string" || !parsePrincipal(`${who.type}:${who.id}`)) {
+    const message =
+      "The mapping from eve's caller to a principal must return { type, id }, or null to refuse.";
+    await tell({ reason: "config_error", message, offered: false });
+    return null;
+  }
   const principal = who;
 
   let read: { connectors: AvailableConnector[]; ignored: IgnoredConnector[] };
@@ -1219,12 +1250,14 @@ export function unavailableAsError({ message, error }: UnavailableConnector): Er
 }
 
 function reportTo(connect: OpenConnect, error: unknown): void {
-  if (!(error instanceof Error)) return;
-  try {
-    connect.engine.options.onError?.(error);
-  } catch {
-    // A failing error hook must not change the answer.
-  }
+  callHook(connect.engine.options.onError, error);
+}
+
+/** Calls an error hook with whatever was thrown. A hook that fails must not change the answer. */
+export function callHook(hook: ((error: Error) => unknown) | undefined, error: unknown): void {
+  void (async () => hook?.(error instanceof Error ? error : new Error(String(error))))().catch(
+    () => undefined,
+  );
 }
 
 // ---------------------------------------------------------------------------

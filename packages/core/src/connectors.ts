@@ -295,6 +295,8 @@ export interface ToolVerdict {
   approval: SettledApproval;
   /** The filter and `newTools` let it through. */
   allowed: boolean;
+  /** The filter blocks it by name, or it is new and `newTools` is `block`. Not allowed then, allow list or not. */
+  blocked: boolean;
   /** There are `reviewedTools` and this isn't one of them. */
   isNew: boolean;
 }
@@ -1009,11 +1011,8 @@ export function settleApproval(mode: ApprovalMode, readOnly: boolean): SettledAp
 }
 
 /** The mode an approval policy gives a remote tool. */
-export function approvalModeOf(approval: ApprovalPolicy, remoteTool: string | undefined): ApprovalMode {
-  const perTool = approval.perTool;
-  return remoteTool !== undefined && perTool && Object.hasOwn(perTool, remoteTool)
-    ? perTool[remoteTool]!
-    : approval.default;
+function approvalModeOf({ default: other, perTool }: ApprovalPolicy, remoteTool: string): ApprovalMode {
+  return perTool && Object.hasOwn(perTool, remoteTool) ? perTool[remoteTool]! : other;
 }
 
 /** The names a connector's settings may use for a tool: for an OpenAPI operation, eve's name counts too. */
@@ -1021,31 +1020,26 @@ export function settingNames(protocol: ConnectorProtocol, tool: PolicyTool): str
   return protocol === "openapi" ? [tool.name, ...openApiToolNames(tool)] : [tool.name];
 }
 
-/** Whether a filter lets a tool that goes by these names through. */
-function filterAllows({ allow, block = [] }: ToolFilter, names: string[]): boolean {
-  if (names.some((name) => block.includes(name))) return false;
-  return allow === undefined || names.some((name) => allow.includes(name));
-}
-
 /** What a new tool asks for on top of its own mode, unless new tools are treated as any other. */
 const FOR_NEW_TOOLS: ApprovalMode = "writes";
 
 /**
- * What a connector's settings say of each of its tools: the one place that is decided. It gives the same
- * answers for the admin's own settings and for those listAvailableConnectors returns.
+ * What a connector's settings say of each of its tools: the one place that is decided. It answers the same
+ * for the admin's own settings as for those listAvailableConnectors returns, unless eve's name for an
+ * operation is another reviewed one's own: then the returned ones may ask more often.
  */
 export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefined) => ToolVerdict {
-  const { protocol, toolFilter = {}, approval, reviewedTools, newTools } = settings;
+  const { protocol, approval, reviewedTools, newTools } = settings;
+  const { allow, block = [] } = settings.toolFilter ?? {};
   const reviewed = reviewedTools && new Set(reviewedTools);
   const perTool = approval.perTool ?? {};
-  const limited =
-    toolFilter.allow !== undefined || toolFilter.block !== undefined || (reviewed && newTools === "block");
+  const limited = allow !== undefined || settings.toolFilter?.block !== undefined || newTools === "block";
   const modeOf = (mode: ApprovalMode, isNew: boolean) =>
     isNew && newTools !== "allow" ? strictestApproval(mode, FOR_NEW_TOOLS) : mode;
   return (tool) => {
     if (!tool) {
       const mode = modeOf(approval.default, reviewed !== undefined);
-      return { approval: settleApproval(mode, false), allowed: !limited, isNew: false };
+      return { approval: settleApproval(mode, false), allowed: !limited, blocked: false, isNew: false };
     }
     const isNew = reviewed !== undefined && !reviewed.has(tool.name);
     const names = settingNames(protocol, tool);
@@ -1055,9 +1049,11 @@ export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefine
     if (modes.length === 0 || (isToolName(tool.name) && !Object.hasOwn(perTool, tool.name))) {
       modes.push(approval.default);
     }
+    const blocked = (isNew && newTools === "block") || names.some((name) => block.includes(name));
     return {
       approval: settleApproval(modeOf(strictestApproval(...modes), isNew), tool.readOnly === true),
-      allowed: !(isNew && newTools === "block") && filterAllows(toolFilter, names),
+      allowed: !blocked && (allow === undefined || names.some((name) => allow.includes(name))),
+      blocked,
       isNew,
     };
   };
@@ -1069,18 +1065,17 @@ export function toolPolicy(settings: ToolSettings): (tool: PolicyTool | undefine
  */
 export function toolRules(def: ToolSettings): Pick<ToolSettings, "toolFilter" | "approval"> {
   const { protocol, toolFilter, approval, reviewedTools, newTools } = def;
-  if (!reviewedTools || newTools === "allow") return { ...(toolFilter ? { toolFilter } : {}), approval };
+  const filter = toolFilter ? { toolFilter } : {};
+  if (!reviewedTools || newTools === "allow") return { ...filter, approval };
+  if (newTools === "block") {
+    const policy = toolPolicy(def);
+    const allow = reviewedTools.filter((name) => policy({ name }).allowed);
+    return { toolFilter: { ...toolFilter, allow }, approval };
+  }
   const reviewed = new Set(reviewedTools.flatMap((name) => settingNames(protocol, { name })));
   const names = new Set([...reviewedTools, ...Object.keys(approval.perTool ?? {})]);
-  const allowed = reviewedTools.filter((name) =>
-    filterAllows(toolFilter ?? {}, settingNames(protocol, { name })),
-  );
   return {
-    ...(newTools === "block"
-      ? { toolFilter: { ...toolFilter, allow: allowed } }
-      : toolFilter
-        ? { toolFilter }
-        : {}),
+    ...filter,
     approval: {
       default: strictestApproval(approval.default, FOR_NEW_TOOLS),
       perTool: Object.fromEntries(
@@ -1134,7 +1129,7 @@ export function connectorInfo(
  * Free text counts 3 bytes per character (UTF-8 of a UTF-16 unit); ASCII fields count '"', which
  * JSON escapes to 2 bytes.
  */
-export function largestConnectorInput(): Record<string, unknown> {
+export function largestConnectorInput(): Required<ConnectorInput> {
   const L = CONNECTOR_LIMITS;
   const quoted = (n: number) => '"'.repeat(n);
   const names = (n: number) => Array.from({ length: n }, (_, i) => `${i}`.padEnd(L.toolName, "x"));

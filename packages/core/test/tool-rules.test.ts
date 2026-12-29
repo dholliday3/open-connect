@@ -279,6 +279,9 @@ describe("names the settings hold that an OpenAPI spec no longer has", () => {
       paths: {
         "/a": { get: { operationId: "a.b" }, post: { operationId: "a_b" } },
         "/r/{id}": { get: {} },
+        // eve cuts a name at 64 characters before it adds "_2", and skips one that is taken.
+        "/l": { get: { operationId: `${"y".repeat(64)}.a` }, post: { operationId: `${"y".repeat(64)}.b` } },
+        "/x": { get: { operationId: "x" }, put: { operationId: "x_2" }, post: { operationId: "x." } },
       },
     };
     const s = setup({ fetch: async () => Response.json(spec), allowHosts: ["127.0.0.1"] });
@@ -291,7 +294,7 @@ describe("names the settings hold that an OpenAPI spec no longer has", () => {
         specUrl: "http://127.0.0.1/openapi.json",
         authMode: "user",
         allowedGroups: ["support"],
-        toolFilter: { allow: ["a.b", "a_b_2", "gone"], block: ["get_r_id"] },
+        toolFilter: { allow: ["a.b", "a_b_2", "gone"], block: ["get_r_id", `${"y".repeat(62)}_2`, "x_3"] },
         approval: { default: "never", perTool: { a_b: "always", lost: "once" } },
         reviewedTools: ["a.b", "old"],
       },

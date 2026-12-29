@@ -71,7 +71,7 @@ const person = (id: string) => ({
 });
 
 /** A turn as eve gives it to a resolver, with a memo that caches like eve's. */
-export function turn(id = "ada", joined: string[] = [], turnId = "t1") {
+export function turn(id = "ada", joined: string[] = []) {
   const cache = new Map<string, unknown>();
   const auth = person(id);
   return {
@@ -84,7 +84,7 @@ export function turn(id = "ada", joined: string[] = [], turnId = "t1") {
       },
     },
     conversation: { space: { id: "c1", type: "shared" } },
-    turn: { id: turnId, status: "running", input: [] },
+    turn: { id: "t1", status: "running", input: [] },
     memo: async (key: unknown, fn: () => unknown) => {
       const k = JSON.stringify(key);
       if (!cache.has(k)) cache.set(k, JSON.parse(JSON.stringify(await fn())));
@@ -101,22 +101,18 @@ export interface Offered {
   headers?: (ctx: unknown) => Promise<Record<string, string>>;
 }
 
-export async function offered(
-  connect: OpenConnect,
-  options: ConnectorConnectionsOptions = {},
-  slug = "issues",
-) {
+export async function offered(connect: OpenConnect, options: ConnectorConnectionsOptions = {}) {
   const set = await connectorConnections(connect, turn(), options);
-  return (set as unknown as Record<string, Offered>)[slug]!;
+  return (set as unknown as Record<string, Offered>).issues!;
 }
 
 /** A server for an OpenAPI spec, which can change; `reads` counts how often it was asked for. */
 export async function specServer(spec: object | string) {
-  const served = { spec, reads: 0, status: 200, url: "" };
+  const served = { spec, reads: 0, url: "" };
   const server = createServer((_request, response) => {
     served.reads++;
     const text = typeof served.spec === "string" ? served.spec : JSON.stringify(served.spec);
-    response.writeHead(served.status, { "content-type": "application/json" }).end(text);
+    response.writeHead(200, { "content-type": "application/json" }).end(text);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   closers.push(() => new Promise((resolve) => server.close(resolve)));
