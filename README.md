@@ -1,8 +1,16 @@
 # open-connect
 
-Connections to third-party tools for AI agents, the way Better Auth does sign-in: a TypeScript library you import, with its tables in your own Postgres. It handles OAuth, API keys and app installs, keeps tokens encrypted and fresh, and gives each tool call a token only when the code and the config both allow it.
+OAuth and API-key connections to third-party tools, for AI agents. open-connect is a TypeScript library you import, the way you'd use Better Auth for sign-in, and its tables live in your own Postgres.
 
-**Status:** all 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. An eve agent with a scripted model ([testing/eve-agent](testing/eve-agent)) calls tools on fake MCP servers with each kind of credential, on Postgres, on eve 1.0.0, 1.20.0 and the newest. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are on npm; [setup.md](docs/setup.md#1-install) says how to install and publish them, and [what changes when you upgrade](docs/setup.md#upgrading).
+When an agent needs to use Linear, Slack, GitHub, Google or an MCP server, open-connect:
+
+- makes a link where a person connects their own account, by OAuth or an API key, and lets an admin set up a shared app such as a Slack bot or a GitHub App;
+- stores each credential encrypted, and refreshes a token before it expires;
+- gives a tool call a token only when the code and the config both allow it.
+
+Import it in your app, run it as a service, or add it to an [eve](https://www.npmjs.com/package/eve) agent with one file.
+
+> **None of it has been run against the real provider APIs yet.** Every flow is tested in CI against a local fake provider. [Status](#status) says exactly what has been tested, and how.
 
 - [docs/setup.md](docs/setup.md): set it up in your app, step by step, or run it as a service.
 - [docs/eve.md](docs/eve.md): add it to an eve agent: one package, one mount file.
@@ -95,6 +103,10 @@ Every row is tested only against `testing/fake-provider`, which follows each pro
 | OAuth 1.0a (`twitter`, `garmin`), NetSuite TBA (`netsuite-tba`) | signed requests | three-legged sign-in (OAuth 1.0a), and an `Authorization` header signed for each request the caller names; the secrets stay in open-connect | a fake OAuth 1.0a provider | not run |
 
 Not built: any `APP` entry besides `github-app`; the `AWS_SIGV4`, `CUSTOM` and `INSTALL_PLUGIN` entries; OAuth clients that authenticate with a signed assertion or a client certificate; catalog token requests with an XML body or a SAML assertion, credentials in the API query string or body, and `PLAINTEXT` OAuth 1.0a (`openConnect()` refuses such a connection at startup with a `config_error`; [design.md §4](docs/design.md#catalog-modes-not-run) says why); GitHub user-to-server tokens; and narrowing a Google user token to one tool's scopes, which Google's refresh request has no documented parameter for (give a tool its own connection instead).
+
+## Status
+
+All 10 milestones in [PLAN.md](PLAN.md) are built, and every flow is tested in CI against a local fake provider (`testing/fake-provider`). A real browser (Playwright) runs only the generic OAuth2 connect, refresh and disconnect, the Deny path and the API-key form, through both example apps (in-memory storage) and through the service and its client (Postgres). Slack, the GitHub App, MCP, Google, Snowflake, HubSpot and the eve adapter are tested in-process, with in-memory storage, against the fake. An eve agent with a scripted model ([testing/eve-agent](testing/eve-agent)) calls tools on fake MCP servers with each kind of credential, on Postgres, on eve 1.0.0, 1.20.0 and the newest. A minimal eve agent ([examples/eve-minimal](examples/eve-minimal)) is built with no env vars and its built server is checked through PgBouncer in transaction mode. The Postgres storage passes the same conformance suite as the in-memory one, against Postgres 16. **None of it has been run against the real provider APIs yet** (Linear, Notion, Slack, GitHub, Google, Snowflake, HubSpot, the API-key providers, or any real MCP server). See [what to check first on real accounts](docs/setup.md#not-yet-run-against-real-providers). The packages are on npm; [setup.md](docs/setup.md#1-install) says how to install and publish them, and [what changes when you upgrade](docs/setup.md#upgrading).
 
 ## License
 

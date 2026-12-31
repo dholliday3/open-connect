@@ -2,6 +2,23 @@
   "name": "@dholliday3/open-connect",
   "version": "0.3.0",
   "description": "Per-user and per-agent OAuth and API-key credentials for AI agent tools: connect, store sealed, refresh and hand out narrowed tokens. The engine, Postgres storage, the service's client and the open-connect CLI.",
+  "keywords": [
+    "ai-agents",
+    "agent",
+    "agent-tools",
+    "tool-calling",
+    "oauth",
+    "oauth2",
+    "api-key",
+    "credentials",
+    "token",
+    "refresh-token",
+    "integrations",
+    "connectors",
+    "mcp",
+    "model-context-protocol",
+    "postgres"
+  ],
   "type": "module",
   "license": "MIT",
   "repository": {
