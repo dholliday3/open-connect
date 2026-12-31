@@ -2,10 +2,10 @@
 
 OAuth and API-key connections to third-party tools, for AI agents. open-connect is a TypeScript library you import, the way you'd use Better Auth for sign-in, and its tables live in your own Postgres.
 
-When an agent needs to use Linear, Slack, GitHub, Google or an MCP server for someone, open-connect:
+When an agent needs to use Linear, Slack, GitHub, Google or an MCP server, open-connect:
 
-- sends that person a link to connect their account, by OAuth, an API key or an app install;
-- stores the token encrypted, and refreshes it when it runs out;
+- makes a link where a person connects their own account, by OAuth or an API key, and lets an admin set up a shared app such as a Slack bot or a GitHub App;
+- stores each credential encrypted, and refreshes a token before it expires;
 - gives a tool call a token only when the code and the config both allow it.
 
 Import it in your app, run it as a service, or add it to an [eve](https://www.npmjs.com/package/eve) agent with one file.
